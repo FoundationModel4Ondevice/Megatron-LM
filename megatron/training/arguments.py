@@ -2906,6 +2906,18 @@ def _add_training_args(parser):
                        help='Enable CUDA graph for optimizer step')
     group.add_argument('--optimizer-offload-fraction', type=float, default=1.0,
                           help='Ratio of optimizer state to offload to CPU')
+    group.add_argument('--optimizer-cpu-offload-param-names', nargs='+', type=str, default=None,
+                       help='Parameter name patterns (unix filesystem path syntax, e.g. '
+                       '"*.word_embeddings.weight") selecting the parameters whose optimizer '
+                       'state is offloaded to CPU. Requires --optimizer-cpu-offload and implies '
+                       'selection mode: only the selected parameters are offloaded and '
+                       '--optimizer-offload-fraction is ignored.')
+    group.add_argument('--optimizer-cpu-offload-param-attrs', nargs='+', type=str, default=None,
+                       help='Parameter attribute names (e.g. is_engram_embedding) selecting the '
+                       'parameters whose optimizer state is offloaded to CPU: a parameter is '
+                       'selected if one of the attributes is set on it and truthy. Requires '
+                       '--optimizer-cpu-offload and implies selection mode: only the selected '
+                       'parameters are offloaded and --optimizer-offload-fraction is ignored.')
     group.add_argument('--use-torch-optimizer-for-cpu-offload', action='store_true',
                        help="Use torch.optim.Optimizer instead of Megatron's optimizer in optimizer cpu offload mode.")
     group.add_argument('--overlap-cpu-optimizer-d2h-h2d', action='store_true', default=False,
@@ -3575,6 +3587,14 @@ def _add_engram_args(parser):
         action='store_true',
         help='Keep the n-gram hash-embedding tables fixed (no gradient, no optimizer state); '
         'the dense part of the n-gram memory still trains.',
+    )
+    group.add_argument(
+        '--engram-offload-optimizer-state',
+        action='store_true',
+        help='Keep the optimizer state and update of the Engram tables on the CPU while the '
+        'tables and the rest of the model stay on the GPU. Requires --optimizer-cpu-offload '
+        '(and therefore --use-precision-aware-optimizer); only the tables are offloaded and '
+        '--optimizer-offload-fraction is ignored.',
     )
     return parser
 

@@ -67,6 +67,10 @@ class ParamGroupOverride(TypedDict, total=False):
     end_wd: float
     wd_mult: float
     optimizer: str
+    cpu_offload: bool
+    """With ``optimizer_cpu_offload``, True always keeps the optimizer state and update of the
+    matching parameters on the CPU and False always keeps them on the GPU. Parameters without
+    it follow ``optimizer_offload_fraction``."""
 
 
 def get_canonical_lr_for_logging(param_groups: list[dict]) -> float | None:

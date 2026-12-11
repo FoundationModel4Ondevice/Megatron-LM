@@ -204,6 +204,12 @@ class EngramConfig:
     so they get no gradient buffer or optimizer state and the lookup's backward exchange is
     skipped. The dense half (projections, norms, short convolution) still trains."""
 
+    offload_optimizer_state: bool = False
+    """Keep the optimizer state and update of the hash-embedding tables on the CPU (FP32 main
+    weights and Adam moments), while the tables, their gradient buffer and every other
+    parameter stay on the GPU. Requires the hybrid device optimizer
+    (``optimizer_cpu_offload``); only the tables are offloaded."""
+
     variant_spec: EngramVariant = field(init=False, repr=False)
     """Conventions of the selected variant, resolved from variant."""
 
@@ -311,6 +317,11 @@ class EngramConfig:
             raise ValueError("engram_embedding_lr_multiplier must be positive.")
         if self.embedding_weight_decay < 0:
             raise ValueError("engram_embedding_weight_decay must be nonnegative.")
+        if self.offload_optimizer_state and self.freeze_embedding:
+            raise ValueError(
+                "engram_offload_optimizer_state has no effect with engram_freeze_embedding: "
+                "frozen tables have no optimizer state."
+            )
         if self.variant_spec.uses_tokenizer_artifact:
             if not self.tokenizer_map_path:
                 raise ValueError(

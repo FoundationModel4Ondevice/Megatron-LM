@@ -198,8 +198,22 @@ def _is_dsa_indexer_identifier(identifier: tuple) -> bool:
 def _missing_param_group_message(identifier: tuple, saved_groups: Dict[tuple, Dict]) -> str:
     """The 'no such group' error, listing what the checkpoint did contain."""
     available_keys = '\n'.join(str(k) for k in saved_groups.keys())
+    hint = ""
+    cpu_offload_index = param_group_identifier_keys.index('cpu_offload')
+    if any(
+        saved[:cpu_offload_index] + saved[cpu_offload_index + 1 :]
+        == identifier[:cpu_offload_index] + identifier[cpu_offload_index + 1 :]
+        for saved in saved_groups.keys()
+    ):
+        hint = (
+            "The group differs from the checkpoint only in 'cpu_offload': the selection of "
+            "parameters for optimizer CPU offload (--optimizer-cpu-offload-param-names, "
+            "--optimizer-cpu-offload-param-attrs, --engram-offload-optimizer-state) must be "
+            "the same as when the checkpoint was saved.\n"
+        )
     return (
         f"Could not find parameter group with key {identifier} in loaded checkpoint.\n"
+        f"{hint}"
         f"Available keys:\n{available_keys}\n"
         f"Parameter group key definition: {param_group_identifier_keys}"
     )

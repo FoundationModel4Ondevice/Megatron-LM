@@ -134,7 +134,15 @@ def build_engram_config(args: Any, transformer_config: Any) -> EngramConfig | No
         embedding_lr_multiplier=args.engram_embedding_lr_multiplier,
         embedding_weight_decay=args.engram_embedding_weight_decay,
         freeze_embedding=getattr(args, "engram_freeze_embedding", False),
+        offload_optimizer_state=getattr(args, "engram_offload_optimizer_state", False),
     )
+    if config.offload_optimizer_state and not getattr(args, "optimizer_cpu_offload", False):
+        # Checked here as well as when the optimizer is built, so the run fails before the
+        # tables are allocated.
+        raise ValueError(
+            "--engram-offload-optimizer-state requires --optimizer-cpu-offload "
+            "(and --use-precision-aware-optimizer)."
+        )
     packed_sequences = _validate_packed_sequence_args(args)
     validate_engram_training_config(
         config,

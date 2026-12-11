@@ -3,9 +3,9 @@ import copy
 import logging
 import warnings
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import astuple
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import torch
 from torch.optim import SGD as CPUSGD
@@ -158,11 +158,22 @@ def get_standard_config_overrides(config: OptimizerConfig) -> Dict[ParamKey, Par
             decoupled_lr_config["min_lr"] = config.decoupled_min_lr
         config_overrides[decoupled_param_key] = decoupled_lr_config
 
+    if config.uses_optimizer_cpu_offload_selection():
+        # ParamKey is hashed as a dictionary key, so it takes tuples rather than lists.
+        cpu_offload_param_key = ParamKey(
+            name=_as_str_tuple(config.optimizer_cpu_offload_param_names),
+            attr=_as_str_tuple(config.optimizer_cpu_offload_param_attrs),
+        )
+        config_overrides[cpu_offload_param_key] = ParamGroupOverride(cpu_offload=True)
+
     return config_overrides
 
 
 def get_engram_config_overrides(
-    config: OptimizerConfig, lr_multiplier: float = 5.0, weight_decay: float = 0.0
+    config: OptimizerConfig,
+    lr_multiplier: float = 5.0,
+    weight_decay: float = 0.0,
+    offload_optimizer_state: bool = False,
 ) -> Dict[ParamKey, ParamGroupOverride]:
     """Give EP-sharded Engram table weights their own LR schedule and weight decay.
 
@@ -174,6 +185,9 @@ def get_engram_config_overrides(
         config (OptimizerConfig): optimizer configuration object.
         lr_multiplier (float): Multiplier on the base maximum and minimum learning rates.
         weight_decay (float): Weight decay of the tables, constant over training.
+        offload_optimizer_state (bool): Keep the tables' optimizer state and update on the CPU
+            (``cpu_offload=True``); requires ``config.optimizer_cpu_offload``. Every other
+            parameter then keeps its optimizer on the GPU.
 
     Returns:
         Dict[ParamKey, ParamGroupOverride]: Engram table overrides.
@@ -184,13 +198,41 @@ def get_engram_config_overrides(
         raise ValueError("Engram embedding LR multiplier must be positive.")
     if weight_decay < 0:
         raise ValueError("Engram embedding weight decay must be nonnegative.")
+    if offload_optimizer_state and not config.optimizer_cpu_offload:
+        raise ValueError(
+            "Offloading the Engram optimizer state requires optimizer_cpu_offload "
+            "(--optimizer-cpu-offload --use-precision-aware-optimizer)."
+        )
 
     override = ParamGroupOverride(
         max_lr=config.lr * lr_multiplier, start_wd=weight_decay, end_wd=weight_decay, wd_mult=1.0
     )
     if config.min_lr is not None:
         override["min_lr"] = config.min_lr * lr_multiplier
+    if offload_optimizer_state:
+        override["cpu_offload"] = True
     return {ParamKey(attr="is_engram_embedding"): override}
+
+
+def _as_str_tuple(value: Union[None, str, Sequence[str]]) -> Tuple[str, ...]:
+    """Normalize one string or a sequence of strings (e.g. an argparse list) to a tuple."""
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        return (value,)
+    return tuple(value)
+
+
+def _uses_cpu_offload_selection(config: OptimizerConfig, param_groups: List[Dict]) -> bool:
+    """Whether optimizer CPU offload selects its parameters instead of using the fraction.
+
+    The config fields are checked besides the groups because one model gets several optimizers
+    (per model chunk, and dense and expert parameters separately) and the selected parameters
+    may all belong to another one: every one of them has to ignore the fraction.
+    """
+    return config.uses_optimizer_cpu_offload_selection() or any(
+        param_group.get("cpu_offload") is True for param_group in param_groups
+    )
 
 
 def get_mup_config_overrides(
@@ -403,6 +445,10 @@ def _get_param_groups(
         List of parameter groups.
     """
 
+    selects_cpu_offload = config_overrides is not None and any(
+        param_override.get('cpu_offload') is True for param_override in config_overrides.values()
+    )
+
     # Map (pg_overrides, is_expert_parallel, is_dsa_indexer, is_expert) to params; ``is_expert``
     # stays None unless ``expert_param_fn`` is given.
     params_map = {}
@@ -521,6 +567,11 @@ def _get_param_groups(
         if is_expert is not None:
             # Semantic routed-expert marker, present only when the caller asked for the split.
             param_group['is_expert'] = is_expert
+        if selects_cpu_offload:
+            # Once any override selects parameters for CPU offload, every other group stays on
+            # the GPU. Marking them here, rather than relying on the fraction, also covers the
+            # optimizers (per chunk, dense and expert) that own no selected parameter.
+            param_group.setdefault('cpu_offload', False)
         param_groups.append(param_group)
 
     return param_groups
@@ -741,9 +792,22 @@ def _get_megatron_optimizer_based_on_param_groups(
                 optimizer_defaults = dict(
                     lr=config.lr, weight_decay=config.weight_decay, momentum=config.sgd_momentum
                 )
+            offload_fraction = config.optimizer_offload_fraction
+            if _uses_cpu_offload_selection(config, param_groups):
+                # Selection mode: only the parameter groups with ``cpu_offload=True`` are
+                # offloaded. The fraction is ignored because its CLI default (1.0) would
+                # offload everything else too.
+                offload_fraction = 0.0
+                log_single_rank(
+                    logger,
+                    logging.INFO,
+                    "Optimizer CPU offload is restricted to the selected parameter groups "
+                    "(cpu_offload=True); optimizer_offload_fraction="
+                    f"{config.optimizer_offload_fraction} is ignored.",
+                )
             optimizer = HybridDeviceOptimizer(
                 param_groups,
-                offload_fraction=config.optimizer_offload_fraction,
+                offload_fraction=offload_fraction,
                 cpu_optimizer_cls=cpu_optimizer_cls,
                 gpu_optimizer_cls=gpu_optimizer_cls,
                 overlap_cpu_optimizer_d2h_h2d=config.overlap_cpu_optimizer_d2h_h2d,
@@ -752,6 +816,9 @@ def _get_megatron_optimizer_based_on_param_groups(
                 param_update_in_fp32=True,
                 main_params_rounding=config.main_params_rounding,
                 main_params_rounding_seed=config.main_params_rounding_seed,
+                # DistributedOptimizer rebuilds the optimizer over its shards, so this one
+                # must not copy the whole local model to FP32 first.
+                defer_sub_optimizer_init=config.use_distributed_optimizer,
                 **optimizer_defaults,
             )
             init_state_fn = None
@@ -945,6 +1012,22 @@ def check_config_overrides_consistency(
                         raise ValueError(
                             f"Field {field_name} should not be overriden in a config override."
                         )
+        for config_override in config_overrides.values():
+            if "cpu_offload" in config_override and not isinstance(
+                config_override["cpu_offload"], bool
+            ):
+                raise ValueError(
+                    "cpu_offload in a config override must be True or False, got "
+                    f"{config_override['cpu_offload']!r}."
+                )
+        if not config.optimizer_cpu_offload and any(
+            config_override.get("cpu_offload") is True
+            for config_override in config_overrides.values()
+        ):
+            raise ValueError(
+                "A config override sets cpu_offload=True, which requires optimizer_cpu_offload: "
+                "parameters are selected for CPU offload only by the hybrid device optimizer."
+            )
     return True
 
 
