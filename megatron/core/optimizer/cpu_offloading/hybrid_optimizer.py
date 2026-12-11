@@ -20,6 +20,19 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
     users to adjust the fraction of parameters updated on the CPU and
     GPU through the `offload_fraction` parameter.
 
+    A parameter group may also choose its owner with a boolean `cpu_offload`
+    key: `True` always offloads the CUDA parameters of the group, `False`
+    never offloads them. Groups without the key follow `offload_fraction`,
+    which is taken over the CUDA parameters of those groups only, so a
+    selected group does not consume the budget. For example, the following
+    offloads only the embedding table:
+
+        param_groups = [
+            {"params": [embedding.weight], "cpu_offload": True},
+            {"params": other_params},
+        ]
+        optimizer = HybridDeviceOptimizer(param_groups, offload_fraction=0.0, ...)
+
     It supports bf16 mixed-precision training. Additionally, the optimizer
     implements overlapping operations for improved performance, including
     gradient transfer from device to host (D2H) and parameter transfer
@@ -56,6 +69,7 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         overlap_cpu_optimizer_d2h_h2d: bool = True,
         main_params_rounding: rounding.RoundingMode = "nearest",
         main_params_rounding_seed: int = 0,
+        defer_sub_optimizer_init: bool = False,
         **kwargs,
     ):
         super(HybridDeviceOptimizer, self).__init__(
@@ -85,8 +99,20 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         self.main_params_rounding_seed = main_params_rounding_seed
         self.sub_optimizer_kwargs = kwargs
 
-        self._init_sub_optimizers()
+        # DistributedOptimizer reads only param_groups and defaults from the optimizer that
+        # the factory builds, then builds a new one over its shards. Building the
+        # sub-optimizers of that first one would copy every local model parameter to FP32
+        # (on the GPU for the parameters that are not offloaded) only to throw it away, so
+        # the factory defers it; it then happens on first use if the optimizer is kept.
+        # Not part of defaults, so the optimizer rebuilt from defaults initializes at once.
+        self._sub_optimizers_initialized = False
+        if not defer_sub_optimizer_init:
+            self._init_sub_optimizers()
         self._register_load_state_dict_hooks()
+
+    def _ensure_sub_optimizers(self):
+        if not self._sub_optimizers_initialized:
+            self._init_sub_optimizers()
 
     def _set_gpu_optimizer_grads(self):
         if self.param_update_in_fp32:
@@ -173,6 +199,7 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
             3. Step the sub-optimizers.
             4. Sync the sub-optimizers state to HDO.
         """
+        self._ensure_sub_optimizers()
         # Sync param_groups to sub-optimizers before each step to make sure
         # the lr, wd, etc. are up-to-date.
         self._sync_hdo_param_groups_to_sub_optimizers()
@@ -241,6 +268,7 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         self._cpu_optimizer_map_data_event = dict()
 
         self._register_param_copy_back_gpu_hook()
+        self._sub_optimizers_initialized = True
 
     @staticmethod
     def build_cpu_optimizer_list(cpu_optimizer_cls, cpu_param_groups):
@@ -268,8 +296,12 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         return cpu_optimizers
 
     def _get_sub_optimizer_param_groups(self, offload_fraction: float):
+        # A boolean group-level ``cpu_offload`` selects the owner of the group's parameters
+        # (True: CPU, False: GPU). Only the groups without it share the fraction budget.
         params = []
         for group in self.param_groups:
+            if isinstance(group.get("cpu_offload"), bool):
+                continue
             params.extend(group["params"])
         params_total_numel = sum([param.numel() for param in params])
         gpu_params_total_numel = sum([param.numel() for param in params if param.is_cuda])
@@ -286,12 +318,20 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
             cpu_group = group.copy()
             gpu_group["params"] = []
             cpu_group["params"] = []
+            group_cpu_offload = group.get("cpu_offload")
+            if not isinstance(group_cpu_offload, bool):
+                group_cpu_offload = None
             for param in group["params"]:
                 orig_param = param
                 cpu_copy = False
-                if offload_params_numel < offload_threshold and param.is_cuda:
+                if group_cpu_offload is None:
+                    offload_param = offload_params_numel < offload_threshold and param.is_cuda
+                else:
+                    offload_param = group_cpu_offload and param.is_cuda
+                if offload_param:
                     param = param.detach().clone().cpu().pin_memory()
-                    offload_params_numel += param.numel()
+                    if group_cpu_offload is None:
+                        offload_params_numel += param.numel()
                     cpu_copy = True
                 if self.param_update_in_fp32 and param.dtype != torch.float32:
                     param = param.detach().clone().float()
@@ -373,6 +413,7 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
                     updated_groups.add(id(outer_group))
 
     def _sync_hdo_state_to_sub_optimizers(self):
+        self._ensure_sub_optimizers()
         for optimizer in self.sub_optimizers:
             new_state = defaultdict(dict)
             for group in optimizer.param_groups:
@@ -441,6 +482,7 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         they are absent from param_to_fp32_param. Leaving that copy stale would
         overwrite the loaded model parameter on the first optimizer step.
         """
+        self._ensure_sub_optimizers()
         for param, inner_param in self.param_to_inner_param.items():
             if inner_param is not param:
                 inner_param.copy_(param)
@@ -462,6 +504,13 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
             Returns:
                 dict: The modified state dictionary with `float32` parameters.
             """
+            self._ensure_sub_optimizers()
+            # torch replaces each group dict with the saved one, so the placement chosen for
+            # this run (``cpu_offload``) would be replaced by the one the checkpoint was
+            # saved with, or dropped. Placement is not optimizer state: keep the current one.
+            self._cpu_offload_before_load = [
+                group.get("cpu_offload") for group in self.param_groups
+            ]
             if not self.param_update_in_fp32:
                 return state_dict
 
@@ -492,6 +541,16 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
                 for group in self.param_groups:
                     for i, param in enumerate(group["params"]):
                         group["params"][i] = self.fp32_param_to_orig_param.get(param, param)
+
+            # Restore this run's placement (see pre_load_state_dict_hook).
+            cpu_offload_before_load = getattr(self, "_cpu_offload_before_load", None)
+            if cpu_offload_before_load is not None:
+                for group, cpu_offload in zip(self.param_groups, cpu_offload_before_load):
+                    if cpu_offload is None:
+                        group.pop("cpu_offload", None)
+                    else:
+                        group["cpu_offload"] = cpu_offload
+                self._cpu_offload_before_load = None
 
             # 2. After loading state_dict, the parameters may change, and we need to
             # reinitialize the sub-optimizers to regenerate the new parameters and
@@ -547,6 +606,7 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         """
         Return the list of sub-optimizers.
         """
+        self._ensure_sub_optimizers()
         if self.gpu_optimizer is not None:
             return self.cpu_optimizers + [self.gpu_optimizer]
         return self.cpu_optimizers
