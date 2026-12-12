@@ -2584,8 +2584,6 @@ class ChainedOptimizer(MegatronOptimizer):
                     param_group['step'] = step
         return step
 
-        return step
-
     def offload_to_cpu(self):
         """Move optimizer state to CPU to free GPU memory during inference."""
         for optimizer in self.chained_optimizers:

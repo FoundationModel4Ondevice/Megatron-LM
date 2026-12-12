@@ -281,7 +281,14 @@ def load_bundle_into_engram(module, bundle: dict) -> None:
                 f"Table rows mismatch: module {table.global_num_embeddings} vs "
                 f"HF {source.shape[0]} - prime allocation differs."
             )
-        table.weight.copy_(source[table.row_start : table.row_end].to(table.weight.dtype))
+        rows = source[table.row_start : table.row_end]
+        shard = getattr(table, "host_table_shard", None)
+        if shard is not None:
+            # Host tables: set the FP32 main copy too, or the first update would round the
+            # initial main copy back into the loaded weight.
+            shard.copy_weight_(rows)
+        else:
+            table.weight.copy_(rows.to(table.weight.dtype))
 
 
 def main() -> None:

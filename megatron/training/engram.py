@@ -200,6 +200,8 @@ def validate_host_tables_args(args: Any) -> None:
             getattr(args, "dist_ckpt_optim_fully_reshardable", False),
             "--dist-ckpt-optim-fully-reshardable",
         ),
+        # The fully reshardable format is the distributed optimizer's.
+        (getattr(args, "use_distributed_optimizer", False), "--use-distributed-optimizer"),
         # The training loop always uses decoupled weight decay; get_megatron_optimizer checks
         # it for other callers.
         (getattr(args, "optimizer", "adam") == "adam", "--optimizer adam"),

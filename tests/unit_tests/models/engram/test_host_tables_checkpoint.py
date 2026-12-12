@@ -11,13 +11,7 @@ from megatron.core.optimizer.host_table_optimizer import HostTableOptimizer
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 
 from .test_host_tables_training import model_parallel  # noqa: F401 (autouse fixture)
-from .test_host_tables_training import (
-    _batches,
-    _build,
-    _gpu_table_state,
-    _host_table_state,
-    _train,
-)
+from .test_host_tables_training import _batches, _build, _gpu_table_state, _host_table_state, _train
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
@@ -146,3 +140,21 @@ def test_non_fully_reshardable_format_is_rejected():
         _host_child(optimizer).sharded_state_dict(
             _model_state(ddp), metadata={"distrib_optim_sharding_type": "dp_reshardable"}
         )
+
+
+def test_save_after_resume_with_plain_dense_optimizer(tmp_path_dist_ckpt):
+    # Without the hybrid device optimizer, torch Adam keeps the loaded group step and never
+    # advances it; the host member must not put a diverging step in the chained groups.
+    plain = dict(optimizer_cpu_offload=False, use_precision_aware_optimizer=False)
+    batches = _batches(steps=4, micro_batches=1)
+    ddp, optimizer = _build(True, **plain)
+    _train(ddp, optimizer, batches[:2])
+    with TempNamedDir(tmp_path_dist_ckpt / "plain_resume", sync=True) as directory:
+        _save(ddp, optimizer, directory)
+        resumed_ddp, resumed_optimizer = _build(True, **plain)
+        _train(resumed_ddp, resumed_optimizer, batches[:1])  # allocates the dense load template
+        _load(resumed_ddp, resumed_optimizer, directory)
+    _train(resumed_ddp, resumed_optimizer, batches[2:3])
+
+    with TempNamedDir(tmp_path_dist_ckpt / "plain_resave", sync=True) as directory:
+        _save(resumed_ddp, resumed_optimizer, directory)

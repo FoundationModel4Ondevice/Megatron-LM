@@ -405,6 +405,7 @@ _HOST_TABLE_ARGS = dict(
     async_save=False,
     ckpt_format="torch_dist",
     dist_ckpt_optim_fully_reshardable=True,
+    use_distributed_optimizer=True,
     optimizer="adam",
     dsa_indexer_clip_grad=None,
 )
@@ -431,6 +432,7 @@ def test_host_tables_accept_the_supported_setup():
         ({"async_save": True}, "--async-save"),
         ({"ckpt_format": "torch"}, "--ckpt-format"),
         ({"dist_ckpt_optim_fully_reshardable": False}, "--dist-ckpt-optim-fully-reshardable"),
+        ({"use_distributed_optimizer": False}, "--use-distributed-optimizer"),
         ({"optimizer": "muon"}, "--optimizer"),
         ({"dsa_indexer_clip_grad": 1.0}, "--dsa-indexer-clip-grad"),
     ],
