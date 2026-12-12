@@ -1,5 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import re
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
@@ -20,7 +21,11 @@ from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_layer import BaseTransformerLayer
 from megatron.core.transformer.wide_residual_config import WideResidualConfig
-from megatron.training.engram import _validate_packed_sequence_args, validate_engram_training_config
+from megatron.training.engram import (
+    _validate_packed_sequence_args,
+    validate_engram_training_config,
+    validate_host_tables_args,
+)
 
 from ._test_utils import write_tokenizer_map
 
@@ -384,6 +389,55 @@ def test_host_tables_reject_optimizer_offload(tmp_path):
         replace(config, host_tables=True, offload_optimizer_state=True)
     assert replace(config, host_tables=True).host_tables
     assert replace(config, host_tables=True, freeze_embedding=True).host_tables
+
+
+_HOST_TABLE_ARGS = dict(
+    world_size=4,
+    tensor_model_parallel_size=1,
+    pipeline_model_parallel_size=1,
+    context_parallel_size=1,
+    expert_model_parallel_size=4,
+    expert_tensor_parallel_size=None,
+    use_torch_fsdp2=False,
+    use_megatron_fsdp=False,
+    cuda_graph_impl="none",
+    grad_reduce_in_bf16=False,
+    async_save=False,
+    ckpt_format="torch_dist",
+    dist_ckpt_optim_fully_reshardable=True,
+    optimizer="adam",
+    dsa_indexer_clip_grad=None,
+)
+
+
+def test_host_tables_accept_the_supported_setup():
+    validate_host_tables_args(SimpleNamespace(**_HOST_TABLE_ARGS))
+
+
+@pytest.mark.parametrize(
+    "override, flag",
+    [
+        ({"tensor_model_parallel_size": 2}, "--tensor-model-parallel-size"),
+        ({"expert_model_parallel_size": 2}, "--expert-model-parallel-size"),
+        (
+            {"pipeline_model_parallel_size": 2, "expert_model_parallel_size": 2},
+            "--pipeline-model-parallel-size",
+        ),
+        ({"context_parallel_size": 2}, "--context-parallel-size"),
+        ({"use_megatron_fsdp": True}, "--use-megatron-fsdp"),
+        ({"use_torch_fsdp2": True}, "--use-torch-fsdp2"),
+        ({"cuda_graph_impl": "local"}, "--cuda-graph-impl"),
+        ({"grad_reduce_in_bf16": True}, "--grad-reduce-in-bf16"),
+        ({"async_save": True}, "--async-save"),
+        ({"ckpt_format": "torch"}, "--ckpt-format"),
+        ({"dist_ckpt_optim_fully_reshardable": False}, "--dist-ckpt-optim-fully-reshardable"),
+        ({"optimizer": "muon"}, "--optimizer"),
+        ({"dsa_indexer_clip_grad": 1.0}, "--dsa-indexer-clip-grad"),
+    ],
+)
+def test_host_tables_reject_unsupported_setups(override, flag):
+    with pytest.raises(ValueError, match=re.escape(flag)):
+        validate_host_tables_args(SimpleNamespace(**{**_HOST_TABLE_ARGS, **override}))
 
 
 def test_invalid_configuration_messages(tmp_path):
