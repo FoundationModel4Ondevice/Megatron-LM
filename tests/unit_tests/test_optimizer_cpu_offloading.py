@@ -236,6 +236,119 @@ def test_hybrid_state_dict_preserves_gpu_steps(
                 assert bytes_equal(a, b), f"Native resume changed {key} bytes"
 
 
+_NATIVE_GPU_KWARGS = dict(
+    adam_w_mode=True,
+    exp_avg_dtype=torch.bfloat16,
+    exp_avg_sq_dtype=torch.bfloat16,
+    master_weights=True,
+    use_decoupled_grad=True,
+    master_weight_dtype=torch.float32,
+)
+_ADAM_HYPERPARAMS = dict(lr=0.01, weight_decay=0.1, betas=(0.9, 0.95), eps=1e-8)
+
+
+def _native_hybrid(gpu_param, cpu_param):
+    return HybridDeviceOptimizer(
+        [{"params": [gpu_param]}, {"params": [cpu_param], "cpu_offload": True}],
+        offload_fraction=0.0,
+        cpu_optimizer_cls=AdamW,
+        gpu_optimizer_cls=GPUAdam,
+        gpu_optimizer_kwargs=_NATIVE_GPU_KWARGS,
+        **_ADAM_HYPERPARAMS,
+    )
+
+
+@pytest.mark.skipif(GPUAdam is Adam, reason='Requires TransformerEngine FusedAdam')
+def test_hybrid_gpu_params_keep_precision_aware_settings() -> None:
+    """GPU-owned parameters are updated by FusedAdam itself, as without CPU offload."""
+    torch.manual_seed(0)
+    gpu_param = nn.Parameter(torch.randn(256, device='cuda', dtype=torch.bfloat16))
+    cpu_param = nn.Parameter(torch.randn(128, device='cuda', dtype=torch.bfloat16))
+    reference = nn.Parameter(gpu_param.detach().clone())
+    optimizer = _native_hybrid(gpu_param, cpu_param)
+    reference_optimizer = GPUAdam([reference], **_ADAM_HYPERPARAMS, **_NATIVE_GPU_KWARGS)
+
+    assert optimizer.is_gpu_native_param(gpu_param)
+    assert not optimizer.is_gpu_native_param(cpu_param)
+    assert gpu_param not in optimizer.param_to_fp32_param, "No FP32 copy of a GPU parameter"
+    for step in range(3):
+        gradient = torch.randn(256, device='cuda', generator=None)
+        gpu_param.decoupled_grad = gradient.clone()
+        reference.decoupled_grad = gradient.clone()
+        cpu_param.decoupled_grad = torch.randn(128, device='cuda')
+        optimizer.step()
+        reference_optimizer.step()
+    torch.cuda.synchronize()
+    assert torch.equal(gpu_param, reference)
+    for name in ("exp_avg", "exp_avg_sq", "master_param"):
+        assert torch.equal(
+            optimizer.get_unscaled_state(gpu_param, name),
+            reference_optimizer.get_unscaled_state(reference, name),
+        ), name
+    assert optimizer.gpu_optimizer.state[gpu_param]["exp_avg"].dtype == torch.bfloat16
+
+
+@pytest.mark.skipif(GPUAdam is Adam, reason='Requires TransformerEngine FusedAdam')
+def test_hybrid_gpu_native_state_survives_state_dict_round_trip() -> None:
+    torch.manual_seed(0)
+    params = [
+        nn.Parameter(torch.randn(256, device='cuda', dtype=torch.bfloat16)),
+        nn.Parameter(torch.randn(128, device='cuda', dtype=torch.bfloat16)),
+    ]
+    optimizer = _native_hybrid(*params)
+    for _ in range(2):
+        for param in params:
+            param.decoupled_grad = torch.randn(param.numel(), device='cuda')
+        optimizer.step()
+    torch.cuda.synchronize()
+
+    restored_params = [nn.Parameter(param.detach().clone()) for param in params]
+    restored = _native_hybrid(*restored_params)
+    restored.load_state_dict(deepcopy(optimizer.state_dict()))
+    for name in ("exp_avg", "exp_avg_sq", "master_param"):
+        assert torch.equal(
+            restored.get_unscaled_state(restored_params[0], name),
+            optimizer.get_unscaled_state(params[0], name),
+        ), name
+
+    gradients = [torch.randn(param.numel(), device='cuda') for param in params]
+    for opt, opt_params in ((optimizer, params), (restored, restored_params)):
+        for param, gradient in zip(opt_params, gradients):
+            param.decoupled_grad = gradient.clone()
+        opt.step()
+    torch.cuda.synchronize()
+    for param, restored_param in zip(params, restored_params):
+        assert torch.equal(param, restored_param)
+
+
+@pytest.mark.parametrize('overlap', [False, True])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='Requires CUDA')
+def test_hybrid_h2d_staging_rounds_like_a_gpu_cast(overlap: bool) -> None:
+    """With round-to-nearest, the CPU rounds the FP32 master to BF16 before the copy; the
+    parameter must be the same as an FP32 copy cast on the GPU."""
+    torch.manual_seed(0)
+    param = nn.Parameter(torch.randn(4096, device='cuda', dtype=torch.bfloat16))
+    master = nn.Parameter(param.detach().float().cpu())
+    optimizer = HybridDeviceOptimizer(
+        [param],
+        offload_fraction=1.0,
+        cpu_optimizer_cls=AdamW,
+        gpu_optimizer_cls=AdamW,
+        overlap_cpu_optimizer_d2h_h2d=overlap,
+        main_params_rounding="nearest",
+        **_ADAM_HYPERPARAMS,
+    )
+    reference_optimizer = AdamW([master], **_ADAM_HYPERPARAMS)
+    for _ in range(3):
+        gradient = torch.randn(4096, device='cuda', dtype=torch.bfloat16)
+        param.grad = gradient.clone()
+        master.grad = gradient.float().cpu()
+        optimizer.step()
+        reference_optimizer.step()
+        torch.cuda.synchronize()
+        assert torch.equal(param, master.detach().cuda().to(torch.bfloat16))
+
+
 @pytest.mark.parametrize('dtype', [torch.bfloat16, torch.float32])
 @pytest.mark.skipif(GPUAdam is Adam, reason='Requires TransformerEngine FusedAdam')
 def test_hybrid_dummy_step_preserves_parameters(dtype: torch.dtype) -> None:
@@ -633,5 +746,194 @@ def test_distributed_optimizer_with_cpu_offload_and_fp32_marked_param():
 
         update_successful, grad_norm, _ = optimizer.step()
         assert update_successful
+    finally:
+        Utils.destroy_model_parallel()
+
+
+def _selection_params():
+    """Two CUDA FP32 parameters of very different sizes: a large table and a small weight."""
+    setup_seed(42)
+    table = nn.Parameter(torch.randn(256, 8, device='cuda'))
+    weight = nn.Parameter(torch.randn(8, 8, device='cuda'))
+    return table, weight
+
+
+def _selection_optimizer(param_groups, offload_fraction, **kwargs):
+    return HybridDeviceOptimizer(
+        param_groups,
+        offload_fraction=offload_fraction,
+        cpu_optimizer_cls=AdamW,
+        gpu_optimizer_cls=AdamW,
+        lr=1e-2,
+        weight_decay=0.01,
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize('selected_first', [True, False])
+def test_cpu_offload_group_selects_exactly_its_params(selected_first):
+    """Only the parameters of a ``cpu_offload=True`` group are offloaded at fraction 0."""
+    table, weight = _selection_params()
+    param_groups = [{"params": [table], "cpu_offload": True}, {"params": [weight]}]
+    if not selected_first:
+        param_groups.reverse()
+    optimizer = _selection_optimizer(param_groups, offload_fraction=0.0)
+
+    assert set(optimizer.gpu_params_map_cpu_copy) == {table}
+    assert not optimizer.gpu_params_map_cpu_copy[table].is_cuda
+    assert optimizer.param_to_inner_param[weight] is weight
+    assert [group["params"] for group in optimizer.gpu_param_groups] == [[weight]]
+    assert len(optimizer.cpu_param_groups) == 1
+    assert optimizer.cpu_param_groups[0]["cpu_offload"] is True
+
+    for parameter in (table, weight):
+        parameter.grad = torch.ones_like(parameter)
+    optimizer.step()
+    assert not optimizer.state[table]["exp_avg"].is_cuda
+    assert optimizer.state[weight]["exp_avg"].is_cuda
+
+
+def test_cpu_offload_false_group_is_never_offloaded():
+    """``cpu_offload=False`` pins a group to the GPU; unflagged groups follow the fraction."""
+    table, weight = _selection_params()
+    other = nn.Parameter(torch.randn(8, 8, device='cuda'))
+    optimizer = _selection_optimizer(
+        [{"params": [table], "cpu_offload": False}, {"params": [weight]}, {"params": [other]}],
+        offload_fraction=1.0,
+    )
+    assert set(optimizer.gpu_params_map_cpu_copy) == {weight, other}
+
+    # The budget is taken over the unflagged parameters only: half of weight and other is one
+    # of them, although both are a small fraction of all the parameters.
+    optimizer = _selection_optimizer(
+        [{"params": [table], "cpu_offload": False}, {"params": [weight]}, {"params": [other]}],
+        offload_fraction=0.5,
+    )
+    assert set(optimizer.gpu_params_map_cpu_copy) == {weight}
+
+    # A selected group does not consume the budget of the unflagged ones either.
+    optimizer = _selection_optimizer(
+        [{"params": [table], "cpu_offload": True}, {"params": [weight]}, {"params": [other]}],
+        offload_fraction=0.5,
+    )
+    assert set(optimizer.gpu_params_map_cpu_copy) == {table, weight}
+
+
+@pytest.mark.skipif(
+    torch.__version__ < '2.3.0',
+    reason=(
+        "Requires PyTorch 2.3.0 or higher, lower versions of pytorch have "
+        "misaligned optimizer accuracy for CPU and GPU."
+    ),
+)
+@pytest.mark.parametrize('overlap_cpu_optimizer_d2h_h2d', [False, True])
+@pytest.mark.parametrize('n_steps', [1, 5])
+def test_cpu_offload_selection_matches_gpu_adamw(overlap_cpu_optimizer_d2h_h2d, n_steps):
+    """Steps with a selected group match a pure GPU AdamW on the same gradients."""
+    table, weight = _selection_params()
+    ref_table = nn.Parameter(table.detach().clone())
+    ref_weight = nn.Parameter(weight.detach().clone())
+    optimizer = _selection_optimizer(
+        [{"params": [table], "cpu_offload": True}, {"params": [weight]}],
+        offload_fraction=0.0,
+        overlap_cpu_optimizer_d2h_h2d=overlap_cpu_optimizer_d2h_h2d,
+    )
+    ref_optimizer = AdamW(
+        [{"params": [ref_table]}, {"params": [ref_weight]}], lr=1e-2, weight_decay=0.01
+    )
+    assert set(optimizer.gpu_params_map_cpu_copy) == {table}
+
+    for _ in range(n_steps):
+        for parameter, reference in ((table, ref_table), (weight, ref_weight)):
+            parameter.grad = torch.randn_like(parameter)
+            reference.grad = parameter.grad.clone()
+        optimizer.step()
+        ref_optimizer.step()
+
+    torch.cuda.synchronize()
+    for parameter, reference in ((table, ref_table), (weight, ref_weight)):
+        assert torch.allclose(
+            parameter, reference, rtol=1e-5, atol=1e-6
+        ), f"max error: {(parameter - reference).abs().max()}"
+
+
+def test_distributed_optimizer_with_cpu_offload_param_selection():
+    """Selected parameters reach the HybridDeviceOptimizer rebuilt by DistributedOptimizer,
+    and the CLI default fraction (1.0) does not offload the others.
+    """
+    import os
+
+    from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
+    from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
+    from megatron.core.transformer import TransformerConfig
+    from tests.unit_tests.test_utilities import Utils
+    from tests.unit_tests.test_utils import _init_distributed
+
+    world = int(os.getenv('WORLD_SIZE', '1'))
+    rank = int(os.getenv('RANK', '0'))
+
+    _init_distributed(world, rank)
+    Utils.initialize_model_parallel()
+
+    try:
+        model = nn.Sequential(nn.Linear(4, 4, bias=False), nn.Linear(4, 4, bias=False)).cuda()
+        model = model.to(torch.bfloat16)
+        model[0].weight.is_toy_offload_parameter = True
+
+        ddp_config = DistributedDataParallelConfig(use_distributed_optimizer=True)
+        transformer_config = TransformerConfig(num_attention_heads=1, num_layers=1)
+        ddp_model = DistributedDataParallel(transformer_config, ddp_config, model)
+
+        optimizer_config = OptimizerConfig(
+            optimizer='adam',
+            lr=0.1,
+            bf16=True,
+            use_distributed_optimizer=True,
+            optimizer_cpu_offload=True,
+            use_precision_aware_optimizer=True,
+            optimizer_offload_fraction=1.0,
+            optimizer_cpu_offload_param_attrs=("is_toy_offload_parameter",),
+        )
+
+        optimizer = get_megatron_optimizer(optimizer_config, [ddp_model])
+
+        inner = optimizer.chained_optimizers[0].optimizer
+        assert isinstance(inner, HybridDeviceOptimizer)
+        assert inner.offload_fraction == 0.0
+        selected = [
+            parameter
+            for group in inner.param_groups
+            if group.get("cpu_offload") is True
+            for parameter in group["params"]
+        ]
+        unselected = [
+            parameter
+            for group in inner.param_groups
+            if group.get("cpu_offload") is not True
+            for parameter in group["params"]
+        ]
+        # Each rank owns only its shard of the buffer, which at a larger data-parallel size
+        # can hold one of the weights or only padding, so count over all ranks.
+        counts = torch.tensor(
+            [
+                sum(parameter.numel() for parameter in selected),
+                sum(parameter.numel() for parameter in unselected),
+            ],
+            device="cuda",
+        )
+        torch.distributed.all_reduce(counts)
+        assert counts[0].item() > 0 and counts[1].item() > 0
+        assert set(inner.gpu_params_map_cpu_copy) == set(selected)
+
+        before = [parameter.detach().clone() for parameter in model.parameters()]
+        inputs = torch.ones(2, 4, device="cuda", dtype=torch.bfloat16)
+        output = ddp_model(inputs)
+        loss = output.sum()
+        loss.backward()
+
+        update_successful, grad_norm, _ = optimizer.step()
+        assert update_successful
+        for old, parameter in zip(before, model.parameters()):
+            assert not torch.equal(old, parameter)
     finally:
         Utils.destroy_model_parallel()

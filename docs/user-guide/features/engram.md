@@ -84,6 +84,7 @@ Engram is enabled by `--engram-vocab-sizes`.
 | `--engram-embedding-lr-multiplier` | 5.0 | Multiplier on the tables' maximum and minimum learning rates |
 | `--engram-embedding-weight-decay` | 0.0 | Weight decay of the tables |
 | `--engram-freeze-embedding` | off | Keep the tables fixed; the dense part still trains |
+| `--engram-offload-optimizer-state` | off | Keep the tables' optimizer state and update on the CPU |
 
 Layer IDs follow `--hybrid-layer-pattern` with the pipeline separators (`|`) removed, so the
 same IDs work for any pipeline split. A selected layer must be a transformer layer (attention,
@@ -146,6 +147,24 @@ Muon, the tables are embedding parameters and go to Adam.
 
 `--engram-freeze-embedding` keeps the tables fixed. They still serve lookups but take no
 gradient, so they get no gradient buffer and no optimizer state.
+
+`--engram-offload-optimizer-state` keeps the tables' FP32 main weights and Adam moments on the
+CPU and runs their update there, through the hybrid device optimizer. It requires
+`--optimizer-cpu-offload --use-precision-aware-optimizer`. Only the tables are offloaded: every
+other parameter keeps its optimizer on the GPU, and `--optimizer-offload-fraction` is ignored.
+The tables themselves (BF16) and their FP32 gradient buffer stay on the GPU. With the default
+precision, a table parameter is expected to take about 6 bytes of GPU memory instead of
+6 + 12/D, where D is the expert data-parallel size that the distributed optimizer shards the
+12 bytes of main weight and moments over (18 bytes at D = 1). Host memory takes about 16 bytes
+per locally owned table parameter (main weight, two moments and a pinned gradient copy). The
+update is dense, as on the GPU. The flag works with Adam only, because the hybrid device
+optimizer needs `--use-precision-aware-optimizer`, which requires `--optimizer adam`; with Muon
+it is rejected. With the distributed optimizer, a checkpoint can be resumed with the flag
+switched on or off; the tables' optimizer state is then loaded on the CPU or the GPU. The other
+parameters keep their precision-aware optimizer settings (moment and main weight dtypes) when
+the distributed optimizer and TransformerEngine's FusedAdam are used without FP8 training.
+The same selection is available without this flag as
+`--optimizer-cpu-offload-param-attrs is_engram_embedding`.
 
 ## Checkpointing
 

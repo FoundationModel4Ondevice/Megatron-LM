@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
 import pytest
@@ -367,6 +367,14 @@ def test_other_cuda_graph_implementations_are_rejected(tmp_path, cuda_graph_impl
             ),
             16,
         )
+
+
+def test_offload_optimizer_state_rejects_frozen_tables(tmp_path):
+    config = _startup_engram_config(tmp_path)
+    assert config.offload_optimizer_state is False
+    with pytest.raises(ValueError, match="engram_offload_optimizer_state has no effect"):
+        replace(config, freeze_embedding=True, offload_optimizer_state=True)
+    assert replace(config, offload_optimizer_state=True).offload_optimizer_state
 
 
 def test_invalid_configuration_messages(tmp_path):

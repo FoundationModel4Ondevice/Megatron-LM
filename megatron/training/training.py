@@ -2766,6 +2766,7 @@ def setup_model_and_optimizer(
                 optim_cfg,
                 lr_multiplier=engram_config.embedding_lr_multiplier,
                 weight_decay=engram_config.embedding_weight_decay,
+                offload_optimizer_state=engram_config.offload_optimizer_state,
             )
             optim_cfg_overrides = {**(optim_cfg_overrides or {}), **engram_overrides}
 

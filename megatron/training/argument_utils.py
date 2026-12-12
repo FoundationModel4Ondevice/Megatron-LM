@@ -1264,7 +1264,14 @@ def pretrain_cfg_container_from_args(
         )
         rerunsm_kwargs["rerun_mode"] = "report_determinism_stats"
 
-    optim_cfg = _default_config_from_args(OptimizerConfig, args)
+    optim_kwargs = _default_config_from_args(OptimizerConfig, args, return_instance=False)
+    # argparse (nargs='+') and YAML give lists; the config keeps hashable tuples.
+    for name in ("optimizer_cpu_offload_param_names", "optimizer_cpu_offload_param_attrs"):
+        if isinstance(optim_kwargs.get(name), str):
+            optim_kwargs[name] = (optim_kwargs[name],)
+        elif optim_kwargs.get(name) is not None:
+            optim_kwargs[name] = tuple(optim_kwargs[name])
+    optim_cfg = OptimizerConfig(**optim_kwargs)
     ddp_config = get_megatron_ddp_config(args, use_torch_fsdp2=getattr(args, "use_torch_fsdp2", False))
 
     training = _default_config_from_args(TrainingConfig, args)
