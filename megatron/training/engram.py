@@ -135,7 +135,10 @@ def build_engram_config(args: Any, transformer_config: Any) -> EngramConfig | No
         embedding_weight_decay=args.engram_embedding_weight_decay,
         freeze_embedding=getattr(args, "engram_freeze_embedding", False),
         offload_optimizer_state=getattr(args, "engram_offload_optimizer_state", False),
+        host_tables=getattr(args, "engram_host_tables", False),
     )
+    if config.host_tables:
+        validate_host_tables_args(args)
     if config.offload_optimizer_state and not getattr(args, "optimizer_cpu_offload", False):
         # Checked here as well as when the optimizer is built, so the run fails before the
         # tables are allocated.
@@ -161,6 +164,50 @@ def build_engram_config(args: Any, transformer_config: Any) -> EngramConfig | No
     # Engram modules are built.
     transformer_config.engram_enabled = True
     return config
+
+
+def validate_host_tables_args(args: Any) -> None:
+    """Reject the settings that Engram host tables (--engram-host-tables) do not support.
+
+    Each EP rank must own a distinct row range with no replica: the host gradient has no
+    data-parallel or tensor-parallel reduction. The host optimizer state is saved only in the
+    fully reshardable dist-ckpt format, and the update is AdamW.
+    """
+    tensor_parallel = getattr(args, "tensor_model_parallel_size", 1)
+    pipeline_parallel = getattr(args, "pipeline_model_parallel_size", 1)
+    expert_parallel = getattr(args, "expert_model_parallel_size", 1)
+    expert_tensor_parallel = getattr(args, "expert_tensor_parallel_size", None) or tensor_parallel
+    world_size = getattr(args, "world_size", expert_parallel * pipeline_parallel)
+    expert_data_parallel = world_size // (
+        expert_parallel * expert_tensor_parallel * pipeline_parallel
+    )
+    requirements = (
+        (tensor_parallel == 1, "--tensor-model-parallel-size 1"),
+        (
+            expert_data_parallel == 1,
+            "--expert-model-parallel-size equal to the data-parallel size (expert data-parallel "
+            f"size 1, got {expert_data_parallel})",
+        ),
+        (pipeline_parallel == 1, "--pipeline-model-parallel-size 1"),
+        (getattr(args, "context_parallel_size", 1) == 1, "--context-parallel-size 1"),
+        (not getattr(args, "use_megatron_fsdp", False), "no --use-megatron-fsdp"),
+        (not getattr(args, "use_torch_fsdp2", False), "no --use-torch-fsdp2"),
+        (getattr(args, "cuda_graph_impl", "none") in (None, "none"), "--cuda-graph-impl none"),
+        (not getattr(args, "grad_reduce_in_bf16", False), "no --grad-reduce-in-bf16"),
+        (not getattr(args, "async_save", False), "no --async-save"),
+        (getattr(args, "ckpt_format", "torch_dist") == "torch_dist", "--ckpt-format torch_dist"),
+        (
+            getattr(args, "dist_ckpt_optim_fully_reshardable", False),
+            "--dist-ckpt-optim-fully-reshardable",
+        ),
+        # The training loop always uses decoupled weight decay; get_megatron_optimizer checks
+        # it for other callers.
+        (getattr(args, "optimizer", "adam") == "adam", "--optimizer adam"),
+        (getattr(args, "dsa_indexer_clip_grad", None) is None, "no --dsa-indexer-clip-grad"),
+    )
+    for satisfied, requirement in requirements:
+        if not satisfied:
+            raise ValueError(f"--engram-host-tables requires {requirement}.")
 
 
 def validate_engram_training_config(

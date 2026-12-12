@@ -253,3 +253,15 @@ def test_count_zeros_counts_host_grads():
 def test_host_tables_require_adamw(overrides):
     with pytest.raises(ValueError, match="host tables"):
         _build(True, optimizer_cpu_offload=False, use_precision_aware_optimizer=False, **overrides)
+
+
+def test_params_norm_includes_host_tables(run_config):
+    from megatron.training.utils.common_utils import calc_params_l2_norm
+
+    ddp, _ = _build(True)
+    with torch.no_grad():
+        ddp.module.proj.weight.zero_()
+    for table in ddp.module.embedding.tables:
+        table.host_table_shard.master.fill_(2.0)
+
+    assert calc_params_l2_norm([ddp]) == pytest.approx(2.0 * (sum(TABLE_SIZES) * DIM) ** 0.5)
