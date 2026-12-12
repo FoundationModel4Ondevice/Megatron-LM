@@ -16,7 +16,9 @@ from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 @pytest.mark.parametrize("rank", [0, 1])
 def test_legacy_loader_restores_full_precision_owner_before_refresh(dtype, rank, monkeypatch):
     class Hybrid:
-        pass
+        def is_gpu_native_param(self, param):
+            # No GPU-optimizer-owned parameters: the loader copies into the HDO state.
+            return False
 
     monkeypatch.setattr(distrib_optimizer, "HybridDeviceOptimizer", Hybrid)
     parameter = torch.zeros(4, dtype=dtype)
