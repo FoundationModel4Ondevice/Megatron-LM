@@ -2072,7 +2072,13 @@ class ChainedOptimizer(MegatronOptimizer):
             state_dict = (v for k, v in sorted(state_dict.items()))
         for optimizer, state in zip(self.chained_optimizers, state_dict):
             optimizer.load_state_dict(state)
-        self._synchronize_steps()
+        step = self._synchronize_steps()
+        for optimizer in self.chained_optimizers:
+            # A member whose state came from a checkpoint without its step (Engram host tables
+            # resuming from GPU tables) continues from the step of the others.
+            adopt_chain_step = getattr(optimizer, 'adopt_chain_step', None)
+            if adopt_chain_step is not None:
+                adopt_chain_step(step)
 
     @override
     @torch.no_grad()
@@ -2576,6 +2582,7 @@ class ChainedOptimizer(MegatronOptimizer):
             for param_group in optimizer.param_groups:
                 if len(param_group['params']) > 0 and 'step' in param_group:
                     param_group['step'] = step
+        return step
 
         return step
 

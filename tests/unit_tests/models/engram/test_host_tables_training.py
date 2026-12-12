@@ -15,6 +15,7 @@ from megatron.core.optimizer import (
 from megatron.core.optimizer.host_table_optimizer import HostTableOptimizer
 from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
 from megatron.core.transformer import TransformerConfig
+from megatron.core.transformer.module import MegatronModule
 from tests.unit_tests.test_utilities import Utils
 
 from ._test_utils import make_module_config
@@ -26,10 +27,10 @@ DIM = 8
 LR = 1e-2
 
 
-class _Toy(torch.nn.Module):
+class _Toy(MegatronModule):
     def __init__(self, host_tables):
-        super().__init__()
         config = make_module_config(dtype=torch.bfloat16, deterministic_mode=True)
+        super().__init__(config=config)
         torch.manual_seed(1234)
         self.embedding = EPShardedMultiTableEmbedding(
             config=config,
