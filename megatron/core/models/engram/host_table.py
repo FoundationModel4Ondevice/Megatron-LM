@@ -58,6 +58,24 @@ class HostTableShard:
         if self.master is not None:
             self.master.copy_(self.weight)
 
+    def scale_grad_(self, factor) -> None:
+        """Multiply the gradient by ``factor`` (a number or a one-element tensor)."""
+        if isinstance(factor, Tensor):
+            factor = factor.to(device="cpu")
+        rows = self.touched.nonzero().squeeze(1)
+        self.grad.index_copy_(0, rows, self.grad.index_select(0, rows) * factor)
+
+    def zero_grad_(self) -> None:
+        """Zero the gradient and forget which rows were touched."""
+        self.grad.index_fill_(0, self.touched.nonzero().squeeze(1), 0.0)
+        self.touched.zero_()
+
+    def grad_norm(self) -> Tensor:
+        """FP32 L2 norm of the gradient (a host scalar)."""
+        return torch.linalg.vector_norm(
+            self.grad.index_select(0, self.touched.nonzero().squeeze(1))
+        )
+
     def gather(self, local_row_ids: Tensor, device: torch.device) -> Tensor:
         """Return the requested rows of ``weight`` on ``device``."""
         ids = local_row_ids.to(device="cpu", dtype=torch.int64)
