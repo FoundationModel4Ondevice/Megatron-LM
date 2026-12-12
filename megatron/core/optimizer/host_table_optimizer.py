@@ -11,16 +11,22 @@ state offloaded to the CPU (``--engram-offload-optimizer-state``).
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, Dict, Iterable, Iterator, List, Optional, Tuple
 
 import torch
 
+from ..dist_checkpointing.dict_utils import nested_values
+from ..dist_checkpointing.mapping import ShardedTensor
 from ..optimizer_param_scheduler import ParamGroupOverride
 from .optimizer import MegatronOptimizer
 from .optimizer_config import OptimizerConfig, ParamKey
 
 if TYPE_CHECKING:
     from megatron.core.models.engram.host_table import HostTableShard
+
+
+_STATE_KEYS = ("param", "exp_avg", "exp_avg_sq")
 
 
 class _HostParameters:
@@ -67,6 +73,8 @@ class HostTableOptimizer(MegatronOptimizer):
         self.shards = shards
         self.masters = masters
         self.grad_stats_parallel_group = grad_stats_group
+        # Set when a checkpoint gave the state without its step (see adopt_chain_step).
+        self._step_pending = False
 
     def get_parameters(self) -> List[torch.nn.Parameter]:
         """None: the host main copies must not reach GPU-side gradient utilities."""
@@ -121,7 +129,21 @@ class HostTableOptimizer(MegatronOptimizer):
         for master, (_, shard) in zip(self.masters, self.shards):
             master.grad = None
             shard.round_master_to_weight_()
+        # Torch AdamW counts per parameter; the groups carry the count for checkpoints and
+        # for the chained optimizer's step alignment.
+        self._set_group_step(self._current_step())
         return True
+
+    def _current_step(self) -> int:
+        steps = {
+            int(self.optimizer.state[m]["step"]) for m in self.masters if self.optimizer.state[m]
+        }
+        assert len(steps) <= 1, f"host table AdamW steps differ: {steps}"
+        return steps.pop() if steps else 0
+
+    def _set_group_step(self, step: int) -> None:
+        for group in self.optimizer.param_groups:
+            group["step"] = step
 
     def step(self):
         raise NotImplementedError(
@@ -136,16 +158,107 @@ class HostTableOptimizer(MegatronOptimizer):
         return torch.tensor([1.0], dtype=torch.float32, device=torch.cuda.current_device())
 
     def reload_model_params(self, state_dict=None):
-        raise NotImplementedError("Engram host-table checkpointing is not implemented yet.")
+        """Set the main copies from the tables (a checkpoint loaded without optimizer state)."""
+        for _, shard in self.shards:
+            shard.refresh_master_()
 
     def state_dict(self):
-        raise NotImplementedError("Engram host-table checkpointing is not implemented yet.")
+        raise ValueError(
+            "Engram host tables are saved only with dist-ckpt in the fully_reshardable format "
+            "(--ckpt-format torch_dist --dist-ckpt-optim-fully-reshardable)."
+        )
 
-    def load_state_dict(self, state_dict):
-        raise NotImplementedError("Engram host-table checkpointing is not implemented yet.")
+    def _state_tensors(self, master, shard, is_loading: bool) -> Dict[str, torch.Tensor]:
+        if is_loading:
+            # Separate targets: loading the model state also writes the main copy (from the
+            # BF16 weight), and would overwrite an FP32 main copy loaded in place.
+            return {key: torch.empty_like(shard.master) for key in _STATE_KEYS}
+        state = self.optimizer.state[master]
+        if "exp_avg" not in state:  # before the first step
+            state = {
+                "exp_avg": torch.zeros_like(shard.master),
+                "exp_avg_sq": torch.zeros_like(shard.master),
+            }
+        return {
+            "param": shard.master,
+            "exp_avg": state["exp_avg"],
+            "exp_avg_sq": state["exp_avg_sq"],
+        }
 
     def sharded_state_dict(self, model_sharded_state_dict, is_loading=False, metadata=None):
-        raise NotImplementedError("Engram host-table checkpointing is not implemented yet.")
+        """The FP32 main copies and moments, under the keys DistributedOptimizer gives them.
+
+        In the ``fully_reshardable`` format the distributed optimizer saves the state of a
+        parameter as ``optimizer.state.{param,exp_avg,exp_avg_sq}.<parameter key>`` with the
+        parameter's global shape. The same keys here let a checkpoint of GPU tables resume
+        with host tables. The step is kept with the param groups in the common state.
+        """
+        sharding_type = (metadata or {}).get("distrib_optim_sharding_type")
+        if sharding_type != "fully_reshardable":
+            raise ValueError(
+                "Engram host tables are saved only in the fully_reshardable distributed-optimizer "
+                f"format (--dist-ckpt-optim-fully-reshardable); got {sharding_type!r}."
+            )
+        model_tensors = {
+            id(value.data): value
+            for value in nested_values(model_sharded_state_dict)
+            if isinstance(value, ShardedTensor)
+        }
+        state = {}
+        for master, (name, shard) in zip(self.masters, self.shards):
+            model_tensor = model_tensors[id(shard.weight)]
+            state[name] = {
+                key: replace(
+                    model_tensor,
+                    key=f"optimizer.state.{key}.{model_tensor.key}",
+                    data=tensor,
+                    dtype=tensor.dtype,
+                )
+                for key, tensor in self._state_tensors(master, shard, is_loading).items()
+            }
+        param_groups = [
+            {key: value for key, value in group.items() if key != "params"}
+            for group in self.optimizer.param_groups
+        ]
+        return {"host_table_state": state, "host_table_param_groups": param_groups}
+
+    def load_state_dict(self, state_dict):
+        """Load what sharded_state_dict saved, or the matching state of GPU tables."""
+        param_groups = state_dict.get("host_table_param_groups")
+        step = None
+        if param_groups is not None:
+            steps = {group["step"] for group in param_groups if "step" in group}
+            assert len(steps) <= 1, f"host table param groups disagree on the step: {steps}"
+            step = steps.pop() if steps else None
+        for master, (name, shard) in zip(self.masters, self.shards):
+            loaded = state_dict["host_table_state"][name]
+            shard.master.copy_(loaded["param"])
+            self.optimizer.state[master] = {
+                "exp_avg": loaded["exp_avg"].to(torch.float32).contiguous(),
+                "exp_avg_sq": loaded["exp_avg_sq"].to(torch.float32).contiguous(),
+            }
+        # A checkpoint of GPU tables has their step with the other optimizer's groups, which
+        # this member does not see: take the chained optimizer's common step instead.
+        self._step_pending = step is None
+        if step is not None:
+            self._set_step(step)
+
+    def _set_step(self, step: int) -> None:
+        for master in self.masters:
+            self.optimizer.state[master]["step"] = torch.tensor(float(step), dtype=torch.float32)
+        self._set_group_step(int(step))
+
+    def adopt_chain_step(self, step) -> None:
+        """Called by ChainedOptimizer.load_state_dict with the step of the other members."""
+        if not self._step_pending:
+            return
+        if step is None:
+            raise RuntimeError(
+                "The checkpoint has no Adam step for the Engram host tables, and the other "
+                "optimizers have none to take it from."
+            )
+        self._set_step(step)
+        self._step_pending = False
 
     def offload_to_cpu(self):
         """Nothing to move: the state is already in host memory."""

@@ -206,6 +206,26 @@ class EPShardedEmbeddingTable(MegatronModule):
         """Number of rows owned by this rank."""
         return self.row_end - self.row_start
 
+    def _save_to_state_dict(self, destination, prefix, keep_vars):
+        super()._save_to_state_dict(destination, prefix, keep_vars)
+        if self.host_table_shard is not None:
+            destination[prefix + "weight"] = self.host_table_shard.weight
+
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ):
+        if self.host_table_shard is not None:
+            # The host weight is not a parameter, so the default loader would report it as
+            # unexpected. Take it here; copy_weight_ also sets the FP32 main copy.
+            weight = state_dict.pop(prefix + "weight", None)
+            if weight is None:
+                missing_keys.append(prefix + "weight")
+            else:
+                self.host_table_shard.copy_weight_(weight)
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+
     def freeze_(self) -> None:
         """Stop training this table: no gradient, no optimizer state."""
         if self.host_table_shard is not None:

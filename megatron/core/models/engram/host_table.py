@@ -81,6 +81,10 @@ class HostTableShard:
         """Number of zero gradient entries (untouched rows count as zero)."""
         return self.grad.numel() - int(torch.count_nonzero(self._touched_grad()))
 
+    def refresh_master_(self) -> None:
+        """Set the FP32 main copy from the weight (after the weight was loaded alone)."""
+        self.master.copy_(self.weight)
+
     def round_master_to_weight_(self) -> None:
         """Set the weight to the FP32 main copy rounded to the weight dtype."""
         self.weight.copy_(self.master)
