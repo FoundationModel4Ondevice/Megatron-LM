@@ -11,6 +11,7 @@ state offloaded to the CPU (``--engram-offload-optimizer-state``).
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import replace
 from typing import TYPE_CHECKING, Dict, Iterable, Iterator, List, Optional, Tuple
 
@@ -19,6 +20,7 @@ import torch
 from ..dist_checkpointing.dict_utils import nested_values
 from ..dist_checkpointing.mapping import ShardedTensor
 from ..optimizer_param_scheduler import ParamGroupOverride
+from .cpu_offloading.hybrid_optimizer import default_cpu_optimizer_num_threads
 from .optimizer import MegatronOptimizer
 from .optimizer_config import OptimizerConfig, ParamKey
 
@@ -73,8 +75,22 @@ class HostTableOptimizer(MegatronOptimizer):
         self.shards = shards
         self.masters = masters
         self.grad_stats_parallel_group = grad_stats_group
+        # torchrun leaves each rank one thread; the hybrid device optimizer's rule applies.
+        self.cpu_num_threads = config.optimizer_cpu_num_threads or (
+            default_cpu_optimizer_num_threads()
+        )
         # Set when a checkpoint gave the state without its step (see adopt_chain_step).
         self._step_pending = False
+
+    @contextlib.contextmanager
+    def _cpu_threads(self):
+        previous = torch.get_num_threads()
+        if self.cpu_num_threads is not None:
+            torch.set_num_threads(self.cpu_num_threads)
+        try:
+            yield
+        finally:
+            torch.set_num_threads(previous)
 
     def get_parameters(self) -> List[torch.nn.Parameter]:
         """None: the host main copies must not reach GPU-side gradient utilities."""
@@ -109,7 +125,7 @@ class HostTableOptimizer(MegatronOptimizer):
             factor = coefficient.clamp_max_(1.0).to(torch.float32)
         else:
             factor = max_norm / (total_norm + 1.0e-6)
-            if factor >= 1.0:
+            if not factor < 1.0:  # also a NaN norm, as clip_grad_by_total_norm_fp32
                 return
         for _, shard in self.shards:
             shard.scale_grad_(factor)
@@ -123,12 +139,13 @@ class HostTableOptimizer(MegatronOptimizer):
     @torch.no_grad()
     def step_with_ready_grads(self) -> bool:
         """One AdamW update of the main copies, rounded into the tables."""
-        for master, (_, shard) in zip(self.masters, self.shards):
-            master.grad = shard.grad
-        self.optimizer.step()
-        for master, (_, shard) in zip(self.masters, self.shards):
-            master.grad = None
-            shard.round_master_to_weight_()
+        with self._cpu_threads():
+            for master, (_, shard) in zip(self.masters, self.shards):
+                master.grad = shard.grad
+            self.optimizer.step()
+            for master, (_, shard) in zip(self.masters, self.shards):
+                master.grad = None
+                shard.round_master_to_weight_()
         return True
 
     def _current_step(self) -> int:
@@ -162,15 +179,15 @@ class HostTableOptimizer(MegatronOptimizer):
         )
 
     def _state_tensors(self, master, shard, is_loading: bool) -> Dict[str, torch.Tensor]:
+        state = self.optimizer.state[master]
         if is_loading:
             # Separate targets: loading the model state also writes the main copy (from the
-            # BF16 weight), and would overwrite an FP32 main copy loaded in place.
-            return {key: torch.empty_like(shard.master) for key in _STATE_KEYS}
-        state = self.optimizer.state[master]
-        if "exp_avg" not in state:  # before the first step
-            state = {
-                "exp_avg": torch.zeros_like(shard.master),
-                "exp_avg_sq": torch.zeros_like(shard.master),
+            # BF16 weight), and would overwrite an FP32 main copy loaded in place. They hold
+            # the current state, which a key skipped by a non-strict load then keeps.
+            return {
+                "param": shard.master.clone(),
+                "exp_avg": state["exp_avg"].clone(),
+                "exp_avg_sq": state["exp_avg_sq"].clone(),
             }
         return {
             "param": shard.master,
@@ -229,6 +246,12 @@ class HostTableOptimizer(MegatronOptimizer):
             step = steps.pop() if steps else None
         for master, (name, shard) in zip(self.masters, self.shards):
             loaded = state_dict["host_table_state"][name]
+            for key in _STATE_KEYS:
+                if tuple(loaded[key].shape) != tuple(shard.master.shape):
+                    raise ValueError(
+                        f"Engram host table {name}: {key} has shape {tuple(loaded[key].shape)}, "
+                        f"expected {tuple(shard.master.shape)}."
+                    )
             shard.master.copy_(loaded["param"])
             self.optimizer.state[master] = {
                 "exp_avg": loaded["exp_avg"].to(torch.float32).contiguous(),
@@ -307,5 +330,13 @@ def build_host_table_optimizer(
         weight_decay=config.weight_decay,
         fused=True,
     )
+    for master in masters:
+        # Allocated now, as torch would at the first step, so a host that cannot hold the
+        # moments fails at startup rather than hours later on some ranks only.
+        inner.state[master] = {
+            "step": torch.tensor(0.0, dtype=torch.float32),
+            "exp_avg": torch.zeros_like(master, memory_format=torch.preserve_format),
+            "exp_avg_sq": torch.zeros_like(master, memory_format=torch.preserve_format),
+        }
     # Each EP rank owns distinct rows; TP and expert-DP replicas are excluded by validation.
     return HostTableOptimizer(inner, config, shards, masters, found[0][1].ep_group)

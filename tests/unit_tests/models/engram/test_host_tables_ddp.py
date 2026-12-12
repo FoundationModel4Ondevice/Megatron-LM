@@ -129,3 +129,48 @@ def test_bf16_gradient_accumulation_is_rejected():
             )
     finally:
         Utils.destroy_model_parallel()
+
+
+class _Sized:
+    """A process group that reports another size; everything else is the real group's."""
+
+    def __init__(self, group, size):
+        self._group, self._size = group, size
+
+    def size(self):
+        return self._size
+
+    def __getattr__(self, name):
+        return getattr(self._group, name)
+
+
+@pytest.mark.parametrize(
+    "group, message",
+    [
+        ("expt_dp_group", "expert data-parallel"),
+        ("tp_group", "tensor-parallel"),
+        ("dp_cp_group", "context-parallel"),
+    ],
+)
+def test_unsupported_topology_is_rejected_in_core(monkeypatch, group, message):
+    # Core callers can build host tables without the training-side validation.
+    from megatron.core.process_groups_config import ProcessGroupCollection
+
+    setup = ProcessGroupCollection.setup_process_groups_for_ddp
+
+    def resized(*args, **kwargs):
+        groups = setup(*args, **kwargs)
+        groups[group] = _Sized(groups[group], 2)
+        return groups
+
+    monkeypatch.setattr(ProcessGroupCollection, "setup_process_groups_for_ddp", resized)
+    Utils.initialize_model_parallel()
+    try:
+        with pytest.raises(ValueError, match=message):
+            DistributedDataParallel(
+                TransformerConfig(num_attention_heads=1, num_layers=1),
+                DistributedDataParallelConfig(grad_reduce_in_fp32=True),
+                _Toy().cuda(),
+            )
+    finally:
+        Utils.destroy_model_parallel()

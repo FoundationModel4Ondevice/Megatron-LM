@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from megatron.core.models.engram.distributed_embedding import EPShardedMultiTableEmbedding
+from megatron.core.models.engram.host_table import HostTableShard
 
 from ._test_utils import make_module_config
 
@@ -114,3 +115,22 @@ def test_frozen_host_table_gathers_only():
         assert table.host_table_shard.grad is None
     output = host(_random_ids(torch.Generator().manual_seed(0), (2, 3)))
     assert not output.requires_grad
+
+
+def test_copy_weight_rejects_a_wrong_shape():
+    shard = HostTableShard(5, DIM, torch.bfloat16, trainable=True)
+    with pytest.raises(ValueError, match="shape"):
+        shard.copy_weight_(torch.zeros(1, DIM))
+
+
+def test_staging_grows_geometrically():
+    # Pinned blocks are cached and never returned: growing to each new count piles them up.
+    shard = HostTableShard(64, DIM, torch.bfloat16, trainable=False)
+    device = torch.device("cuda")
+    shard.gather(torch.arange(10), device)
+    assert shard._staging.shape[0] == 10
+    shard.gather(torch.arange(11), device)
+    assert shard._staging.shape[0] == 20
+    pointer = shard._staging.data_ptr()
+    shard.gather(torch.arange(15), device)
+    assert shard._staging.data_ptr() == pointer

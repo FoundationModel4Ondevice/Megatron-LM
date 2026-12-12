@@ -212,7 +212,7 @@ def test_skipped_step_changes_nothing():
     assert not success
     for (weight, master), (_, shard) in zip(before, child.shards):
         assert torch.equal(shard.weight, weight) and torch.equal(shard.master, master)
-    assert all(not child.optimizer.state[param] for param in child.masters)
+    assert all(int(child.optimizer.state[param]["step"]) == 0 for param in child.masters)
 
 
 def test_scheduler_sets_host_group_lr():
@@ -265,3 +265,46 @@ def test_params_norm_includes_host_tables(run_config):
         table.host_table_shard.master.fill_(2.0)
 
     assert calc_params_l2_norm([ddp]) == pytest.approx(2.0 * (sum(TABLE_SIZES) * DIM) ** 0.5)
+
+
+def _host_child(optimizer):
+    return next(c for c in optimizer.chained_optimizers if isinstance(c, HostTableOptimizer))
+
+
+def test_nan_norm_leaves_host_grads_alone():
+    # clip_grad_by_total_norm_fp32 skips scaling when the norm is NaN (nan < 1.0 is False).
+    _, optimizer = _build(True)
+    child = _host_child(optimizer)
+    for _, shard in child.shards:
+        shard.grad[0] = 1.0
+        shard.touched[0] = True
+
+    child.clip_with_total_norm(float("nan"), 1.0)
+
+    assert all(
+        torch.equal(shard.grad[0], torch.ones_like(shard.grad[0])) for _, shard in child.shards
+    )
+
+
+def test_moments_exist_before_the_first_step():
+    # Allocated at startup, so a host that cannot hold them fails there, not at step 1.
+    _, optimizer = _build(True)
+    for state, (_, shard) in zip(_host_table_state(optimizer), _host_child(optimizer).shards):
+        for key in ("exp_avg", "exp_avg_sq"):
+            assert state[key].shape == shard.master.shape and not state[key].any()
+
+
+def test_step_uses_the_configured_cpu_threads():
+    _, optimizer = _build(True, optimizer_cpu_num_threads=3)
+    child = _host_child(optimizer)
+    seen, step = [], child.optimizer.step
+
+    def recording_step(*args, **kwargs):
+        seen.append(torch.get_num_threads())
+        return step(*args, **kwargs)
+
+    child.optimizer.step = recording_step
+    before = torch.get_num_threads()
+    child.step_with_ready_grads()
+
+    assert seen == [3] and torch.get_num_threads() == before

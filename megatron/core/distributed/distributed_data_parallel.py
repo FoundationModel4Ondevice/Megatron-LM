@@ -345,6 +345,8 @@ class DistributedDataParallel(_BaseDataParallel):
             for module in self.module.modules()
             if getattr(module, "host_table_shard", None) is not None
         ]
+        if self.host_table_shards:
+            self._check_host_table_topology()
         if self.host_table_shards and not self.ddp_config.grad_reduce_in_fp32:
             # The host gradient is accumulated in FP32; BF16 accumulation of the other
             # gradients would make the tables the only exception (--grad-reduce-in-bf16).
@@ -776,6 +778,22 @@ class DistributedDataParallel(_BaseDataParallel):
         for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
             bucket_group.finish_grad_sync(force_all_reduce=force_all_reduce)
         self._finish_host_table_grads()
+
+    def _check_host_table_topology(self) -> None:
+        """Reject the layouts in which the host gradient would need a reduction it never gets.
+
+        Each EP rank owns distinct rows and gets their whole gradient through the lookup's
+        all-to-all. Expert-DP replicas would update the same rows from different data, and TP
+        or CP ranks would hold partial sums: the host gradient has no such reduction.
+        """
+        context_parallel = self.dp_cp_group.size() // self.dp_group.size()
+        for size, name in (
+            (self.expt_dp_group.size(), "expert data-parallel"),
+            (self.tp_group.size(), "tensor-parallel"),
+            (context_parallel, "context-parallel"),
+        ):
+            if size != 1:
+                raise ValueError(f"Engram host tables require a {name} size of 1, got {size}.")
 
     def _finish_host_table_grads(self):
         """Check, then scale, the host table gradients as the expert buckets are.

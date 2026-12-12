@@ -54,6 +54,12 @@ class HostTableShard:
 
     def copy_weight_(self, src: Tensor) -> None:
         """Set the weight (and the FP32 main copy when trainable) from ``src``."""
+        if tuple(src.shape) != tuple(self.weight.shape):
+            # copy_ would broadcast a [1, dim] source over every row.
+            raise ValueError(
+                f"Engram host table shape mismatch: got {tuple(src.shape)}, expected "
+                f"{tuple(self.weight.shape)}."
+            )
         self.weight.copy_(src)
         if self.master is not None:
             self.master.copy_(self.weight)
@@ -105,8 +111,11 @@ class HostTableShard:
             # The previous host-to-device copy may still read the staging buffer.
             self._staging_free.synchronize()
         if self._staging is None or self._staging.shape[0] < count:
+            # Grow geometrically: the host allocator caches retired pinned blocks and never
+            # returns them, so growing to each new request count would pile them up.
+            capacity = max(count, 1, 2 * (0 if self._staging is None else self._staging.shape[0]))
             self._staging = torch.empty(
-                (max(count, 1), self.weight.shape[1]), dtype=self.weight.dtype, pin_memory=True
+                (capacity, self.weight.shape[1]), dtype=self.weight.dtype, pin_memory=True
             )
         staging = self._staging[:count]
         torch.index_select(self.weight, 0, ids, out=staging)

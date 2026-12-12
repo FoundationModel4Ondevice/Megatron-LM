@@ -158,3 +158,32 @@ def test_save_after_resume_with_plain_dense_optimizer(tmp_path_dist_ckpt):
 
     with TempNamedDir(tmp_path_dist_ckpt / "plain_resave", sync=True) as directory:
         _save(resumed_ddp, resumed_optimizer, directory)
+
+
+def test_load_targets_hold_the_current_state():
+    # A key a non-strict load skips must leave the current state, not uninitialized memory.
+    ddp, optimizer = _build(True)
+    child = _host_child(optimizer)
+    template = child.sharded_state_dict(
+        _model_state(ddp), is_loading=True, metadata=FULLY_RESHARDABLE
+    )
+    for name, shard in child.shards:
+        targets = template["host_table_state"][name]
+        assert torch.equal(targets["param"].data, shard.master)
+        assert targets["param"].data.data_ptr() != shard.master.data_ptr()
+        assert not targets["exp_avg"].data.any() and not targets["exp_avg_sq"].data.any()
+
+
+def test_wrong_shaped_optimizer_state_is_rejected():
+    ddp, optimizer = _build(True)
+    child = _host_child(optimizer)
+    name, shard = child.shards[0]
+    state = {
+        "host_table_state": {
+            n: {key: torch.zeros_like(s.master) for key in ("param", "exp_avg", "exp_avg_sq")}
+            for n, s in child.shards
+        }
+    }
+    state["host_table_state"][name]["param"] = torch.zeros(1, shard.master.shape[1])
+    with pytest.raises(ValueError, match="shape"):
+        child.load_state_dict(state)

@@ -187,8 +187,18 @@ no FSDP, no CUDA graphs, no `--dsa-indexer-clip-grad`, and dist-ckpt with
 with host tables; the reverse direction is not supported.
 
 The row copies, the gradient accumulation and the AdamW update run on the critical path. The
-update is dense over the whole table at host memory bandwidth, so it adds about
-18 bytes / (host memory bandwidth) per locally owned table parameter to every step.
+update is dense over the whole table: per locally owned table parameter it reads the FP32
+gradient and reads and writes the main copy and both moments (28 bytes), then rounds the main
+copy into the weight (6 more bytes). It therefore adds about 34 bytes / (host memory bandwidth)
+per locally owned parameter to every step; measure it on the target host. The update runs with
+`--optimizer-cpu-num-threads` threads, by default the cores divided by the local ranks. Its
+moments are allocated at startup, so host memory for about 18 bytes per locally owned
+parameter must be free before the first step, plus about 12 bytes per parameter while a
+checkpoint is loaded.
+
+When `--use-cpu-initialization` is not set, each table's local rows are initialized on the
+GPU, with the draws of a GPU table, and then moved to the host, one table at a time. Use
+`--use-cpu-initialization` when a single table's rows do not fit in free GPU memory.
 
 ## Checkpointing
 
