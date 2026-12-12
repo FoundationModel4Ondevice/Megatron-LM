@@ -70,6 +70,21 @@ class HostTableShard:
         self.grad.index_fill_(0, self.touched.nonzero().squeeze(1), 0.0)
         self.touched.zero_()
 
+    def _touched_grad(self) -> Tensor:
+        return self.grad.index_select(0, self.touched.nonzero().squeeze(1))
+
+    def grad_sum_of_squares(self) -> Tensor:
+        """Sum of the squared gradient entries, accumulated in FP64 (a host scalar)."""
+        return torch.linalg.vector_norm(self._touched_grad(), dtype=torch.float64).square()
+
+    def count_grad_zeros(self) -> int:
+        """Number of zero gradient entries (untouched rows count as zero)."""
+        return self.grad.numel() - int(torch.count_nonzero(self._touched_grad()))
+
+    def round_master_to_weight_(self) -> None:
+        """Set the weight to the FP32 main copy rounded to the weight dtype."""
+        self.weight.copy_(self.master)
+
     def grad_norm(self) -> Tensor:
         """FP32 L2 norm of the gradient (a host scalar)."""
         return torch.linalg.vector_norm(

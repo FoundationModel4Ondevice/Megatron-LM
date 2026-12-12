@@ -39,7 +39,9 @@ class _Toy(torch.nn.Module):
 def ddp(request):
     Utils.initialize_model_parallel()
     torch.manual_seed(0)
-    ddp_config = DistributedDataParallelConfig(**getattr(request, "param", {}))
+    ddp_config = DistributedDataParallelConfig(
+        **{"grad_reduce_in_fp32": True, **getattr(request, "param", {})}
+    )
     model = DistributedDataParallel(
         TransformerConfig(num_attention_heads=1, num_layers=1), ddp_config, _Toy().cuda()
     )
@@ -114,3 +116,16 @@ def test_nan_check_covers_host_grads(ddp):
 
     with pytest.raises(RuntimeError, match="NaN"):
         ddp.finish_grad_sync()
+
+
+def test_bf16_gradient_accumulation_is_rejected():
+    Utils.initialize_model_parallel()
+    try:
+        with pytest.raises(ValueError, match="grad_reduce_in_fp32"):
+            DistributedDataParallel(
+                TransformerConfig(num_attention_heads=1, num_layers=1),
+                DistributedDataParallelConfig(grad_reduce_in_fp32=False),
+                _Toy().cuda(),
+            )
+    finally:
+        Utils.destroy_model_parallel()

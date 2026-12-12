@@ -345,6 +345,13 @@ class DistributedDataParallel(_BaseDataParallel):
             for module in self.module.modules()
             if getattr(module, "host_table_shard", None) is not None
         ]
+        if self.host_table_shards and not self.ddp_config.grad_reduce_in_fp32:
+            # The host gradient is accumulated in FP32; BF16 accumulation of the other
+            # gradients would make the tables the only exception (--grad-reduce-in-bf16).
+            raise ValueError(
+                "Engram host tables require grad_reduce_in_fp32=True "
+                "(do not use --grad-reduce-in-bf16)."
+            )
 
         # Allocate buffers for each group.
         self.buffers = []
