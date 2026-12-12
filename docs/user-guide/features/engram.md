@@ -159,8 +159,11 @@ precision, a table parameter is expected to take about 6 bytes of GPU memory ins
 per locally owned table parameter (main weight, two moments and a pinned gradient copy). The
 update is dense, as on the GPU. The flag works with Adam only, because the hybrid device
 optimizer needs `--use-precision-aware-optimizer`, which requires `--optimizer adam`; with Muon
-it is rejected. A checkpoint resumes only with the same setting of this flag as when it was
-saved. The same selection is available without this flag as
+it is rejected. With the distributed optimizer, a checkpoint can be resumed with the flag
+switched on or off; the tables' optimizer state is then loaded on the CPU or the GPU. The other
+parameters keep their precision-aware optimizer settings (moment and main weight dtypes) when
+the distributed optimizer and TransformerEngine's FusedAdam are used without FP8 training.
+The same selection is available without this flag as
 `--optimizer-cpu-offload-param-attrs is_engram_embedding`.
 
 ## Checkpointing

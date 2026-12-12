@@ -1,6 +1,8 @@
 # Copyright (c) 2025, NVIDIA CORPORATION and Alibaba PAI. All rights reserved.
+import contextlib
+import os
 from collections import defaultdict
-from typing import Dict
+from typing import Any, Dict, Optional
 
 import torch
 
@@ -11,6 +13,24 @@ def _param_generator(cpu_optimizer):
     for group in cpu_optimizer.param_groups:
         for param in group["params"]:
             yield param
+
+
+def default_cpu_optimizer_num_threads() -> Optional[int]:
+    """Threads for the CPU optimizer step when none are configured.
+
+    torchrun sets OMP_NUM_THREADS=1 for every rank unless it is set, which leaves the CPU
+    optimizer one core. In that case, use the cores this process may run on, divided by the
+    local ranks (LOCAL_WORLD_SIZE), which share them. None leaves torch's setting as it is.
+    """
+    if torch.get_num_threads() > 1:
+        return None
+    try:
+        cores = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        cores = os.cpu_count() or 1
+    local_ranks = max(1, int(os.environ.get("LOCAL_WORLD_SIZE", "1") or 1))
+    threads = cores // local_ranks
+    return threads if threads > 1 else None
 
 
 class HybridDeviceOptimizer(torch.optim.Optimizer):
@@ -32,6 +52,24 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
             {"params": other_params},
         ]
         optimizer = HybridDeviceOptimizer(param_groups, offload_fraction=0.0, ...)
+
+    `gpu_optimizer_kwargs` are passed to the constructor of the GPU optimizer.
+    When they ask it to keep master weights (`master_weights=True`, as
+    TransformerEngine's FusedAdam does for the precision-aware optimizer), the
+    parameters that stay on the GPU are handed to it as they are: their master
+    weights, moments and state dtypes are those of the GPU optimizer
+    (`master_weight_dtype`, `exp_avg_dtype`, `store_param_remainders`, ...),
+    exactly as without CPU offload, and only the offloaded parameters get an FP32
+    copy on the CPU. Without them, every parameter updated in FP32 gets an FP32
+    copy, also on the GPU.
+
+    The CPU optimizer step runs with `cpu_optimizer_num_threads` threads (by
+    default, see `default_cpu_optimizer_num_threads`). The updated FP32 copies
+    are rounded to the GPU parameter's dtype on the CPU, into a staging buffer,
+    and copied as such: half the bytes of an FP32 copy for BF16 parameters, and
+    no FP32 buffer on the GPU. The rounding is that of a cast on the GPU.
+    Gradients in a lower precision than the CPU copy are moved likewise and cast
+    on the CPU.
 
     It supports bf16 mixed-precision training. Additionally, the optimizer
     implements overlapping operations for improved performance, including
@@ -70,11 +108,17 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         main_params_rounding: rounding.RoundingMode = "nearest",
         main_params_rounding_seed: int = 0,
         defer_sub_optimizer_init: bool = False,
+        gpu_optimizer_kwargs: Optional[Dict[str, Any]] = None,
+        cpu_optimizer_num_threads: Optional[int] = None,
         **kwargs,
     ):
         super(HybridDeviceOptimizer, self).__init__(
             params,
             defaults={
+                # Part of defaults so that the optimizer that DistributedOptimizer rebuilds
+                # from them builds its GPU optimizer the same way.
+                "gpu_optimizer_kwargs": gpu_optimizer_kwargs,
+                "cpu_optimizer_num_threads": cpu_optimizer_num_threads,
                 "offload_fraction": offload_fraction,
                 "cpu_optimizer_cls": cpu_optimizer_cls,
                 "gpu_optimizer_cls": gpu_optimizer_cls,
@@ -98,6 +142,20 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         self.main_params_rounding = main_params_rounding
         self.main_params_rounding_seed = main_params_rounding_seed
         self.sub_optimizer_kwargs = kwargs
+        self.gpu_optimizer_kwargs = dict(gpu_optimizer_kwargs or {})
+        if cpu_optimizer_num_threads is not None and cpu_optimizer_num_threads < 1:
+            raise ValueError(
+                f"cpu_optimizer_num_threads must be positive, got {cpu_optimizer_num_threads}"
+            )
+        self.cpu_optimizer_num_threads = (
+            cpu_optimizer_num_threads
+            if cpu_optimizer_num_threads is not None
+            else default_cpu_optimizer_num_threads()
+        )
+        # The GPU optimizer keeps the master weights of the parameters it owns.
+        self._gpu_keeps_master_weights = bool(self.gpu_optimizer_kwargs.get("master_weights"))
+        # Parameters handed to the GPU optimizer as they are, see _init_sub_optimizers.
+        self._gpu_native_params = set()
 
         # DistributedOptimizer reads only param_groups and defaults from the optimizer that
         # the factory builds, then builds a new one over its shards. Building the
@@ -120,6 +178,11 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
                 if param in self.gpu_params_map_cpu_copy:
                     # Skip if the param is offloaded to CPU, it should be handled
                     # in the following part.
+                    continue
+                if param in self._gpu_native_params and self.gpu_optimizer_kwargs.get(
+                    "use_decoupled_grad"
+                ):
+                    # The GPU optimizer reads param.decoupled_grad itself.
                     continue
                 grad = getattr(param, "decoupled_grad", param.grad)
                 inner_param.grad = grad.to(inner_param.dtype) if grad is not None else None
@@ -145,8 +208,68 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
                     )
 
                 param.grad = self.cpu_copy_map_grad[param]
-                self.cpu_copy_map_grad[param].data.copy_(grad, non_blocking=True)
+                if grad.dtype != param.dtype and grad.dtype.itemsize < param.dtype.itemsize:
+                    # Move the gradient in its own (lower) precision and cast it on the CPU
+                    # once it has arrived (see _cast_staged_grads): fewer bytes over PCIe and
+                    # no cast buffer on the GPU.
+                    staging = self._d2h_grad_staging.get(param)
+                    if staging is None or staging.dtype != grad.dtype:
+                        staging = torch.empty(
+                            param.shape,
+                            dtype=grad.dtype,
+                            pin_memory=self.pin_cpu_grads,
+                            device="cpu",
+                        )
+                        self._d2h_grad_staging[param] = staging
+                    staging.copy_(grad, non_blocking=True)
+                    self._staged_grads.setdefault(optimizer, []).append(param)
+                else:
+                    self.cpu_copy_map_grad[param].data.copy_(grad, non_blocking=True)
             self._cpu_optimizer_map_data_event[optimizer] = self._d2h_stream.record_event()
+
+    def _cast_staged_grads(self, optimizer):
+        """Cast the gradients moved in a lower precision, once their D2H copy is complete."""
+        for param in self._staged_grads.pop(optimizer, ()):
+            self.cpu_copy_map_grad[param].copy_(self._d2h_grad_staging[param])
+
+    def _cpu_threads(self):
+        """Run the CPU optimizers with cpu_optimizer_num_threads threads, then restore."""
+        threads = self.cpu_optimizer_num_threads
+        if threads is None or threads == torch.get_num_threads():
+            return contextlib.nullcontext()
+
+        @contextlib.contextmanager
+        def scope():
+            previous = torch.get_num_threads()
+            torch.set_num_threads(threads)
+            try:
+                yield
+            finally:
+                torch.set_num_threads(previous)
+
+        return scope()
+
+    def _copy_to_gpu_through_staging(self, gpu_param, cpu_param):
+        """Round ``cpu_param`` to ``gpu_param``'s dtype on the CPU and copy that to the GPU.
+
+        Called on the H2D stream. The staging buffer of a parameter is written again only
+        after its previous copy to the GPU has completed.
+        """
+        staging = self._h2d_staging.get(cpu_param)
+        if staging is None:
+            staging = torch.empty(
+                cpu_param.shape,
+                dtype=gpu_param.dtype,
+                pin_memory=self.pin_cpu_params,
+                device="cpu",
+            )
+            self._h2d_staging[cpu_param] = staging
+        previous_copy = self._h2d_staging_event.pop(cpu_param, None)
+        if previous_copy is not None:
+            previous_copy.synchronize()
+        staging.copy_(cpu_param.data)
+        gpu_param.data.copy_(staging, non_blocking=True)
+        self._h2d_staging_event[cpu_param] = self._h2d_stream.record_event()
 
     def _register_param_copy_back_gpu_hook(self):
         def param_copy_back_gpu_hook_closure():
@@ -155,6 +278,12 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
                 with torch.cuda.stream(self._h2d_stream):
                     for param in _param_generator(optimizer):
                         gpu_param = self.cpu_copys_map_gpu_param[param]
+                        if (
+                            self.main_params_rounding == "nearest"
+                            and gpu_param.dtype != param.dtype
+                        ):
+                            self._copy_to_gpu_through_staging(gpu_param, param)
+                            continue
                         rounding.round(
                             gpu_param.data,
                             param.data,
@@ -191,7 +320,7 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
             elif self.param_update_in_fp32:
                 optimizer.register_step_post_hook(fp32_param_copy_back_gpu_hook_closure())
 
-    def step(self, closure=None):
+    def step(self, closure=None, _skip_gpu_native=False):
         """
         Override the step method to perform the following operations:
             1. Sync the HDO param_groups to sub-optimizers.
@@ -210,14 +339,18 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
             self._set_sub_optimizer_grads()
 
         # Step the sub-optimizers.
-        if self.gpu_optimizer:
+        # dummy_step skips the GPU optimizer when it owns only native parameters, whose
+        # state it has allocated instead.
+        if self.gpu_optimizer and not (_skip_gpu_native and self._gpu_native_params):
             self.gpu_optimizer.step(closure)
 
-        for cpu_optimizer in self.cpu_optimizers:
-            d2h_event = self._cpu_optimizer_map_data_event.pop(cpu_optimizer, None)
-            if d2h_event is not None:
-                d2h_event.synchronize()
-            cpu_optimizer.step(closure)
+        with self._cpu_threads():
+            for cpu_optimizer in self.cpu_optimizers:
+                d2h_event = self._cpu_optimizer_map_data_event.pop(cpu_optimizer, None)
+                if d2h_event is not None:
+                    d2h_event.synchronize()
+                self._cast_staged_grads(cpu_optimizer)
+                cpu_optimizer.step(closure)
 
         # Sync state and param_groups to HDO after each step.
         # NOTE: It is possible for the optimizer to change the properties
@@ -255,9 +388,18 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
             self.cpu_optimizers = [self.cpu_optimizer_cls(self.cpu_param_groups)]
 
         if len(self.gpu_param_groups) > 0:
-            self.gpu_optimizer = self.gpu_optimizer_cls(self.gpu_param_groups)
+            self.gpu_optimizer = self.gpu_optimizer_cls(
+                self.gpu_param_groups, **self.gpu_optimizer_kwargs
+            )
         else:
             self.gpu_optimizer = None
+        # With master weights kept by the GPU optimizer, no GPU-owned parameter has a copy:
+        # the GPU optimizer updates the parameter itself and owns its master weight.
+        self._gpu_native_params = set()
+        if self._gpu_keeps_master_weights:
+            self._gpu_native_params = {
+                param for group in self.gpu_param_groups for param in group["params"]
+            }
 
         self.cpu_copy_map_grad: Dict[torch.Tensor, torch.Tensor] = defaultdict(torch.Tensor)
         self._d2h_stream = torch.cuda.current_stream()
@@ -266,9 +408,16 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
             self._d2h_stream = torch.cuda.Stream()
             self._h2d_stream = torch.cuda.Stream()
         self._cpu_optimizer_map_data_event = dict()
+        # CPU buffers in the GPU-side dtype for the D2H gradient and H2D parameter copies.
+        self._d2h_grad_staging: Dict[torch.Tensor, torch.Tensor] = {}
+        self._staged_grads: Dict[torch.optim.Optimizer, list] = {}
+        self._h2d_staging: Dict[torch.Tensor, torch.Tensor] = {}
+        self._h2d_staging_event: Dict[torch.Tensor, Any] = {}
 
-        self._register_param_copy_back_gpu_hook()
+        # Set before the hooks are registered: registering them reads self.sub_optimizers,
+        # which would otherwise initialize the sub-optimizers again, without end.
         self._sub_optimizers_initialized = True
+        self._register_param_copy_back_gpu_hook()
 
     @staticmethod
     def build_cpu_optimizer_list(cpu_optimizer_cls, cpu_param_groups):
@@ -333,9 +482,15 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
                     if group_cpu_offload is None:
                         offload_params_numel += param.numel()
                     cpu_copy = True
-                if self.param_update_in_fp32 and param.dtype != torch.float32:
+                if (
+                    self.param_update_in_fp32
+                    and param.dtype != torch.float32
+                    and (cpu_copy or not self._gpu_keeps_master_weights)
+                ):
                     param = param.detach().clone().float()
-                    if cpu_copy and self.pin_cpu_params:
+                    if cpu_copy and self.pin_cpu_params and self.main_params_rounding != "nearest":
+                        # With nearest rounding the copy to the GPU goes through a pinned
+                        # staging buffer in the GPU dtype (_copy_to_gpu_through_staging).
                         param = param.pin_memory()
                     param_to_fp32_param[orig_param] = param
 
@@ -377,7 +532,8 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
             for param in optimizer.state:
                 orig_param = self.inner_param_to_orig_param[param]
                 new_state[orig_param] = optimizer.state[param]
-                if self.param_update_in_fp32:
+                if self.param_update_in_fp32 and param not in self._gpu_native_params:
+                    # The GPU optimizer keeps its own "master_param" state for native ones.
                     new_state[orig_param]["master_param"] = param
         self.state = new_state
 
@@ -468,6 +624,10 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
             # of native FP32 parameters and GPU-owned native FP32 parameters,
             # whose inner copy is the parameter itself. The result must not
             # depend on whether the model weights were loaded first.
+            if param in self._gpu_native_params:
+                # Its "master_param" is the GPU optimizer's own (possibly only the remainder
+                # bits of the FP32 value), set through set_scaled_state.
+                continue
             inner_param = self.param_to_inner_param[param]
             master_param = v.get("master_param")
             if master_param is not None and master_param is not inner_param:
@@ -511,6 +671,19 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
             self._cpu_offload_before_load = [
                 group.get("cpu_offload") for group in self.param_groups
             ]
+            # torch casts every floating state tensor to the dtype of its parameter, which
+            # would mangle the state of the GPU optimizer's own parameters (FP32 master
+            # weights, int16 remainders, moments in their own dtype). Keep the saved tensors
+            # to restore them after the load (see _restore_gpu_native_state).
+            self._gpu_native_state_before_load = {}
+            if self._gpu_native_params:
+                saved_state = state_dict.get("state", {})
+                for group, saved_group in zip(self.param_groups, state_dict["param_groups"]):
+                    for param, param_id in zip(group["params"], saved_group["params"]):
+                        if param in self._gpu_native_params and param_id in saved_state:
+                            self._gpu_native_state_before_load[param] = dict(
+                                saved_state[param_id]
+                            )
             if not self.param_update_in_fp32:
                 return state_dict
 
@@ -558,8 +731,81 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
             self._init_sub_optimizers()
             self._sync_hdo_param_groups_to_sub_optimizers()
             self._sync_hdo_state_to_sub_optimizers()
+            self._restore_gpu_native_state(getattr(self, "_gpu_native_state_before_load", {}))
+            self._gpu_native_state_before_load = {}
 
         self.register_load_state_dict_post_hook(post_load_state_dict_hook)
+
+    def _initialize_gpu_native_state(self, param):
+        """Allocate the GPU optimizer's state of a native parameter, as its step would."""
+        state = self.gpu_optimizer.state[param]
+        state.clear()
+        store_param_remainders = (
+            bool(self.gpu_optimizer_kwargs.get("store_param_remainders"))
+            and param.dtype == torch.bfloat16
+        )
+        try:
+            self.gpu_optimizer.initialize_state(param, store_param_remainders)
+        except TypeError:
+            # Older TransformerEngine: initialize_state(param) only.
+            self.gpu_optimizer.initialize_state(param)
+        self.state[param] = self.gpu_optimizer.state[param]
+
+    def _restore_gpu_native_state(self, saved_states):
+        """Rebuild the GPU optimizer's state of native parameters after torch's load.
+
+        torch has cast the loaded tensors to the parameter dtype, so the state is allocated
+        again in the GPU optimizer's own dtypes and the saved tensors are copied in: as they
+        are when the dtype and shape agree, otherwise as values through set_scaled_state. An
+        int16 remainder cannot be given as a value; the master weight then starts from the
+        parameter. DistributedOptimizer sets every value again through set_scaled_state.
+        """
+        for param in self._gpu_native_params:
+            if param not in saved_states and len(self.state.get(param, {})) == 0:
+                continue
+            self._initialize_gpu_native_state(param)
+            state = self.state[param]
+            for key, saved in saved_states.get(param, {}).items():
+                if not isinstance(saved, torch.Tensor):
+                    state[key] = saved
+                elif key in state and isinstance(state[key], torch.Tensor):
+                    if state[key].dtype == saved.dtype and state[key].shape == saved.shape:
+                        state[key].copy_(saved)
+                    elif saved.is_floating_point():
+                        self.gpu_optimizer.set_scaled_state(param, key, saved.float())
+
+    def is_gpu_native_param(self, param) -> bool:
+        """Whether ``param`` is updated by the GPU optimizer itself, which keeps its state."""
+        self._ensure_sub_optimizers()
+        return param in self._gpu_native_params
+
+    def get_unscaled_state(self, param, state_name):
+        """Return a state tensor of ``param`` (an outer parameter) as FP32 values.
+
+        Same contract as TransformerEngine's FusedAdam, which the distributed optimizer
+        relies on for checkpoints: the GPU optimizer's own parameters are delegated to it,
+        the state of the others is held as is (FP32, the "master_param" being the copy).
+        """
+        self._ensure_sub_optimizers()
+        if param in self._gpu_native_params:
+            return self.gpu_optimizer.get_unscaled_state(param, state_name)
+        return self.state[param][state_name]
+
+    def set_scaled_state(self, param, state_name, unscaled_state):
+        """Set a state tensor of ``param`` (an outer parameter) from FP32 values.
+
+        The state of parameters that are not the GPU optimizer's own is replaced by the
+        given tensor; _sync_hdo_state_to_sub_optimizers then moves it to its owner.
+        """
+        self._ensure_sub_optimizers()
+        if param in self._gpu_native_params:
+            if len(self.gpu_optimizer.state.get(param, {})) == 0:
+                self._initialize_gpu_native_state(param)
+            self.gpu_optimizer.set_scaled_state(param, state_name, unscaled_state)
+            # One state dict for both, so _sync_hdo_state_to_sub_optimizers keeps it.
+            self.state[param] = self.gpu_optimizer.state[param]
+            return
+        self.state[param][state_name] = unscaled_state
 
     def zero_grad(self, set_to_none: bool = True):
         """
@@ -586,6 +832,11 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         them back, and the step runs at a zero learning rate.
         """
         self.update_fp32_param_by_new_param()
+        # The GPU optimizer's own parameters only need their state allocated, in the GPU
+        # optimizer's dtypes; a step would also need their decoupled gradients.
+        for param in self._gpu_native_params:
+            if len(self.gpu_optimizer.state.get(param, {})) == 0:
+                self._initialize_gpu_native_state(param)
         # Groups without an "lr" key keep the sub-optimizer default, as before.
         learning_rates = {}
         for index, group in enumerate(self.param_groups):
@@ -593,9 +844,10 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
                 learning_rates[index] = group["lr"]
                 group["lr"] = 0.0
             for param in group["params"]:
-                param.grad = torch.randn_like(param)
+                if param not in self._gpu_native_params:
+                    param.grad = torch.randn_like(param)
         try:
-            self.step()
+            self.step(_skip_gpu_native=True)
         finally:
             for index, learning_rate in learning_rates.items():
                 self.param_groups[index]["lr"] = learning_rate

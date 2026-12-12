@@ -2921,7 +2921,12 @@ def _add_training_args(parser):
     group.add_argument('--use-torch-optimizer-for-cpu-offload', action='store_true',
                        help="Use torch.optim.Optimizer instead of Megatron's optimizer in optimizer cpu offload mode.")
     group.add_argument('--overlap-cpu-optimizer-d2h-h2d', action='store_true', default=False,
-                       help='Overlap CPU optimizer step, gradients D2H and updated parameters H2D.')
+                       help='Overlap CPU optimizer step, gradients D2H and updated parameters H2D. '
+                       'Always on when parameters are selected for CPU offload.')
+    group.add_argument('--optimizer-cpu-num-threads', type=int, default=None,
+                       help='Threads for the CPU optimizer step of --optimizer-cpu-offload. '
+                       'Default: torch\'s setting, unless it is one thread (torchrun sets '
+                       'OMP_NUM_THREADS=1); then the available cores divided by the local ranks.')
     group.add_argument('--no-pin-cpu-grads', action='store_false', dest='pin_cpu_grads',
                        help='Disable pinning of CPU memory for gradients.')
     group.add_argument('--no-pin-cpu-params', action='store_false', dest='pin_cpu_params',

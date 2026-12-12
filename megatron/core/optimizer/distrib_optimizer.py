@@ -1321,10 +1321,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             for k in self.optimizer.state[sharded_model_param]:
                 if not isinstance(self.optimizer.state[sharded_model_param][k], torch.Tensor):
                     continue
-                if isinstance(self.optimizer, HybridDeviceOptimizer):
-                    tensors[k] = self.optimizer.state[sharded_model_param][k]
-                    continue
-
+                # HybridDeviceOptimizer gives the GPU optimizer's own parameters through
+                # TransformerEngine's FusedAdam and the others as it holds them.
                 tensors[k] = self.optimizer.get_unscaled_state(sharded_model_param, k)
             tensors["param"] = tensors.pop("master_param")
         else:
@@ -1440,12 +1438,6 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 if k == "step" or not isinstance(v, torch.Tensor):
                     # Scalar counters are restored separately from param_groups.
                     continue
-                if isinstance(self.optimizer, HybridDeviceOptimizer):
-                    if k == "param":
-                        k = "master_param"
-                    self.optimizer.state[sharded_model_param][k] = v
-                    continue
-
                 if k == "param":
                     self.optimizer.set_scaled_state(sharded_model_param, "master_param", v)
                 else:
@@ -2552,6 +2544,22 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                             main_param = self.optimizer.param_groups[group_index]["params"][
                                 group_order
                             ]
+                            gbuf_local_start = param_range_map["gbuf_local"].start
+                            gbuf_local_end = param_range_map["gbuf_local"].end
+                            if isinstance(
+                                self.optimizer, HybridDeviceOptimizer
+                            ) and self.optimizer.is_gpu_native_param(main_param):
+                                # The GPU optimizer keeps this state in its own dtypes.
+                                if key == "param":
+                                    main_param.data.copy_(
+                                        recv_tensor[gbuf_local_start:gbuf_local_end]
+                                    )
+                                self.optimizer.set_scaled_state(
+                                    main_param,
+                                    "master_param" if key == "param" else key,
+                                    recv_tensor[gbuf_local_start:gbuf_local_end].float(),
+                                )
+                                continue
                             if key == "param":
                                 tensor_to_copy_into = main_param
                             else:
@@ -2559,8 +2567,6 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                                 tensor_to_copy_into = optim_state[key]
 
                             # Copy states into contiguous shard.
-                            gbuf_local_start = param_range_map["gbuf_local"].start
-                            gbuf_local_end = param_range_map["gbuf_local"].end
                             tensor_to_copy_into.data.copy_(
                                 recv_tensor[gbuf_local_start:gbuf_local_end]
                             )
