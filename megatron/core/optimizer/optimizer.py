@@ -2424,6 +2424,12 @@ class ChainedOptimizer(MegatronOptimizer):
         for optimizer in self.chained_optimizers:
             if hasattr(optimizer, 'is_stub_optimizer') and optimizer.is_stub_optimizer:
                 continue
+            clip_with_total_norm = getattr(optimizer, 'clip_with_total_norm', None)
+            if clip_with_total_norm is not None:
+                # Its gradients are not .grad tensors of get_parameters() (Engram host tables).
+                if optimizer.config.clip_grad > 0.0:
+                    clip_with_total_norm(grad_norm, optimizer.config.clip_grad)
+                continue
             parameters = optimizer.get_parameters()
             if len(parameters) == 0:
                 continue

@@ -135,6 +135,7 @@ class EPShardedEmbeddingTable(MegatronModule):
         super().__init__(config=config)
         self.global_num_embeddings = global_num_embeddings
         self.embedding_dim = embedding_dim
+        self.ep_group = ep_group
         self.tp_group = tp_group
         self.expt_dp_group = expt_dp_group
         self.deterministic_mode = getattr(config, "deterministic_mode", False)
