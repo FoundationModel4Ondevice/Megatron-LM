@@ -350,10 +350,11 @@ class Engram(MegatronModule):
             ep_group=pg_collection.ep,
             tp_group=pg_collection.tp,
             expt_dp_group=pg_collection.expt_dp,
+            host_tables=engram_config.host_tables,
         )
         if engram_config.freeze_embedding:
             for table in self.embedding.tables:
-                table.weight.requires_grad_(False)
+                table.freeze_()
         factory_kwargs = {"device": device, "dtype": config.params_dtype}
         # Official Qwen PLE layout: one fused key projection over all residual streams, one
         # shared value projection, and one group RMSNorm per role. This is mathematically
