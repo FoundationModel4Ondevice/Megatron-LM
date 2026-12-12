@@ -15,6 +15,7 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict, ShardedTensor
+from megatron.core.models.engram.host_table import HostGather, HostTableShard
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.utils import get_pg_rank, get_pg_size, nvtx_range_pop, nvtx_range_push
 
@@ -129,6 +130,7 @@ class EPShardedEmbeddingTable(MegatronModule):
         ep_group=None,
         tp_group=None,
         expt_dp_group=None,
+        host_tables: bool = False,
     ) -> None:
         super().__init__(config=config)
         self.global_num_embeddings = global_num_embeddings
@@ -145,15 +147,28 @@ class EPShardedEmbeddingTable(MegatronModule):
         device = (
             torch.device("cpu") if config.use_cpu_initialization else torch.cuda.current_device()
         )
-        self.weight = nn.Parameter(
-            torch.empty(
-                (self.row_end - self.row_start, embedding_dim),
-                device=device,
-                dtype=config.params_dtype,
+        local_shape = (self.row_end - self.row_start, embedding_dim)
+        self.host_table_shard: Optional[HostTableShard] = None
+        if host_tables:
+            # Initialize where the GPU table would (same draws), then move the rows to the host.
+            # The shard stays a plain attribute: not a parameter or buffer, so module casts,
+            # DDP and the distributed optimizer leave it alone.
+            initial = torch.empty(local_shape, device=device, dtype=config.params_dtype)
+            if config.perform_initialization:
+                self._initialize_weight(init_method, initial)
+            self.host_table_shard = HostTableShard(
+                *local_shape, dtype=config.params_dtype, trainable=True
             )
+            self.host_table_shard.copy_weight_(initial)
+            del initial
+            self.weight = self.host_table_shard.weight
+            return
+
+        self.weight = nn.Parameter(
+            torch.empty(local_shape, device=device, dtype=config.params_dtype)
         )
         if config.perform_initialization:
-            self._initialize_weight(init_method)
+            self._initialize_weight(init_method, self.weight)
 
         # The row shard is distinct across EP and synchronized only over expert-DP.
         self.weight.allreduce = False
@@ -162,7 +177,7 @@ class EPShardedEmbeddingTable(MegatronModule):
         if config.sequence_parallel:
             self.weight.sequence_parallel = True
 
-    def _initialize_weight(self, init_method: Callable[[Tensor], None]) -> None:
+    def _initialize_weight(self, init_method: Callable[[Tensor], None], weight: Tensor) -> None:
         """Initialize the row shard on a forked RNG stream keyed by (table, EP rank).
 
         EP ranks own different row counts (prime table sizes never divide evenly), so drawing
@@ -174,7 +189,7 @@ class EPShardedEmbeddingTable(MegatronModule):
         """
         base_seed = torch.initial_seed() % (2**31)
         shard_seed = base_seed + 100003 * self.global_num_embeddings + self.ep_rank
-        devices = [self.weight.device] if self.weight.device.type == "cuda" else []
+        devices = [weight.device] if weight.device.type == "cuda" else []
         with torch.random.fork_rng(devices=devices):
             if devices:
                 torch.cuda.manual_seed(shard_seed)
@@ -183,15 +198,30 @@ class EPShardedEmbeddingTable(MegatronModule):
                 # default generator with the EP-rank-dependent shard seed, and fork_rng([])
                 # restores only the CPU state.
                 torch.default_generator.manual_seed(shard_seed)
-            init_method(self.weight)
+            init_method(weight)
 
     @property
     def local_num_embeddings(self) -> int:
         """Number of rows owned by this rank."""
         return self.row_end - self.row_start
 
+    def freeze_(self) -> None:
+        """Stop training this table: no gradient, no optimizer state."""
+        if self.host_table_shard is not None:
+            self.host_table_shard.freeze_()
+        else:
+            self.weight.requires_grad_(False)
+
     def forward(self, local_row_ids: Tensor) -> Tensor:
         """Look up owner-local row IDs."""
+        shard = self.host_table_shard
+        if shard is not None:
+            if not shard.trainable:
+                return shard.gather(local_row_ids, local_row_ids.device)
+            # A fresh leaf that requires grad puts the gather in the autograd graph even when
+            # this rank owns no requested row, so the return all-to-all's backward still runs.
+            anchor = torch.empty(0, requires_grad=True)
+            return HostGather.apply(anchor, local_row_ids, shard)
         if self.deterministic_mode:
             return _DeterministicEmbedding.apply(self.weight, local_row_ids)
         return F.embedding(local_row_ids, self.weight)
@@ -237,6 +267,7 @@ class EPShardedMultiTableEmbedding(MegatronModule):
         ep_group=None,
         tp_group=None,
         expt_dp_group=None,
+        host_tables: bool = False,
     ) -> None:
         super().__init__(config=config)
         self.table_sizes = tuple(table_sizes)
@@ -253,6 +284,7 @@ class EPShardedMultiTableEmbedding(MegatronModule):
                     ep_group=ep_group,
                     tp_group=tp_group,
                     expt_dp_group=expt_dp_group,
+                    host_tables=host_tables,
                 )
                 for table_size in self.table_sizes
             ]
@@ -260,7 +292,10 @@ class EPShardedMultiTableEmbedding(MegatronModule):
 
         # Per-table balanced-partition constants let forward resolve the owning EP rank of any
         # global row in closed form, without materializing per-request [N, ep_size] boundaries.
-        device = self.tables[0].weight.device
+        # The device a GPU table would be built on; host tables have no device of their own.
+        device = (
+            torch.device("cpu") if config.use_cpu_initialization else torch.cuda.current_device()
+        )
         bases_and_remainders = [divmod(table_size, self.ep_size) for table_size in self.table_sizes]
         self.register_buffer(
             "table_row_base",
@@ -317,8 +352,9 @@ class EPShardedMultiTableEmbedding(MegatronModule):
         for table, count in zip(self.tables, table_counts):
             values.append(table(sorted_rows.narrow(0, start, count)))
             start += count
-        output = self.tables[0].weight.new_empty((requests.shape[0], self.embedding_dim))
-        output.index_copy_(0, order, torch.cat(values))
+        values = torch.cat(values)
+        output = values.new_empty((requests.shape[0], self.embedding_dim))
+        output.index_copy_(0, order, values)
         return output
 
     def forward(self, hash_ids: Tensor) -> Tensor:

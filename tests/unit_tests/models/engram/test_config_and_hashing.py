@@ -377,6 +377,15 @@ def test_offload_optimizer_state_rejects_frozen_tables(tmp_path):
     assert replace(config, offload_optimizer_state=True).offload_optimizer_state
 
 
+def test_host_tables_reject_optimizer_offload(tmp_path):
+    config = _startup_engram_config(tmp_path)
+    assert config.host_tables is False
+    with pytest.raises(ValueError, match="engram_host_tables.*engram_offload_optimizer_state"):
+        replace(config, host_tables=True, offload_optimizer_state=True)
+    assert replace(config, host_tables=True).host_tables
+    assert replace(config, host_tables=True, freeze_embedding=True).host_tables
+
+
 def test_invalid_configuration_messages(tmp_path):
     artifact = write_tokenizer_map(tmp_path / "map.json", vocab_size=16, layer_ids=(1,))
     with pytest.raises(ValueError, match="exactly one value"):
