@@ -713,6 +713,47 @@ def _omit_empty_local_shards(param_groups: List[Dict]) -> List[Dict]:
     return [param_group for param_group in param_groups if param_group['params']]
 
 
+def _hybrid_gpu_optimizer_kwargs(
+    config: OptimizerConfig, model_chunks: List[MegatronModule]
+) -> Optional[Dict[str, Any]]:
+    """Settings of the GPU optimizer inside HybridDeviceOptimizer.
+
+    With TransformerEngine's FusedAdam, the parameters that stay on the GPU are updated by
+    it with the same precision-aware settings as without CPU offload: moments in
+    exp_avg_dtype/exp_avg_sq_dtype, master weights kept by FusedAdam in
+    main_params_dtype, remainders when store_param_remainders is set. Offloading some
+    parameters then costs the others nothing.
+
+    Only with the distributed optimizer, which hands FusedAdam the low-precision shards
+    and their decoupled gradients as it does without CPU offload. None keeps
+    HybridDeviceOptimizer's own handling (an FP32 copy of every parameter, FP32 moments):
+    without the distributed optimizer or TransformerEngine, with SGD, with FP8 training,
+    with stochastic rounding of the main params, and with Megatron FSDP.
+    """
+    if not (
+        config.optimizer == 'adam'
+        and config.use_precision_aware_optimizer
+        and config.use_distributed_optimizer
+        and not USING_PYTORCH_OPTIMIZER
+        and getattr(Adam, '__module__', '').startswith('transformer_engine')
+        and config.fp8_recipe is None
+        and config.main_params_rounding == 'nearest'
+        and not (model_chunks and isinstance(model_chunks[0], FullyShardedDataParallelV2))
+    ):
+        return None
+    kwargs: Dict[str, Any] = {
+        "adam_w_mode": config.decoupled_weight_decay,
+        "exp_avg_dtype": config.exp_avg_dtype,
+        "exp_avg_sq_dtype": config.exp_avg_sq_dtype,
+        "master_weights": True,
+        "use_decoupled_grad": True,
+        "master_weight_dtype": config.main_params_dtype,
+    }
+    if is_te_min_version("2.1.0.dev0"):
+        kwargs["store_param_remainders"] = config.store_param_remainders
+    return kwargs
+
+
 def _get_megatron_optimizer_based_on_param_groups(
     config: OptimizerConfig,
     model_chunks: List[MegatronModule],
@@ -793,7 +834,8 @@ def _get_megatron_optimizer_based_on_param_groups(
                     lr=config.lr, weight_decay=config.weight_decay, momentum=config.sgd_momentum
                 )
             offload_fraction = config.optimizer_offload_fraction
-            if _uses_cpu_offload_selection(config, param_groups):
+            selection_mode = _uses_cpu_offload_selection(config, param_groups)
+            if selection_mode:
                 # Selection mode: only the parameter groups with ``cpu_offload=True`` are
                 # offloaded. The fraction is ignored because its CLI default (1.0) would
                 # offload everything else too.
@@ -807,10 +849,17 @@ def _get_megatron_optimizer_based_on_param_groups(
                 )
             optimizer = HybridDeviceOptimizer(
                 param_groups,
+                gpu_optimizer_kwargs=_hybrid_gpu_optimizer_kwargs(config, model_chunks),
                 offload_fraction=offload_fraction,
                 cpu_optimizer_cls=cpu_optimizer_cls,
                 gpu_optimizer_cls=gpu_optimizer_cls,
-                overlap_cpu_optimizer_d2h_h2d=config.overlap_cpu_optimizer_d2h_h2d,
+                # Per-parameter CPU optimizers, so that the copies of one parameter overlap
+                # the update of the next; the same results as one CPU optimizer. Always on
+                # for selected parameters (large tables), where it is the useful setting.
+                overlap_cpu_optimizer_d2h_h2d=(
+                    config.overlap_cpu_optimizer_d2h_h2d or selection_mode
+                ),
+                cpu_optimizer_num_threads=config.optimizer_cpu_num_threads,
                 pin_cpu_grads=config.pin_cpu_grads,
                 pin_cpu_params=config.pin_cpu_params,
                 param_update_in_fp32=True,
@@ -1470,6 +1519,46 @@ def _get_megatron_fsdp_emerging_optimizer(
     return FullyShardedChainedOptimizer(optimizers)
 
 
+def _check_cpu_offload_selection_matched(
+    config: OptimizerConfig,
+    config_overrides: Optional[Dict[ParamKey, ParamGroupOverride]],
+    optimizers: List[MegatronOptimizer],
+    process_group: Optional[torch.distributed.ProcessGroup] = None,
+) -> None:
+    """Raise if parameters were selected for optimizer CPU offload but none matched.
+
+    A selection that matches nothing (a misspelled name, a missing "module." prefix) would
+    otherwise keep every optimizer state on the GPU without a word. The parameters matched on
+    any rank of ``process_group`` (WORLD if None) count: other pipeline stages or expert
+    ranks may own all of them.
+    """
+    if not config.optimizer_cpu_offload or not config_overrides:
+        return
+    if not any(
+        override is not None and override.get("cpu_offload") is True
+        for override in config_overrides.values()
+    ):
+        return
+    matched = any(
+        group.get("cpu_offload") is True
+        for optimizer in optimizers
+        for group in optimizer.param_groups
+    )
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        reports = [None] * torch.distributed.get_world_size(group=process_group)
+        torch.distributed.all_gather_object(reports, matched, group=process_group)
+        matched = any(reports)
+    if not matched:
+        raise ValueError(
+            "Parameters are selected for optimizer CPU offload (cpu_offload=True, e.g. "
+            "--optimizer-cpu-offload-param-names, --optimizer-cpu-offload-param-attrs or "
+            "--engram-offload-optimizer-state), but no parameter of the model matched on any "
+            f"rank. Selection: names={config.optimizer_cpu_offload_param_names}, "
+            f"attrs={config.optimizer_cpu_offload_param_attrs}. Parameter names include the "
+            "wrapper prefixes, such as 'module.' (use a pattern like '*engram*')."
+        )
+
+
 def _clear_high_precision_initializers(model_chunks: List[MegatronModule]) -> None:
     """Release saved initializers after all local optimizer master weights are constructed.
 
@@ -1698,6 +1787,9 @@ def get_megatron_optimizer(
 
         param_norm_check.validate()
         _clear_high_precision_initializers(model_chunks)
+        _check_cpu_offload_selection_matched(
+            config, config_overrides, optimizers, param_group_process_group
+        )
         if len(optimizers) == 1:
             return optimizers[0]
 
@@ -1808,4 +1900,7 @@ def get_megatron_optimizer(
     # and that peers agree on reduction order and tied embedding rules.
     param_norm_check.validate()
     _clear_high_precision_initializers(model_chunks)
+    _check_cpu_offload_selection_matched(
+        config, config_overrides, optimizers, param_group_process_group
+    )
     return ChainedOptimizer(optimizers)

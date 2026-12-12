@@ -236,6 +236,119 @@ def test_hybrid_state_dict_preserves_gpu_steps(
                 assert bytes_equal(a, b), f"Native resume changed {key} bytes"
 
 
+_NATIVE_GPU_KWARGS = dict(
+    adam_w_mode=True,
+    exp_avg_dtype=torch.bfloat16,
+    exp_avg_sq_dtype=torch.bfloat16,
+    master_weights=True,
+    use_decoupled_grad=True,
+    master_weight_dtype=torch.float32,
+)
+_ADAM_HYPERPARAMS = dict(lr=0.01, weight_decay=0.1, betas=(0.9, 0.95), eps=1e-8)
+
+
+def _native_hybrid(gpu_param, cpu_param):
+    return HybridDeviceOptimizer(
+        [{"params": [gpu_param]}, {"params": [cpu_param], "cpu_offload": True}],
+        offload_fraction=0.0,
+        cpu_optimizer_cls=AdamW,
+        gpu_optimizer_cls=GPUAdam,
+        gpu_optimizer_kwargs=_NATIVE_GPU_KWARGS,
+        **_ADAM_HYPERPARAMS,
+    )
+
+
+@pytest.mark.skipif(GPUAdam is Adam, reason='Requires TransformerEngine FusedAdam')
+def test_hybrid_gpu_params_keep_precision_aware_settings() -> None:
+    """GPU-owned parameters are updated by FusedAdam itself, as without CPU offload."""
+    torch.manual_seed(0)
+    gpu_param = nn.Parameter(torch.randn(256, device='cuda', dtype=torch.bfloat16))
+    cpu_param = nn.Parameter(torch.randn(128, device='cuda', dtype=torch.bfloat16))
+    reference = nn.Parameter(gpu_param.detach().clone())
+    optimizer = _native_hybrid(gpu_param, cpu_param)
+    reference_optimizer = GPUAdam([reference], **_ADAM_HYPERPARAMS, **_NATIVE_GPU_KWARGS)
+
+    assert optimizer.is_gpu_native_param(gpu_param)
+    assert not optimizer.is_gpu_native_param(cpu_param)
+    assert gpu_param not in optimizer.param_to_fp32_param, "No FP32 copy of a GPU parameter"
+    for step in range(3):
+        gradient = torch.randn(256, device='cuda', generator=None)
+        gpu_param.decoupled_grad = gradient.clone()
+        reference.decoupled_grad = gradient.clone()
+        cpu_param.decoupled_grad = torch.randn(128, device='cuda')
+        optimizer.step()
+        reference_optimizer.step()
+    torch.cuda.synchronize()
+    assert torch.equal(gpu_param, reference)
+    for name in ("exp_avg", "exp_avg_sq", "master_param"):
+        assert torch.equal(
+            optimizer.get_unscaled_state(gpu_param, name),
+            reference_optimizer.get_unscaled_state(reference, name),
+        ), name
+    assert optimizer.gpu_optimizer.state[gpu_param]["exp_avg"].dtype == torch.bfloat16
+
+
+@pytest.mark.skipif(GPUAdam is Adam, reason='Requires TransformerEngine FusedAdam')
+def test_hybrid_gpu_native_state_survives_state_dict_round_trip() -> None:
+    torch.manual_seed(0)
+    params = [
+        nn.Parameter(torch.randn(256, device='cuda', dtype=torch.bfloat16)),
+        nn.Parameter(torch.randn(128, device='cuda', dtype=torch.bfloat16)),
+    ]
+    optimizer = _native_hybrid(*params)
+    for _ in range(2):
+        for param in params:
+            param.decoupled_grad = torch.randn(param.numel(), device='cuda')
+        optimizer.step()
+    torch.cuda.synchronize()
+
+    restored_params = [nn.Parameter(param.detach().clone()) for param in params]
+    restored = _native_hybrid(*restored_params)
+    restored.load_state_dict(deepcopy(optimizer.state_dict()))
+    for name in ("exp_avg", "exp_avg_sq", "master_param"):
+        assert torch.equal(
+            restored.get_unscaled_state(restored_params[0], name),
+            optimizer.get_unscaled_state(params[0], name),
+        ), name
+
+    gradients = [torch.randn(param.numel(), device='cuda') for param in params]
+    for opt, opt_params in ((optimizer, params), (restored, restored_params)):
+        for param, gradient in zip(opt_params, gradients):
+            param.decoupled_grad = gradient.clone()
+        opt.step()
+    torch.cuda.synchronize()
+    for param, restored_param in zip(params, restored_params):
+        assert torch.equal(param, restored_param)
+
+
+@pytest.mark.parametrize('overlap', [False, True])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='Requires CUDA')
+def test_hybrid_h2d_staging_rounds_like_a_gpu_cast(overlap: bool) -> None:
+    """With round-to-nearest, the CPU rounds the FP32 master to BF16 before the copy; the
+    parameter must be the same as an FP32 copy cast on the GPU."""
+    torch.manual_seed(0)
+    param = nn.Parameter(torch.randn(4096, device='cuda', dtype=torch.bfloat16))
+    master = nn.Parameter(param.detach().float().cpu())
+    optimizer = HybridDeviceOptimizer(
+        [param],
+        offload_fraction=1.0,
+        cpu_optimizer_cls=AdamW,
+        gpu_optimizer_cls=AdamW,
+        overlap_cpu_optimizer_d2h_h2d=overlap,
+        main_params_rounding="nearest",
+        **_ADAM_HYPERPARAMS,
+    )
+    reference_optimizer = AdamW([master], **_ADAM_HYPERPARAMS)
+    for _ in range(3):
+        gradient = torch.randn(4096, device='cuda', dtype=torch.bfloat16)
+        param.grad = gradient.clone()
+        master.grad = gradient.float().cpu()
+        optimizer.step()
+        reference_optimizer.step()
+        torch.cuda.synchronize()
+        assert torch.equal(param, master.detach().cuda().to(torch.bfloat16))
+
+
 @pytest.mark.parametrize('dtype', [torch.bfloat16, torch.float32])
 @pytest.mark.skipif(GPUAdam is Adam, reason='Requires TransformerEngine FusedAdam')
 def test_hybrid_dummy_step_preserves_parameters(dtype: torch.dtype) -> None:

@@ -178,6 +178,7 @@ def get_param_group_identifier_tuple(param_group: Dict) -> tuple:
 
 
 _IS_DSA_INDEXER_INDEX = param_group_identifier_keys.index('is_dsa_indexer')
+_CPU_OFFLOAD_INDEX = param_group_identifier_keys.index('cpu_offload')
 
 _PRE_SPLIT_CHECKPOINT_HINT = (
     "\n\nThis looks like a checkpoint written before the DSA indexer was given its own "
@@ -198,22 +199,8 @@ def _is_dsa_indexer_identifier(identifier: tuple) -> bool:
 def _missing_param_group_message(identifier: tuple, saved_groups: Dict[tuple, Dict]) -> str:
     """The 'no such group' error, listing what the checkpoint did contain."""
     available_keys = '\n'.join(str(k) for k in saved_groups.keys())
-    hint = ""
-    cpu_offload_index = param_group_identifier_keys.index('cpu_offload')
-    if any(
-        saved[:cpu_offload_index] + saved[cpu_offload_index + 1 :]
-        == identifier[:cpu_offload_index] + identifier[cpu_offload_index + 1 :]
-        for saved in saved_groups.keys()
-    ):
-        hint = (
-            "The group differs from the checkpoint only in 'cpu_offload': the selection of "
-            "parameters for optimizer CPU offload (--optimizer-cpu-offload-param-names, "
-            "--optimizer-cpu-offload-param-attrs, --engram-offload-optimizer-state) must be "
-            "the same as when the checkpoint was saved.\n"
-        )
     return (
         f"Could not find parameter group with key {identifier} in loaded checkpoint.\n"
-        f"{hint}"
         f"Available keys:\n{available_keys}\n"
         f"Parameter group key definition: {param_group_identifier_keys}"
     )
@@ -266,7 +253,8 @@ def _expand_pre_split_param_groups(
 
 
 def find_saved_param_group(identifier: tuple, saved_groups: Dict[tuple, Dict]) -> Optional[Dict]:
-    """Find the saved group for ``identifier``, falling back across the DSA indexer split.
+    """Find the saved group for ``identifier``, falling back across the DSA indexer split
+    and across a change of the parameters selected for optimizer CPU offload.
 
     A checkpoint written before the indexer had its own parameter group holds one group where
     there are now two. Both of today's groups were carved out of that one and had identical
@@ -277,15 +265,29 @@ def find_saved_param_group(identifier: tuple, saved_groups: Dict[tuple, Dict]) -
     Returns None when there is no match even after the fallback, leaving the caller to raise;
     the parameters themselves are never taken from here, only the group's settings.
     """
-    group = saved_groups.get(identifier)
-    if group is not None:
-        return group
+    candidates = [identifier]
     if _is_dsa_indexer_identifier(identifier):
-        pre_split = (
+        candidates.append(
             identifier[:_IS_DSA_INDEXER_INDEX] + (False,) + identifier[_IS_DSA_INDEXER_INDEX + 1 :]
         )
-        return saved_groups.get(pre_split)
+    for candidate in candidates:
+        group = saved_groups.get(candidate)
+        if group is not None:
+            return group
+    # The selection of parameters for optimizer CPU offload may differ from the one the
+    # checkpoint was saved with (--optimizer-cpu-offload-param-names/-attrs,
+    # --engram-offload-optimizer-state). ``cpu_offload`` only says where the optimizer
+    # keeps the state, and HybridDeviceOptimizer puts the loaded state where the current
+    # selection says, so a group that differs only there gives the same settings.
+    for candidate in candidates:
+        for saved_identifier, group in saved_groups.items():
+            if _without_cpu_offload(saved_identifier) == _without_cpu_offload(candidate):
+                return group
     return None
+
+
+def _without_cpu_offload(identifier: tuple) -> tuple:
+    return identifier[:_CPU_OFFLOAD_INDEX] + identifier[_CPU_OFFLOAD_INDEX + 1 :]
 
 
 MTP_GRAD_NORM_GROUP = 'mtp'

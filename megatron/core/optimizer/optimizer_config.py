@@ -544,8 +544,15 @@ class OptimizerConfig:
     update process with the data transfer operations. This can help improve
     overall training efficiency by reducing idle time during data movement,
     allowing the optimizer to perform updates while gradients and parameters
-    are being transferred between devices.
+    are being transferred between devices. It is always on when parameters are
+    selected for CPU offload (``optimizer_cpu_offload_param_names``/``_attrs`` or a
+    ``cpu_offload=True`` override): the results are the same either way.
     """
+
+    optimizer_cpu_num_threads: Optional[int] = None
+    """Threads for the CPU optimizer step of optimizer CPU offload. None: torch's setting,
+    unless it is a single thread (torchrun sets OMP_NUM_THREADS=1 when it is not set); then
+    the cores available to the process divided by LOCAL_WORLD_SIZE."""
 
     pin_cpu_grads: bool = True
     """If True, pin the optimizer gradients to CPU memory."""
