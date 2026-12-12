@@ -129,9 +129,6 @@ class HostTableOptimizer(MegatronOptimizer):
         for master, (_, shard) in zip(self.masters, self.shards):
             master.grad = None
             shard.round_master_to_weight_()
-        # Torch AdamW counts per parameter; the groups carry the count for checkpoints and
-        # for the chained optimizer's step alignment.
-        self._set_group_step(self._current_step())
         return True
 
     def _current_step(self) -> int:
@@ -140,10 +137,6 @@ class HostTableOptimizer(MegatronOptimizer):
         }
         assert len(steps) <= 1, f"host table AdamW steps differ: {steps}"
         return steps.pop() if steps else 0
-
-    def _set_group_step(self, step: int) -> None:
-        for group in self.optimizer.param_groups:
-            group["step"] = step
 
     def step(self):
         raise NotImplementedError(
@@ -216,8 +209,12 @@ class HostTableOptimizer(MegatronOptimizer):
                 )
                 for key, tensor in self._state_tensors(master, shard, is_loading).items()
             }
+        # Torch AdamW counts per parameter. The live groups carry no step: a plain torch dense
+        # member keeps the step it loaded in its groups and never advances it, so a host step
+        # there would split the chained optimizer's common step. Only the saved groups carry it.
+        step = self._current_step()
         param_groups = [
-            {key: value for key, value in group.items() if key != "params"}
+            {**{key: value for key, value in group.items() if key != "params"}, "step": step}
             for group in self.optimizer.param_groups
         ]
         return {"host_table_state": state, "host_table_param_groups": param_groups}
@@ -246,7 +243,6 @@ class HostTableOptimizer(MegatronOptimizer):
     def _set_step(self, step: int) -> None:
         for master in self.masters:
             self.optimizer.state[master]["step"] = torch.tensor(float(step), dtype=torch.float32)
-        self._set_group_step(int(step))
 
     def adopt_chain_step(self, step) -> None:
         """Called by ChainedOptimizer.load_state_dict with the step of the other members."""
