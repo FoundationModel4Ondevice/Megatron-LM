@@ -4,6 +4,7 @@ import logging
 import math
 import weakref
 from contextlib import contextmanager
+from functools import partial
 from typing import Optional
 
 import torch
@@ -11,6 +12,7 @@ import torch
 from ..config_logger import has_config_logger_enabled, log_config_to_disk
 from ..optimizer.param_layout import FullParamLayout
 from ..process_groups_config import ProcessGroupCollection
+from ..rerun_state_machine import get_rerun_state_machine
 from ..transformer.cuda_graphs import is_graph_capturing
 from ..transformer.transformer_config import TransformerConfig
 from ..utils import PARAM_READY_CALLBACK_ATTR, is_torch_min_version, log_single_rank
@@ -333,6 +335,23 @@ class DistributedDataParallel(_BaseDataParallel):
                 expert_gradient_scaling_factor = (
                     1.0 / data_parallel_world_size
                 ) * expert_gtp_correction
+
+        # Engram host tables (megatron.core.models.engram.host_table) keep their gradient in host
+        # memory, outside the buffers below; the grad-sync, scale and zero calls cover them too.
+        # Found by attribute so this module does not import the model code.
+        self.expert_gradient_scaling_factor = expert_gradient_scaling_factor
+        self.host_table_shards = [
+            module.host_table_shard
+            for module in self.module.modules()
+            if getattr(module, "host_table_shard", None) is not None
+        ]
+        if self.host_table_shards and not self.ddp_config.grad_reduce_in_fp32:
+            # The host gradient is accumulated in FP32; BF16 accumulation of the other
+            # gradients would make the tables the only exception (--grad-reduce-in-bf16).
+            raise ValueError(
+                "Engram host tables require grad_reduce_in_fp32=True "
+                "(do not use --grad-reduce-in-bf16)."
+            )
 
         # Allocate buffers for each group.
         self.buffers = []
@@ -756,6 +775,45 @@ class DistributedDataParallel(_BaseDataParallel):
         """
         for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
             bucket_group.finish_grad_sync(force_all_reduce=force_all_reduce)
+        self._finish_host_table_grads()
+
+    def _finish_host_table_grads(self):
+        """Check, then scale, the host table gradients as the expert buckets are.
+
+        Host tables require an expert-data-parallel size of 1, so there is no collective: the
+        check and the scaling factor are the ones the expert buckets apply before theirs.
+        """
+        for index, shard in enumerate(self.host_table_shards):
+            if shard.grad is None:
+                continue
+            if self.ddp_config.check_for_nan_in_grad or self.ddp_config.check_for_large_grads:
+                self._check_host_table_grad(index, shard)
+            if self.expert_gradient_scaling_factor != 1.0:
+                shard.scale_grad_(self.expert_gradient_scaling_factor)
+
+    def _check_host_table_grad(self, index, shard):
+        rerun_state_machine = get_rerun_state_machine()
+        grad_norm = shard.grad_norm().to(torch.cuda.current_device())
+        where = f"host table #{index} in backward pass before the gradient scaling"
+        if self.ddp_config.check_for_nan_in_grad:
+            for rejection_func, name in ((torch.isnan, "NaN"), (torch.isinf, "Inf")):
+                rerun_state_machine.validate_result(
+                    result=grad_norm,
+                    rejection_func=rejection_func,
+                    message=f"found {name} in local grad norm for {where}",
+                    tolerance=0.001,
+                    fatal=True,
+                )
+        if self.ddp_config.check_for_large_grads:
+            rerun_state_machine.validate_result(
+                result=grad_norm,
+                rejection_func=partial(
+                    rerun_state_machine.is_unexpectedly_large, threshold=10, context="grads"
+                ),
+                message=f"found unexpected large grads in {where}",
+                tolerance=0.001,
+                fatal=False,
+            )
 
     def free_overlap_buffers(self):
         """Free overlap param-gather GPU buffers across all bucket groups."""
@@ -766,6 +824,9 @@ class DistributedDataParallel(_BaseDataParallel):
         """Scale all gradients inside the buffers by `scaling_factor`."""
         for buffer in self.buffers + self.expert_parallel_buffers:
             buffer.scale_gradients(scaling_factor)
+        for shard in self.host_table_shards:
+            if shard.grad is not None:
+                shard.scale_grad_(scaling_factor)
 
     def zero_grad_buffer(self):
         """
@@ -782,6 +843,9 @@ class DistributedDataParallel(_BaseDataParallel):
             buffer.reset()
         for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
             bucket_group.reset()
+        for shard in self.host_table_shards:
+            if shard.grad is not None:
+                shard.zero_grad_()
 
     def broadcast_params(self):
         """

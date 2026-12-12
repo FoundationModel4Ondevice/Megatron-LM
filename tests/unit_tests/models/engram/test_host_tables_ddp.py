@@ -1,0 +1,131 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+"""DDP scales, checks and zeroes the gradients of Engram host tables with its own buffers."""
+
+import pytest
+import torch
+
+from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
+from megatron.core.models.engram.distributed_embedding import EPShardedMultiTableEmbedding
+from megatron.core.transformer import TransformerConfig
+from tests.unit_tests.test_utilities import Utils
+
+from ._test_utils import make_module_config
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+
+TABLE_SIZES = (11, 13)
+DIM = 8
+
+
+class _Toy(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        config = make_module_config(dtype=torch.bfloat16, deterministic_mode=True)
+        self.embedding = EPShardedMultiTableEmbedding(
+            config=config,
+            table_sizes=TABLE_SIZES,
+            embedding_dim=DIM,
+            init_method=config.init_method,
+            host_tables=True,
+        )
+        self.proj = torch.nn.Linear(DIM, 1, bias=False, dtype=torch.bfloat16)
+
+    def forward(self, ids):
+        return self.proj(self.embedding(ids)).float().sum()
+
+
+@pytest.fixture
+def ddp(request):
+    Utils.initialize_model_parallel()
+    torch.manual_seed(0)
+    ddp_config = DistributedDataParallelConfig(
+        **{"grad_reduce_in_fp32": True, **getattr(request, "param", {})}
+    )
+    model = DistributedDataParallel(
+        TransformerConfig(num_attention_heads=1, num_layers=1), ddp_config, _Toy().cuda()
+    )
+    yield model
+    Utils.destroy_model_parallel()
+
+
+def _ids(seed):
+    generator = torch.Generator().manual_seed(seed)
+    return torch.stack(
+        [torch.randint(0, size, (4, 5), generator=generator) for size in TABLE_SIZES], dim=-1
+    ).cuda()
+
+
+def _shards(model):
+    return [table.host_table_shard for table in model.module.embedding.tables]
+
+
+def test_ddp_collects_host_shards(ddp):
+    assert [id(shard) for shard in ddp.host_table_shards] == [id(s) for s in _shards(ddp)]
+    buffered = {
+        param.data_ptr()
+        for buffer in ddp.buffers + ddp.expert_parallel_buffers
+        for param in buffer.params
+    }
+    assert ddp.module.proj.weight.data_ptr() in buffered
+    assert all(shard.weight.device.type == "cpu" for shard in ddp.host_table_shards)
+
+
+def test_finish_grad_sync_applies_expert_factor(ddp):
+    ddp.expert_gradient_scaling_factor = 0.25
+    ddp(_ids(0)).backward()
+    unscaled = [shard.grad.clone() for shard in ddp.host_table_shards]
+    assert all(grad.any() for grad in unscaled)
+
+    ddp.finish_grad_sync()
+
+    for shard, grad in zip(ddp.host_table_shards, unscaled):
+        assert torch.equal(shard.grad, grad * 0.25)
+
+
+def test_scale_gradients_scales_host_grads(ddp):
+    ddp(_ids(0)).backward()
+    unscaled = [shard.grad.clone() for shard in ddp.host_table_shards]
+
+    ddp.scale_gradients(torch.tensor(0.5, device="cuda"))
+
+    for shard, grad in zip(ddp.host_table_shards, unscaled):
+        assert torch.equal(shard.grad, grad * 0.5)
+
+
+def test_zero_grad_buffer_discards_previous_attempt(ddp):
+    ddp(_ids(0)).backward()
+    once = [shard.grad.clone() for shard in ddp.host_table_shards]
+    ddp(_ids(1)).backward()
+    ddp.zero_grad_buffer()
+    for shard in ddp.host_table_shards:
+        assert not shard.grad.any() and not shard.touched.any()
+
+    ddp(_ids(0)).backward()
+
+    for shard, grad in zip(ddp.host_table_shards, once):
+        assert torch.equal(shard.grad, grad)
+
+
+@pytest.mark.parametrize("ddp", [{"check_for_nan_in_grad": True}], indirect=True)
+def test_nan_check_covers_host_grads(ddp):
+    ddp(_ids(0)).backward()
+    shard = ddp.host_table_shards[1]
+    row = int(shard.touched.nonzero()[0])
+    shard.grad[row, 0] = float("nan")
+
+    with pytest.raises(RuntimeError, match="NaN"):
+        ddp.finish_grad_sync()
+
+
+def test_bf16_gradient_accumulation_is_rejected():
+    Utils.initialize_model_parallel()
+    try:
+        with pytest.raises(ValueError, match="grad_reduce_in_fp32"):
+            DistributedDataParallel(
+                TransformerConfig(num_attention_heads=1, num_layers=1),
+                DistributedDataParallelConfig(grad_reduce_in_fp32=False),
+                _Toy().cuda(),
+            )
+    finally:
+        Utils.destroy_model_parallel()

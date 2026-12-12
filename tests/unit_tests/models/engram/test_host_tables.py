@@ -1,0 +1,116 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+"""Engram tables kept in host memory behind the EP lookup (single rank)."""
+
+import pytest
+import torch
+
+from megatron.core.models.engram.distributed_embedding import EPShardedMultiTableEmbedding
+
+from ._test_utils import make_module_config
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+
+TABLE_SIZES = (11, 13)
+DIM = 8
+
+
+def _build(host_tables, dtype=torch.bfloat16):
+    torch.manual_seed(1234)
+    config = make_module_config(dtype=dtype, deterministic_mode=True)
+    embedding = EPShardedMultiTableEmbedding(
+        config=config,
+        table_sizes=TABLE_SIZES,
+        embedding_dim=DIM,
+        init_method=config.init_method,
+        host_tables=host_tables,
+    )
+    return embedding.cuda()
+
+
+def _random_ids(generator, shape, high=None):
+    return torch.stack(
+        [torch.randint(0, high or size, shape, generator=generator) for size in TABLE_SIZES], dim=-1
+    ).cuda()
+
+
+def test_gather_matches_gpu_lookup():
+    gpu, host = _build(False), _build(True)
+    ids = _random_ids(torch.Generator().manual_seed(0), (4, 16))
+
+    expected, output = gpu(ids), host(ids)
+
+    assert output.device == expected.device and output.dtype == expected.dtype
+    assert torch.equal(output, expected)
+    assert output.requires_grad
+
+
+def test_duplicate_rows_accumulate_like_main_grad():
+    gpu, host = _build(False), _build(True)
+    main_grads = [torch.zeros(table.weight.shape, device="cuda") for table in gpu.tables]
+    requested = [torch.zeros(size, dtype=torch.bool) for size in TABLE_SIZES]
+    generator = torch.Generator().manual_seed(0)
+    for _ in range(3):
+        # Rows below 4 only, so rows repeat within and across micro-batches.
+        ids = _random_ids(generator, (2, 6), high=4)
+        upstream = torch.randn(2, 6, len(TABLE_SIZES), DIM, generator=generator)
+        upstream = upstream.to(torch.bfloat16).cuda()
+        for table in gpu.tables:
+            table.weight.grad = None
+        gpu(ids).backward(upstream)
+        for main_grad, table in zip(main_grads, gpu.tables):
+            main_grad += table.weight.grad.float()
+        host(ids).backward(upstream)
+        for table_id, mask in enumerate(requested):
+            mask[ids[..., table_id].reshape(-1).cpu()] = True
+
+    for main_grad, mask, table in zip(main_grads, requested, host.tables):
+        shard = table.host_table_shard
+        assert torch.equal(shard.grad, main_grad.cpu())
+        assert torch.equal(shard.touched, mask)
+
+
+def test_empty_request_gather_and_backward():
+    host = _build(True)
+    ids = torch.zeros((0, len(TABLE_SIZES)), dtype=torch.int64, device="cuda")
+
+    output = host(ids)
+    assert output.shape == (0, len(TABLE_SIZES), DIM)
+    output.sum().backward()
+
+    for table in host.tables:
+        assert not table.host_table_shard.grad.any()
+        assert not table.host_table_shard.touched.any()
+
+
+def test_module_casts_do_not_touch_host_tensors():
+    config = make_module_config(dtype=torch.bfloat16)
+    embedding = EPShardedMultiTableEmbedding(
+        config=config,
+        table_sizes=TABLE_SIZES,
+        embedding_dim=DIM,
+        init_method=config.init_method,
+        host_tables=True,
+    )
+    embedding.cuda()
+    embedding.to(torch.float32)
+
+    for table in embedding.tables:
+        shard = table.host_table_shard
+        assert shard.weight.device.type == "cpu" and shard.weight.dtype == torch.bfloat16
+        assert shard.master.device.type == "cpu" and shard.master.dtype == torch.float32
+    assert not any(name.startswith("tables.") for name, _ in embedding.named_parameters())
+    ids = _random_ids(torch.Generator().manual_seed(0), (2, 3))
+    assert embedding(ids).device.type == "cuda"
+
+
+def test_frozen_host_table_gathers_only():
+    host = _build(True)
+    for table in host.tables:
+        table.freeze_()
+
+    for table in host.tables:
+        assert table.host_table_shard.master is None
+        assert table.host_table_shard.grad is None
+    output = host(_random_ids(torch.Generator().manual_seed(0), (2, 3)))
+    assert not output.requires_grad

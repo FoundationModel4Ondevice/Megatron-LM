@@ -2072,7 +2072,13 @@ class ChainedOptimizer(MegatronOptimizer):
             state_dict = (v for k, v in sorted(state_dict.items()))
         for optimizer, state in zip(self.chained_optimizers, state_dict):
             optimizer.load_state_dict(state)
-        self._synchronize_steps()
+        step = self._synchronize_steps()
+        for optimizer in self.chained_optimizers:
+            # A member whose state came from a checkpoint without its step (Engram host tables
+            # resuming from GPU tables) continues from the step of the others.
+            adopt_chain_step = getattr(optimizer, 'adopt_chain_step', None)
+            if adopt_chain_step is not None:
+                adopt_chain_step(step)
 
     @override
     @torch.no_grad()
@@ -2424,6 +2430,12 @@ class ChainedOptimizer(MegatronOptimizer):
         for optimizer in self.chained_optimizers:
             if hasattr(optimizer, 'is_stub_optimizer') and optimizer.is_stub_optimizer:
                 continue
+            clip_with_total_norm = getattr(optimizer, 'clip_with_total_norm', None)
+            if clip_with_total_norm is not None:
+                # Its gradients are not .grad tensors of get_parameters() (Engram host tables).
+                if optimizer.config.clip_grad > 0.0:
+                    clip_with_total_norm(grad_norm, optimizer.config.clip_grad)
+                continue
             parameters = optimizer.get_parameters()
             if len(parameters) == 0:
                 continue
@@ -2570,7 +2582,6 @@ class ChainedOptimizer(MegatronOptimizer):
             for param_group in optimizer.param_groups:
                 if len(param_group['params']) > 0 and 'step' in param_group:
                     param_group['step'] = step
-
         return step
 
     def offload_to_cpu(self):

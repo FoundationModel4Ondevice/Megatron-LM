@@ -80,6 +80,18 @@ def _get_param_data(param, force_create_fp32_copy, bf16):
     return param.data, False
 
 
+def _host_table_norm_2(model, trainable_only):
+    """Local squared L2 norm of the Engram host tables in the model chunks (FP32 main copies)."""
+    norm_2 = 0.0
+    for model_chunk in model:
+        for shard in getattr(model_chunk, "host_table_shards", ()):
+            if shard.master is not None:
+                norm_2 += torch.linalg.vector_norm(shard.master, dtype=torch.float64).item() ** 2
+            elif not trainable_only:
+                norm_2 += torch.linalg.vector_norm(shard.weight, dtype=torch.float64).item() ** 2
+    return norm_2
+
+
 def calc_params_l2_norm(
     model,
     force_create_fp32_copy=False,
@@ -211,6 +223,9 @@ def calc_params_l2_norm(
     gtp_norm_2 = _compute_norm_2(gtp_params_data)
     gtp_sharded_norm_2 = _compute_norm_2(gtp_sharded_params_data)
     moe_norm_2 = _compute_norm_2(moe_params_data)
+    # Engram host tables are not parameters. Each EP rank holds distinct rows with no replica,
+    # like an unsharded expert parameter, so they join the expert bucket.
+    moe_norm_2 += _host_table_norm_2(model, trainable_only)
     moe_sharded_norm_2 = _compute_norm_2(moe_sharded_params_data)
     moe_gtp_norm_2 = _compute_norm_2(moe_gtp_params_data)
     moe_gtp_sharded_norm_2 = _compute_norm_2(moe_gtp_sharded_params_data)
