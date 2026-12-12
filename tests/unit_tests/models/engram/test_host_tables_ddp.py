@@ -5,6 +5,7 @@
 import pytest
 import torch
 
+from megatron.core import parallel_state
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
 from megatron.core.models.engram.distributed_embedding import EPShardedMultiTableEmbedding
 from megatron.core.transformer import TransformerConfig
@@ -14,7 +15,8 @@ from ._test_utils import make_module_config
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
-TABLE_SIZES = (11, 13)
+# At least three rows per EP rank at 8 ranks.
+TABLE_SIZES = (41, 53)
 DIM = 8
 
 
@@ -28,6 +30,7 @@ class _Toy(torch.nn.Module):
             embedding_dim=DIM,
             init_method=config.init_method,
             host_tables=True,
+            ep_group=parallel_state.get_expert_model_parallel_group(),
         )
         self.proj = torch.nn.Linear(DIM, 1, bias=False, dtype=torch.bfloat16)
 
@@ -37,7 +40,7 @@ class _Toy(torch.nn.Module):
 
 @pytest.fixture
 def ddp(request):
-    Utils.initialize_model_parallel()
+    Utils.initialize_model_parallel(expert_model_parallel_size=Utils.world_size)
     torch.manual_seed(0)
     ddp_config = DistributedDataParallelConfig(
         **{"grad_reduce_in_fp32": True, **getattr(request, "param", {})}
@@ -110,16 +113,17 @@ def test_zero_grad_buffer_discards_previous_attempt(ddp):
 @pytest.mark.parametrize("ddp", [{"check_for_nan_in_grad": True}], indirect=True)
 def test_nan_check_covers_host_grads(ddp):
     ddp(_ids(0)).backward()
+    # On every rank, so every rank raises.
     shard = ddp.host_table_shards[1]
-    row = int(shard.touched.nonzero()[0])
-    shard.grad[row, 0] = float("nan")
+    shard.grad[0, 0] = float("nan")
+    shard.touched[0] = True
 
     with pytest.raises(RuntimeError, match="NaN"):
         ddp.finish_grad_sync()
 
 
 def test_bf16_gradient_accumulation_is_rejected():
-    Utils.initialize_model_parallel()
+    Utils.initialize_model_parallel(expert_model_parallel_size=Utils.world_size)
     try:
         with pytest.raises(ValueError, match="grad_reduce_in_fp32"):
             DistributedDataParallel(
@@ -164,7 +168,7 @@ def test_unsupported_topology_is_rejected_in_core(monkeypatch, group, message):
         return groups
 
     monkeypatch.setattr(ProcessGroupCollection, "setup_process_groups_for_ddp", resized)
-    Utils.initialize_model_parallel()
+    Utils.initialize_model_parallel(expert_model_parallel_size=Utils.world_size)
     try:
         with pytest.raises(ValueError, match=message):
             DistributedDataParallel(

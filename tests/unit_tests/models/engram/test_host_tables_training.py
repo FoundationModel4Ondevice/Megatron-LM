@@ -5,6 +5,7 @@
 import pytest
 import torch
 
+from megatron.core import parallel_state
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
 from megatron.core.models.engram.distributed_embedding import EPShardedMultiTableEmbedding
 from megatron.core.optimizer import (
@@ -22,7 +23,8 @@ from ._test_utils import make_module_config
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
-TABLE_SIZES = (11, 13)
+# At least three rows per EP rank at 8 ranks.
+TABLE_SIZES = (41, 53)
 DIM = 8
 LR = 1e-2
 
@@ -38,6 +40,7 @@ class _Toy(MegatronModule):
             embedding_dim=DIM,
             init_method=config.init_method,
             host_tables=host_tables,
+            ep_group=parallel_state.get_expert_model_parallel_group(),
         )
         self.proj = torch.nn.Linear(DIM, 1, bias=False, dtype=torch.bfloat16)
 
@@ -47,7 +50,7 @@ class _Toy(MegatronModule):
 
 @pytest.fixture(autouse=True)
 def model_parallel():
-    Utils.initialize_model_parallel()
+    Utils.initialize_model_parallel(expert_model_parallel_size=Utils.world_size)
     yield
     Utils.destroy_model_parallel()
 
@@ -244,7 +247,8 @@ def test_count_zeros_counts_host_grads():
         shard.grad[2, :3] = 1.0
         shard.touched[2] = True
 
-    assert child.count_zeros() == sum(TABLE_SIZES) * DIM - 2 * 3
+    # Every EP rank marks three entries of its shard of each table.
+    assert child.count_zeros() == sum(TABLE_SIZES) * DIM - 2 * 3 * Utils.world_size
 
 
 @pytest.mark.parametrize(
