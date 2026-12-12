@@ -16,7 +16,9 @@ from ._test_utils import make_module_config
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 # At least three rows per EP rank at 8 ranks.
-TABLE_SIZES = (41, 53)
+TABLE_SIZES = (41, 97)
+# Requests per table: every row once, then random rows, so every EP rank owns requested rows.
+REQUESTS = 128
 DIM = 8
 
 
@@ -32,7 +34,8 @@ class _Toy(torch.nn.Module):
             host_tables=True,
             ep_group=parallel_state.get_expert_model_parallel_group(),
         )
-        self.proj = torch.nn.Linear(DIM, 1, bias=False, dtype=torch.bfloat16)
+        # Every data-parallel rank owns part of it at 8 ranks.
+        self.proj = torch.nn.Linear(DIM, 128, bias=False, dtype=torch.bfloat16)
 
     def forward(self, ids):
         return self.proj(self.embedding(ids)).float().sum()
@@ -54,9 +57,13 @@ def ddp(request):
 
 def _ids(seed):
     generator = torch.Generator().manual_seed(seed)
-    return torch.stack(
-        [torch.randint(0, size, (4, 5), generator=generator) for size in TABLE_SIZES], dim=-1
-    ).cuda()
+    columns = []
+    for size in TABLE_SIZES:
+        ids = torch.cat(
+            [torch.arange(size), torch.randint(0, size, (REQUESTS - size,), generator=generator)]
+        )
+        columns.append(ids[torch.randperm(REQUESTS, generator=generator)].view(8, 16))
+    return torch.stack(columns, dim=-1).cuda()
 
 
 def _shards(model):
@@ -75,7 +82,12 @@ def test_ddp_collects_host_shards(ddp):
 
 
 def test_finish_grad_sync_applies_expert_factor(ddp):
-    ddp.expert_gradient_scaling_factor = 0.25
+    if Utils.world_size > 1:
+        # Host rows take the expert buckets' factor: the mean over the data-parallel ranks.
+        assert ddp.expert_gradient_scaling_factor == pytest.approx(1.0 / Utils.world_size)
+    else:
+        ddp.expert_gradient_scaling_factor = 0.25
+    factor = ddp.expert_gradient_scaling_factor
     ddp(_ids(0)).backward()
     unscaled = [shard.grad.clone() for shard in ddp.host_table_shards]
     assert all(grad.any() for grad in unscaled)
@@ -83,7 +95,7 @@ def test_finish_grad_sync_applies_expert_factor(ddp):
     ddp.finish_grad_sync()
 
     for shard, grad in zip(ddp.host_table_shards, unscaled):
-        assert torch.equal(shard.grad, grad * 0.25)
+        assert torch.equal(shard.grad, grad * factor)
 
 
 def test_scale_gradients_scales_host_grads(ddp):
@@ -164,7 +176,9 @@ def test_unsupported_topology_is_rejected_in_core(monkeypatch, group, message):
 
     def resized(*args, **kwargs):
         groups = setup(*args, **kwargs)
-        groups[group] = _Sized(groups[group], 2)
+        # Context parallelism is read as dp_cp size / dp size: double the dp_cp group for 2.
+        size = 2 * Utils.world_size if group == "dp_cp_group" else 2
+        groups[group] = _Sized(groups[group], size)
         return groups
 
     monkeypatch.setattr(ProcessGroupCollection, "setup_process_groups_for_ddp", resized)

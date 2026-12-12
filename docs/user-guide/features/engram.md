@@ -176,11 +176,11 @@ the forward pass the owning rank copies only the requested rows to the GPU. In t
 pass it sums repeated rows on the GPU, in a deterministic order, and adds them to the host
 gradient. DDP scales, checks and zeroes the host gradient with its own buffers, and a CPU AdamW
 member of the chained optimizer clips it with the global norm and updates the tables.
-The updates are those of `--engram-offload-optimizer-state` (bit-identical without clipping;
-the clipping norm is summed in a different order).
+The updates are those of `--engram-offload-optimizer-state`: bit-identical without clipping
+until the first moment flush (below); the clipping norm is summed in a different order.
 
-The flag requires an expert data-parallel size of 1 (EP equal to the data-parallel size),
-TP = PP = CP = 1, `--optimizer adam`, FP32 gradient accumulation (no `--grad-reduce-in-bf16`),
+The flag requires expert parallelism over every rank (EP equal to the world size): an expert
+data-parallel size of 1 and TP = PP = CP = 1, `--optimizer adam`, FP32 gradient accumulation (no `--grad-reduce-in-bf16`),
 no FSDP, no CUDA graphs, no `--dsa-indexer-clip-grad`, and dist-ckpt with
 `--dist-ckpt-optim-fully-reshardable` and without `--async-save`. It replaces
 `--engram-offload-optimizer-state`. A checkpoint of GPU tables saved fully reshardable resumes
@@ -190,11 +190,21 @@ The row copies, the gradient accumulation and the AdamW update run on the critic
 update is dense over the whole table: per locally owned table parameter it reads the FP32
 gradient and reads and writes the main copy and both moments (28 bytes), then rounds the main
 copy into the weight (6 more bytes). It therefore adds about 34 bytes / (host memory bandwidth)
-per locally owned parameter to every step; measure it on the target host. The update runs with
-`--optimizer-cpu-num-threads` threads, by default the cores divided by the local ranks. Its
+per locally owned parameter to every step; measure it on the target host. The update and the
+host-side row passes (gather, gradient accumulation, scaling, norm, zeroing) run with
+`--optimizer-cpu-num-threads` threads, by default the cores divided by the local ranks. The
 moments are allocated at startup, so host memory for about 18 bytes per locally owned
-parameter must be free before the first step, plus about 12 bytes per parameter while a
-checkpoint is loaded.
+parameter must be free before the first step, plus about 4 bytes per parameter while a
+checkpoint is loaded (a separate target for the FP32 main copy; the moments load in place),
+plus a reused buffer for the gradient rows touched in a step (its capacity grows by doubling,
+so it can reach twice their size, and briefly three times while it grows).
+
+The host tables and moments sit in mappings that forked processes do not inherit
+(`MADV_DONTFORK`). Otherwise the DataLoader workers, which fork after the model is built, would
+keep the pages that every step rewrites and the node would hold them twice. A forked process
+must not touch them, so asynchronous checkpoint saving, which forks, is not supported. Every 100
+steps, moments that decayed into subnormal numbers are set to zero; at the default eps this is
+below the FP32 resolution of the update. Subnormals slow the CPU AdamW several times over.
 
 When `--use-cpu-initialization` is not set, each table's local rows are initialized on the
 GPU, with the draws of a GPU table, and then moved to the host, one table at a time. Use

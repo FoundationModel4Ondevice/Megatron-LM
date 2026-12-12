@@ -19,12 +19,13 @@ from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.module import MegatronModule
 from tests.unit_tests.test_utilities import Utils
 
-from ._test_utils import make_module_config
+from ._test_utils import make_module_config, mapped_in_forked_child
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
-# At least three rows per EP rank at 8 ranks.
-TABLE_SIZES = (41, 53)
+# At least three rows per EP rank at 8 ranks; the local sizes of the two tables differ at 1, 2,
+# 4 and 8 ranks, so their optimizer states are told apart by size.
+TABLE_SIZES = (41, 97)
 DIM = 8
 LR = 1e-2
 
@@ -42,10 +43,17 @@ class _Toy(MegatronModule):
             host_tables=host_tables,
             ep_group=parallel_state.get_expert_model_parallel_group(),
         )
-        self.proj = torch.nn.Linear(DIM, 1, bias=False, dtype=torch.bfloat16)
+        # Large enough that every data-parallel rank owns part of it at 8 ranks, as in a real
+        # model; a rank without a dense shard decides skips and steps differently.
+        self.proj = torch.nn.Linear(DIM, 128, bias=False, dtype=torch.bfloat16)
+        # Another expert-parallel parameter, as the MoE layers of a real model: with host
+        # tables it stays in the expert member, which the tables leave.
+        self.expert = torch.nn.Linear(DIM, 8, bias=False, dtype=torch.bfloat16)
+        self.expert.weight.allreduce = False
 
     def forward(self, ids):
-        return self.proj(self.embedding(ids)).float().sum()
+        hidden = self.embedding(ids)
+        return self.proj(hidden).float().sum() + self.expert(hidden).float().sum()
 
 
 @pytest.fixture(autouse=True)
@@ -119,15 +127,16 @@ def _gpu_table_state(ddp, optimizer):
         inner = getattr(child, "optimizer", None)
         for param, state in getattr(inner, "state", {}).items():
             if "master_param" in state:
-                states[param.numel()] = state
+                states.setdefault(param.numel(), []).append(state)
     result = []
-    for size in TABLE_SIZES:
-        state = states[size * DIM]
+    for table in ddp.module.embedding.tables:
+        rows = table.weight.shape[0]  # this EP rank's rows
+        (state,) = states[rows * DIM]  # exactly one state of this size
         result.append(
             {
-                "master": state["master_param"].reshape(size, DIM),
-                "exp_avg": state["exp_avg"].reshape(size, DIM).cpu(),
-                "exp_avg_sq": state["exp_avg_sq"].reshape(size, DIM).cpu(),
+                "master": state["master_param"].reshape(rows, DIM),
+                "exp_avg": state["exp_avg"].reshape(rows, DIM).cpu(),
+                "exp_avg_sq": state["exp_avg_sq"].reshape(rows, DIM).cpu(),
             }
         )
     return result
@@ -248,7 +257,7 @@ def test_count_zeros_counts_host_grads():
         shard.touched[2] = True
 
     # Every EP rank marks three entries of its shard of each table.
-    assert child.count_zeros() == sum(TABLE_SIZES) * DIM - 2 * 3 * Utils.world_size
+    assert child.count_zeros() == sum(TABLE_SIZES) * DIM - len(TABLE_SIZES) * 3 * Utils.world_size
 
 
 @pytest.mark.parametrize(
@@ -265,6 +274,7 @@ def test_params_norm_includes_host_tables(run_config):
     ddp, _ = _build(True)
     with torch.no_grad():
         ddp.module.proj.weight.zero_()
+        ddp.module.expert.weight.zero_()
     for table in ddp.module.embedding.tables:
         table.host_table_shard.master.fill_(2.0)
 
@@ -312,3 +322,105 @@ def test_step_uses_the_configured_cpu_threads():
     child.step_with_ready_grads()
 
     assert seen == [3] and torch.get_num_threads() == before
+    assert all(shard.cpu_num_threads == 3 for _, shard in child.shards)
+
+
+def test_host_member_alone_skips_a_step_above_the_threshold():
+    # The skip must not depend on another member owning a dense shard on this rank.
+    torch.manual_seed(0)
+    model = _Toy(True).cuda()
+    model.proj.weight.requires_grad_(False)
+    model.expert.weight.requires_grad_(False)
+    ddp = DistributedDataParallel(
+        TransformerConfig(num_attention_heads=1, num_layers=1),
+        DistributedDataParallelConfig(use_distributed_optimizer=True, grad_reduce_in_fp32=True),
+        model,
+    )
+    config = _optimizer_config(grad_norm_skip_threshold=1e-9)
+    optimizer = get_megatron_optimizer(
+        config, [ddp], config_overrides=get_engram_config_overrides(config)
+    )
+    child = _host_child(optimizer)
+    before = [s.weight.clone() for _, s in child.shards]
+
+    ((success, _, _),) = _train(ddp, optimizer, _batches(steps=1, micro_batches=1))
+
+    assert not success
+    assert all(torch.equal(s.weight, w) for w, (_, s) in zip(before, child.shards))
+
+
+def test_dsa_indexer_clipping_is_rejected():
+    # Its split norms leave out the host gradients.
+    with pytest.raises(ValueError, match="dsa_indexer_clip_grad"):
+        _build(True, dsa_indexer_clip_grad=1.0)
+
+
+class _OtherSize:
+    def __init__(self, group, size):
+        self._group, self._size = group, size
+
+    def size(self):
+        return self._size
+
+    def __getattr__(self, name):
+        return getattr(self._group, name)
+
+
+def test_ep_group_must_span_every_rank():
+    # Pipeline stages or data-parallel replicas outside the EP group would clip with
+    # different norms and update replicated rows independently.
+    torch.manual_seed(0)
+    model = _Toy(True).cuda()
+    ddp = DistributedDataParallel(
+        TransformerConfig(num_attention_heads=1, num_layers=1),
+        DistributedDataParallelConfig(use_distributed_optimizer=True, grad_reduce_in_fp32=True),
+        model,
+    )
+    for table in model.embedding.tables:
+        table.ep_group = _OtherSize(table.ep_group, Utils.world_size + 1)
+    config = _optimizer_config()
+    with pytest.raises(ValueError, match="every rank"):
+        get_megatron_optimizer(config, [ddp], config_overrides=get_engram_config_overrides(config))
+
+
+def test_step_flushes_subnormal_moments():
+    # Moments of rows idle for hundreds of steps decay into subnormals, which slow the CPU
+    # AdamW several times over; every 100th host step flushes them to zero.
+    _, optimizer = _build(True)
+    child = _host_child(optimizer)
+    for master in child.masters:
+        state = child.optimizer.state[master]
+        state["step"].fill_(99)
+        state["exp_avg"].fill_(1e-41)
+        state["exp_avg_sq"].fill_(1e-41)
+
+    child.step_with_ready_grads()
+
+    for master in child.masters:
+        state = child.optimizer.state[master]
+        assert not state["exp_avg"].any() and not state["exp_avg_sq"].any()
+
+
+def test_forked_children_do_not_inherit_host_moments():
+    _, optimizer = _build(True)
+    child = _host_child(optimizer)
+    states = [child.optimizer.state[master] for master in child.masters]
+    assert not mapped_in_forked_child([s[key] for s in states for key in ("exp_avg", "exp_avg_sq")])
+
+
+def test_flush_keeps_normal_moments():
+    # Only subnormals go, whatever the betas: a zeroed second moment beside a kept first one
+    # would blow up that row's next update.
+    _, optimizer = _build(True, adam_beta1=0.5)
+    child = _host_child(optimizer)
+    for master in child.masters:
+        state = child.optimizer.state[master]
+        state["step"].fill_(99)
+        state["exp_avg"].fill_(1e-20)
+        state["exp_avg_sq"].fill_(1e-20)
+
+    child.step_with_ready_grads()
+
+    for master in child.masters:
+        state = child.optimizer.state[master]
+        assert state["exp_avg"].all() and state["exp_avg_sq"].all()

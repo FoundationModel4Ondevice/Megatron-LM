@@ -10,6 +10,7 @@ from megatron.core.dist_checkpointing import load, save
 from megatron.core.optimizer.host_table_optimizer import HostTableOptimizer
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 
+from ._test_utils import mapped_in_forked_child
 from .test_host_tables_training import model_parallel  # noqa: F401 (autouse fixture)
 from .test_host_tables_training import _batches, _build, _gpu_table_state, _host_table_state, _train
 
@@ -93,6 +94,12 @@ def test_host_round_trip_then_step(tmp_path_dist_ckpt):
     _train(resumed_ddp, resumed_optimizer, batches[2:])
 
     _assert_same_host_state(ddp, optimizer, resumed_ddp, resumed_optimizer)
+    # The moments loaded in place, into memory that forked workers do not inherit.
+    child = _host_child(resumed_optimizer)
+    moments = [
+        child.optimizer.state[m][k] for m in child.masters for k in ("exp_avg", "exp_avg_sq")
+    ]
+    assert not mapped_in_forked_child(moments)
 
 
 def test_gpu_checkpoint_resumes_in_host_mode(tmp_path_dist_ckpt):
@@ -126,7 +133,12 @@ def test_load_without_optimizer_refreshes_master(tmp_path_dist_ckpt):
     with TempNamedDir(tmp_path_dist_ckpt / "host_model_only", sync=True) as directory:
         _save(ddp, optimizer, directory)
         resumed_ddp, resumed_optimizer = _build(True)
-        _load(resumed_ddp, resumed_optimizer, directory, with_optimizer=False)
+        loaded = load({"model": _model_state(resumed_ddp)}, directory)
+        resumed_ddp.module.load_state_dict(loaded["model"])
+    for table in resumed_ddp.module.embedding.tables:
+        table.host_table_shard.master.fill_(7.0)  # as if the model load had left it stale
+
+    resumed_optimizer.reload_model_params()
 
     for saved, resumed in zip(ddp.module.embedding.tables, resumed_ddp.module.embedding.tables):
         shard = resumed.host_table_shard

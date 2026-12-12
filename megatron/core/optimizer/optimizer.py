@@ -2435,6 +2435,9 @@ class ChainedOptimizer(MegatronOptimizer):
                 # Its gradients are not .grad tensors of get_parameters() (Engram host tables).
                 if optimizer.config.clip_grad > 0.0:
                     clip_with_total_norm(grad_norm, optimizer.config.clip_grad)
+                # Every rank holds host rows, so every rank reaches the same skip decision.
+                if self._exceeds_skip_threshold(optimizer, grad_norm):
+                    should_skip_update = True
                 continue
             parameters = optimizer.get_parameters()
             if len(parameters) == 0:
@@ -2488,15 +2491,7 @@ class ChainedOptimizer(MegatronOptimizer):
                         use_decoupled_grad=use_decoupled_grad,
                     )
 
-            grad_norm_skip_threshold = optimizer.config.grad_norm_skip_threshold
-            if (
-                main_params
-                and math.isfinite(grad_norm_skip_threshold)
-                and grad_norm > grad_norm_skip_threshold
-            ):
-                log_single_rank(
-                    logger, logging.INFO, "skipping grad norm because it's too large %s", grad_norm
-                )
+            if main_params and self._exceeds_skip_threshold(optimizer, grad_norm):
                 should_skip_update = True
 
         # Count the zeros in the grads.
@@ -2504,6 +2499,16 @@ class ChainedOptimizer(MegatronOptimizer):
         update_successful = False if should_skip_update else self.step_with_ready_grads()
 
         return update_successful, grad_norm, num_zeros_in_grad
+
+    @staticmethod
+    def _exceeds_skip_threshold(optimizer, grad_norm) -> bool:
+        grad_norm_skip_threshold = optimizer.config.grad_norm_skip_threshold
+        if math.isfinite(grad_norm_skip_threshold) and grad_norm > grad_norm_skip_threshold:
+            log_single_rank(
+                logger, logging.INFO, "skipping grad norm because it's too large %s", grad_norm
+            )
+            return True
+        return False
 
     def save_parameter_state(self, filename: str):
         """Save the distributed parameter states of all optimizers to a file.

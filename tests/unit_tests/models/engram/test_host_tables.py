@@ -8,7 +8,7 @@ import torch
 from megatron.core.models.engram.distributed_embedding import EPShardedMultiTableEmbedding
 from megatron.core.models.engram.host_table import HostTableShard
 
-from ._test_utils import make_module_config
+from ._test_utils import make_module_config, mapped_in_forked_child
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
@@ -134,3 +134,48 @@ def test_staging_grows_geometrically():
     pointer = shard._staging.data_ptr()
     shard.gather(torch.arange(15), device)
     assert shard._staging.data_ptr() == pointer
+
+
+def test_forked_children_do_not_inherit_host_tables():
+    # DataLoader workers fork after the model is built; every step rewrites the host tables,
+    # so inherited pages would be copied on write and the node would hold them twice.
+    shard = HostTableShard(64, DIM, torch.bfloat16, trainable=True, pin_staging=False)
+    tensors = (shard.weight, shard.master, shard.grad, shard.touched)
+    assert not mapped_in_forked_child(tensors)
+
+
+def test_host_tables_are_private_memory():
+    # A shared mapping would be accounted as shmem and get no transparent huge pages.
+    shard = HostTableShard(64, DIM, torch.bfloat16, trainable=True, pin_staging=False)
+    for tensor in (shard.weight, shard.master, shard.grad, shard.touched):
+        address = tensor.data_ptr()
+        with open("/proc/self/maps") as maps:
+            for line in maps:
+                start, end = (int(value, 16) for value in line.split()[0].split("-"))
+                if start <= address < end:
+                    assert line.split()[1].endswith("p"), line
+                    break
+            else:
+                pytest.fail(f"no mapping holds {address:#x}")
+
+
+def test_shard_operations_use_the_configured_cpu_threads(monkeypatch):
+    # torchrun leaves each rank one thread; the row passes run with the optimizer's budget.
+    shard = HostTableShard(16, DIM, torch.float32, trainable=True, pin_staging=False)
+    shard.cpu_num_threads = 3
+    seen = []
+    for name in ("index_add_", "index_copy_", "index_fill_"):
+        original = getattr(torch.Tensor, name)
+
+        def recording(self, *args, _original=original, **kwargs):
+            seen.append(torch.get_num_threads())
+            return _original(self, *args, **kwargs)
+
+        monkeypatch.setattr(torch.Tensor, name, recording)
+    before = torch.get_num_threads()
+
+    shard.accumulate_(torch.tensor([1, 2]), torch.ones(2, DIM))
+    shard.scale_grad_(0.5)
+    shard.zero_grad_()
+
+    assert len(seen) == 3 and set(seen) == {3} and torch.get_num_threads() == before

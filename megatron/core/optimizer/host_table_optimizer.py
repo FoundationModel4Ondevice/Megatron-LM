@@ -55,6 +55,13 @@ def has_host_tables(model_chunks: Iterable[torch.nn.Module]) -> bool:
     return next(_host_table_modules(model_chunks), None) is not None
 
 
+# An idle first moment decays from FP32's smallest normal to its smallest subnormal in about 150
+# steps (beta1 0.9) and then stays there; flushing every 100 steps bounds the time it spends as a
+# subnormal.
+_FLUSH_EVERY = 100
+_FLUSH_CHUNK = 1 << 20
+
+
 class HostTableOptimizer(MegatronOptimizer):
     """Fused CPU AdamW over the FP32 main copies of Engram host tables."""
 
@@ -79,6 +86,9 @@ class HostTableOptimizer(MegatronOptimizer):
         self.cpu_num_threads = config.optimizer_cpu_num_threads or (
             default_cpu_optimizer_num_threads()
         )
+        for _, shard in shards:
+            # The row passes in the forward, backward and DDP run with the same budget.
+            shard.cpu_num_threads = self.cpu_num_threads
         # Set when a checkpoint gave the state without its step (see adopt_chain_step).
         self._step_pending = False
 
@@ -91,6 +101,23 @@ class HostTableOptimizer(MegatronOptimizer):
             yield
         finally:
             torch.set_num_threads(previous)
+
+    def _flush_subnormal_moments(self) -> None:
+        # Moments of rows idle for hundreds of steps decay into subnormals and then stay at the
+        # smallest one, which slows the CPU AdamW several times over. Setting them to zero
+        # changes those rows' update by under 1e-30. Done here rather than with
+        # torch.set_flush_denormal, which reaches only the calling thread, so the result would
+        # depend on how the kernel splits the work over threads.
+        # Only subnormals (below FP32's smallest normal), whatever the betas: zeroing a second
+        # moment while its first moment is kept would blow up that row's update. At the default
+        # eps the change is below FP32 resolution of the update.
+        threshold = torch.finfo(torch.float32).tiny
+        with self._cpu_threads():
+            for master in self.masters:
+                state = self.optimizer.state[master]
+                for key in ("exp_avg", "exp_avg_sq"):
+                    for chunk in state[key].view(-1).split(_FLUSH_CHUNK):
+                        chunk.masked_fill_(chunk.abs() < threshold, 0.0)
 
     def get_parameters(self) -> List[torch.nn.Parameter]:
         """None: the host main copies must not reach GPU-side gradient utilities."""
@@ -146,6 +173,8 @@ class HostTableOptimizer(MegatronOptimizer):
             for master, (_, shard) in zip(self.masters, self.shards):
                 master.grad = None
                 shard.round_master_to_weight_()
+            if self._current_step() % _FLUSH_EVERY == 0:
+                self._flush_subnormal_moments()
         return True
 
     def _current_step(self) -> int:
@@ -181,13 +210,14 @@ class HostTableOptimizer(MegatronOptimizer):
     def _state_tensors(self, master, shard, is_loading: bool) -> Dict[str, torch.Tensor]:
         state = self.optimizer.state[master]
         if is_loading:
-            # Separate targets: loading the model state also writes the main copy (from the
-            # BF16 weight), and would overwrite an FP32 main copy loaded in place. They hold
-            # the current state, which a key skipped by a non-strict load then keeps.
+            # A separate target for the main copy only: loading the model state also writes
+            # the main copy (from the BF16 weight) and would overwrite an FP32 main copy loaded
+            # in place. The moments load in place. The target holds the current state, which a
+            # key skipped by a non-strict load then keeps.
             return {
                 "param": shard.master.clone(),
-                "exp_avg": state["exp_avg"].clone(),
-                "exp_avg_sq": state["exp_avg_sq"].clone(),
+                "exp_avg": state["exp_avg"],
+                "exp_avg_sq": state["exp_avg_sq"],
             }
         return {
             "param": shard.master,
@@ -253,10 +283,13 @@ class HostTableOptimizer(MegatronOptimizer):
                         f"expected {tuple(shard.master.shape)}."
                     )
             shard.master.copy_(loaded["param"])
-            self.optimizer.state[master] = {
-                "exp_avg": loaded["exp_avg"].to(torch.float32).contiguous(),
-                "exp_avg_sq": loaded["exp_avg_sq"].to(torch.float32).contiguous(),
-            }
+            state = self.optimizer.state[master]
+            # Into the existing moments, which forked processes do not inherit (host_zeros).
+            for key in ("exp_avg", "exp_avg_sq"):
+                # dist-ckpt hands back the target itself, detached: nothing to copy then.
+                if loaded[key].data_ptr() != state[key].data_ptr():
+                    state[key].copy_(loaded[key])
+            state.pop("step", None)
         # A checkpoint of GPU tables has their step with the other optimizer's groups, which
         # this member does not see: take the chained optimizer's common step instead.
         self._step_pending = step is None
@@ -293,6 +326,7 @@ def build_host_table_optimizer(
     process_group: Optional[torch.distributed.ProcessGroup] = None,
 ) -> Optional[HostTableOptimizer]:
     """Build the optimizer of the model's Engram host tables, or None if it has none."""
+    from ..models.engram.host_table import host_zeros
     from . import _get_param_groups  # The package imports this module.
 
     found = list(_host_table_modules(model_chunks))
@@ -302,6 +336,19 @@ def build_host_table_optimizer(
         raise ValueError(
             "Engram host tables (--engram-host-tables) are updated with AdamW: use "
             "--optimizer adam with decoupled weight decay."
+        )
+    if config.dsa_indexer_clip_grad is not None:
+        # The chained optimizer's split norms would leave out the host gradients.
+        raise ValueError("Engram host tables do not support dsa_indexer_clip_grad.")
+    ep_group = found[0][1].ep_group
+    ep_size = 1 if ep_group is None else ep_group.size()
+    world_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
+    if ep_size != world_size:
+        # Ranks outside the EP group (pipeline stages, data-parallel replicas) would clip with
+        # another norm and update replicated rows independently.
+        raise ValueError(
+            f"Engram host tables require expert parallelism over every rank: the EP group has "
+            f"{ep_size} of {world_size} ranks."
         )
 
     named_parameters, shards, masters = [], [], []
@@ -335,8 +382,8 @@ def build_host_table_optimizer(
         # moments fails at startup rather than hours later on some ranks only.
         inner.state[master] = {
             "step": torch.tensor(0.0, dtype=torch.float32),
-            "exp_avg": torch.zeros_like(master, memory_format=torch.preserve_format),
-            "exp_avg_sq": torch.zeros_like(master, memory_format=torch.preserve_format),
+            "exp_avg": host_zeros(master.shape, torch.float32),
+            "exp_avg_sq": host_zeros(master.shape, torch.float32),
         }
     # Each EP rank owns distinct rows; TP and expert-DP replicas are excluded by validation.
-    return HostTableOptimizer(inner, config, shards, masters, found[0][1].ep_group)
+    return HostTableOptimizer(inner, config, shards, masters, ep_group)

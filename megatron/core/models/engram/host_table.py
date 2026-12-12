@@ -10,12 +10,37 @@ sends back the per-row gradient sums (backward).
 
 from __future__ import annotations
 
-from typing import Optional
+import contextlib
+import math
+import mmap
+from typing import Optional, Sequence
 
 import torch
 from torch import Tensor
 
 from megatron.core.utils import nvtx_range_pop, nvtx_range_push
+
+
+def host_zeros(shape: Sequence[int], dtype: torch.dtype) -> Tensor:
+    """A zeroed, committed host tensor that processes forked later do not inherit.
+
+    DataLoader workers fork after the model is built. Every step rewrites the host tables, so
+    pages a worker inherited would be copied on write and the node would hold them twice. The
+    tensor owns its own anonymous mapping, marked ``MADV_DONTFORK``; a forked process must not
+    touch it. The mapping is released with the tensor.
+    """
+    nbytes = math.prod(shape) * torch.empty((), dtype=dtype).element_size()
+    if nbytes == 0 or not hasattr(mmap, "MADV_DONTFORK"):
+        return torch.zeros(shape, dtype=dtype)
+    # Private: a shared mapping (the default) would be accounted as shmem and get no
+    # transparent huge pages.
+    buffer = mmap.mmap(-1, nbytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    buffer.madvise(mmap.MADV_DONTFORK)
+    tensor = torch.frombuffer(buffer, dtype=dtype).view(shape)
+    # Commits the pages now (startup fails rather than step 1 on a host that cannot hold them)
+    # and places them on this rank's NUMA node.
+    tensor.zero_()
+    return tensor
 
 
 class HostTableShard:
@@ -29,17 +54,22 @@ class HostTableShard:
         trainable: bool,
         pin_staging: bool = True,
     ) -> None:
-        self.weight = torch.empty((local_rows, dim), dtype=dtype)
+        self.weight = host_zeros((local_rows, dim), dtype)
         self.master: Optional[Tensor] = None
         self.grad: Optional[Tensor] = None
         self.touched: Optional[Tensor] = None
         self.pin_staging = pin_staging and torch.cuda.is_available()
         self._staging: Optional[Tensor] = None
         self._staging_free: Optional[torch.cuda.Event] = None
+        # Rows of the touched-row passes; reused, as a fresh buffer this large costs mmap and
+        # page faults on every pass.
+        self._scratch: Optional[Tensor] = None
+        # Threads of the host-side passes; the host table optimizer sets its budget here.
+        self.cpu_num_threads: Optional[int] = None
         if trainable:
-            self.master = torch.empty((local_rows, dim), dtype=torch.float32)
-            self.grad = torch.zeros((local_rows, dim), dtype=torch.float32)
-            self.touched = torch.zeros(local_rows, dtype=torch.bool)
+            self.master = host_zeros((local_rows, dim), torch.float32)
+            self.grad = host_zeros((local_rows, dim), torch.float32)
+            self.touched = host_zeros((local_rows,), torch.bool)
 
     @property
     def trainable(self) -> bool:
@@ -64,49 +94,80 @@ class HostTableShard:
         if self.master is not None:
             self.master.copy_(self.weight)
 
+    @contextlib.contextmanager
+    def _threads(self):
+        previous = torch.get_num_threads()
+        if self.cpu_num_threads is not None:
+            torch.set_num_threads(self.cpu_num_threads)
+        try:
+            yield
+        finally:
+            torch.set_num_threads(previous)
+
+    def _touched_grad(self) -> tuple:
+        """The touched rows and their gradient, copied into the scratch buffer."""
+        rows = self.touched.nonzero().squeeze(1)
+        count = rows.numel()
+        if self._scratch is None or self._scratch.shape[0] < count:
+            capacity = min(
+                self.grad.shape[0],
+                max(count, 2 * (0 if self._scratch is None else self._scratch.shape[0])),
+            )
+            self._scratch = host_zeros((capacity, self.grad.shape[1]), torch.float32)
+        rows_grad = self._scratch[:count]
+        torch.index_select(self.grad, 0, rows, out=rows_grad)
+        return rows, rows_grad
+
     def scale_grad_(self, factor) -> None:
         """Multiply the gradient by ``factor`` (a number or a one-element tensor)."""
         if isinstance(factor, Tensor):
             factor = factor.to(device="cpu")
-        rows = self.touched.nonzero().squeeze(1)
-        self.grad.index_copy_(0, rows, self.grad.index_select(0, rows) * factor)
+        with self._threads():
+            rows, rows_grad = self._touched_grad()
+            rows_grad.mul_(factor)
+            self.grad.index_copy_(0, rows, rows_grad)
 
     def zero_grad_(self) -> None:
         """Zero the gradient and forget which rows were touched."""
-        self.grad.index_fill_(0, self.touched.nonzero().squeeze(1), 0.0)
-        self.touched.zero_()
-
-    def _touched_grad(self) -> Tensor:
-        return self.grad.index_select(0, self.touched.nonzero().squeeze(1))
+        with self._threads():
+            self.grad.index_fill_(0, self.touched.nonzero().squeeze(1), 0.0)
+            self.touched.zero_()
 
     def grad_sum_of_squares(self) -> Tensor:
         """Sum of the squared gradient entries, accumulated in FP64 (a host scalar)."""
-        return torch.linalg.vector_norm(self._touched_grad(), dtype=torch.float64).square()
+        with self._threads():
+            _, rows_grad = self._touched_grad()
+            return torch.linalg.vector_norm(rows_grad, dtype=torch.float64).square()
 
     def count_grad_zeros(self) -> int:
         """Number of zero gradient entries (untouched rows count as zero)."""
-        return self.grad.numel() - int(torch.count_nonzero(self._touched_grad()))
+        with self._threads():
+            _, rows_grad = self._touched_grad()
+            return self.grad.numel() - int(torch.count_nonzero(rows_grad))
 
     def refresh_master_(self) -> None:
         """Set the FP32 main copy from the weight (after the weight was loaded alone)."""
-        self.master.copy_(self.weight)
+        with self._threads():
+            self.master.copy_(self.weight)
 
     def round_master_to_weight_(self) -> None:
         """Set the weight to the FP32 main copy rounded to the weight dtype."""
-        self.weight.copy_(self.master)
+        with self._threads():
+            self.weight.copy_(self.master)
 
     def grad_norm(self) -> Tensor:
         """FP32 L2 norm of the gradient (a host scalar)."""
-        return torch.linalg.vector_norm(
-            self.grad.index_select(0, self.touched.nonzero().squeeze(1))
-        )
+        with self._threads():
+            _, rows_grad = self._touched_grad()
+            return torch.linalg.vector_norm(rows_grad)
 
     def gather(self, local_row_ids: Tensor, device: torch.device) -> Tensor:
         """Return the requested rows of ``weight`` on ``device``."""
         ids = local_row_ids.to(device="cpu", dtype=torch.int64)
         count = ids.numel()
         if not self.pin_staging or device.type != "cuda":
-            return self.weight.index_select(0, ids).to(device)
+            with self._threads():
+                return self.weight.index_select(0, ids).to(device)
         if self._staging_free is not None:
             # The previous host-to-device copy may still read the staging buffer.
             self._staging_free.synchronize()
@@ -118,7 +179,8 @@ class HostTableShard:
                 (capacity, self.weight.shape[1]), dtype=self.weight.dtype, pin_memory=True
             )
         staging = self._staging[:count]
-        torch.index_select(self.weight, 0, ids, out=staging)
+        with self._threads():
+            torch.index_select(self.weight, 0, ids, out=staging)
         rows = staging.to(device, non_blocking=True)
         self._staging_free = torch.cuda.Event()
         self._staging_free.record()
@@ -126,8 +188,9 @@ class HostTableShard:
 
     def accumulate_(self, rows: Tensor, row_grads: Tensor) -> None:
         """Add the gradients of unique ``rows`` (host tensors) to the FP32 gradient."""
-        self.grad.index_add_(0, rows, row_grads.to(torch.float32))
-        self.touched[rows] = True
+        with self._threads():
+            self.grad.index_add_(0, rows, row_grads.to(torch.float32))
+            self.touched[rows] = True
 
 
 class HostGather(torch.autograd.Function):
