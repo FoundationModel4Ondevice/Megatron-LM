@@ -3,24 +3,26 @@
 Each step runs --micro micro-batches. A micro-batch is the real host-table path of every table
 (row gather into pinned memory + H2D, GPU duplicate reduction + D2H + host accumulation) around a
 fixed GPU matmul workload calibrated to --gpu-ms, standing in for the model. Three modes:
-  none     no table update at all;
-  after    the dense AdamW of every table (+ BF16 rounding) after the step, as slice 1 runs it;
-  overlap  the same AdamW on a side thread, started with the step, as slice 3 would run it.
+  none      no table update at all;
+  after     the dense AdamW of every table (+ BF16 rounding) after the step, as slice 1 runs it;
+  deferred  the real deferred update (host_workers): every row pending at accept, a worker
+            thread updating chunks during the next step, gathers updating their rows first.
 Reported per mode (medians over --steps steps after one warm-up step): step wall time, GPU
 workload time per micro-batch (its growth from none to overlap is the slowdown that host-memory
-traffic causes), the AdamW time, and host-path times. The AdamW reads the gradient while the
-next step adds to it: the values are meaningless, the memory traffic is the point.
+traffic causes), the AdamW time, the time the next accept waits for the update, the rows the
+gathers updated themselves, and host-path times.
 Ranks run independently; each mode starts at --start-at + mode index x --mode-seconds.
 """
 import argparse
 import json
 import statistics
-import threading
 import time
 
 import torch
 
+from megatron.core.models.engram import host_workers
 from megatron.core.models.engram.host_table import HostGather, HostTableShard, host_zeros
+from megatron.core.optimizer.host_table_optimizer import AdamWStep
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--rows", type=int, default=1_250_000, help="local rows per table")
@@ -49,7 +51,7 @@ scale = args.tables / tables
 generator = torch.Generator().manual_seed(0)
 shards = []
 for _ in range(tables):
-    shard = HostTableShard(args.rows, DIM, torch.bfloat16, trainable=True)
+    shard = HostTableShard(args.rows, DIM, torch.bfloat16, trainable=True, deferred_update=True)
     shard.cpu_num_threads = args.threads
     shard.copy_weight_(torch.randn(args.rows, DIM, generator=generator).to(torch.bfloat16))
     shards.append(shard)
@@ -61,6 +63,27 @@ for master in masters:
         "exp_avg": host_zeros(tuple(master.shape), torch.float32),
         "exp_avg_sq": host_zeros(tuple(master.shape), torch.float32),
     }
+
+
+host_workers._UPDATE_WORKER.num_threads = update_threads
+accepted = [0]
+
+
+def accept_deferred():
+    """What HostTableOptimizer does at accept with the deferred update; returns the wait (s)."""
+    worker = host_workers._UPDATE_WORKER
+    started = time.perf_counter()
+    worker.wait("the next optimizer step")
+    waited = time.perf_counter() - started
+    accepted[0] += 1
+    hp = AdamWStep(
+        lr=1e-4, beta1=0.9, beta2=0.999, eps=1e-8, weight_decay=0.0, step=float(accepted[0])
+    )
+    for master, shard in zip(masters, shards):
+        state = optimizer.state[master]
+        shard.begin_update_(state["exp_avg"], state["exp_avg_sq"], hp)
+    worker.start(host_workers.UpdateJob(shards, accepted[0]))
+    return waited
 
 
 def update():
@@ -105,12 +128,10 @@ def step(mode):
 
     for shard in shards:
         shard.zero_grad_()
+    forced_before = host_workers._UPDATE_WORKER.stats().get("forced_rows", 0)
     torch.cuda.synchronize()
     t_step = time.perf_counter()
-    worker = None
-    if mode == "overlap":
-        worker = threading.Thread(target=side)
-        worker.start()
+    accept_wait = 0.0
     gpu_ms, fwd_ms, bwd_ms = [], [], []
     for _ in range(args.micro):
         batch = [ids() for _ in shards]
@@ -132,8 +153,8 @@ def step(mode):
         bwd_ms.append((1e3 * (t2 - t1) - start.elapsed_time(end)) * scale)
     if mode == "after":
         side()
-    if worker is not None:
-        worker.join()
+    if mode == "deferred":
+        accept_wait = accept_deferred()
     wall = time.perf_counter() - t_step
     # Scale the table work back to --tables; the GPU workload is already full size.
     host = (wall - sum(gpu_ms) / 1e3) * scale
@@ -143,6 +164,10 @@ def step(mode):
         "fwd_ms_per_micro": statistics.median(fwd_ms),
         "bwd_ms_per_micro": statistics.median(bwd_ms),
         "update_s": update_time[0] * scale,
+        "accept_wait_s": accept_wait * scale,
+        "forced_rows_per_table": (
+            host_workers._UPDATE_WORKER.stats().get("forced_rows", 0) - forced_before
+        ) / tables,
     }
 
 
@@ -157,18 +182,24 @@ result = {
     "update_threads": update_threads,
     "modes": {},
 }
-for index, mode in enumerate(("none", "after", "overlap")):
+for index, mode in enumerate(("none", "after", "deferred")):
     time.sleep(max(0.0, args.start_at + index * mode_seconds - time.time()))
     began = time.time()
     runs = [step(mode) for _ in range(args.steps + 1)][1:]
+    host_workers._UPDATE_WORKER.wait("the end of the mode")
     result["modes"][mode] = {
         "start": began,
         **{key: statistics.median(run[key] for run in runs) for key in runs[0]},
         "wall_s_reps": [run["wall_s"] for run in runs],
     }
-none, after, overlap = (result["modes"][m] for m in ("none", "after", "overlap"))
+none, after, deferred = (result["modes"][m] for m in ("none", "after", "deferred"))
 update_alone = after["update_s"]
-result["exposed_update_s"] = {"after": after["wall_s"] - none["wall_s"], "overlap": overlap["wall_s"] - none["wall_s"]}
-result["hidden_fraction"] = 1 - result["exposed_update_s"]["overlap"] / update_alone if update_alone else None
-result["gpu_slowdown"] = overlap["gpu_ms_per_micro"] / none["gpu_ms_per_micro"] - 1
+result["exposed_update_s"] = {
+    "after": after["wall_s"] - none["wall_s"],
+    "deferred": deferred["wall_s"] - none["wall_s"],
+}
+result["hidden_fraction"] = (
+    1 - result["exposed_update_s"]["deferred"] / update_alone if update_alone else None
+)
+result["gpu_slowdown"] = deferred["gpu_ms_per_micro"] / none["gpu_ms_per_micro"] - 1
 print(json.dumps(result))

@@ -82,14 +82,16 @@ if overlap:
         hidden = med(lambda r: r["hidden_fraction"] or 0.0, min)
         slowdown = med(lambda r: r["gpu_slowdown"])
         after = med(lambda r: r["exposed_update_s"]["after"])
-        over = med(lambda r: r["exposed_update_s"]["overlap"])
+        over = med(lambda r: r["exposed_update_s"]["deferred"])
+        wait = med(lambda r: r["modes"]["deferred"]["accept_wait_s"])
+        forced = med(lambda r: r["modes"]["deferred"]["forced_rows_per_table"])
         update = med(lambda r: r["modes"]["after"]["update_s"])
         step = med(lambda r: r["modes"]["none"]["wall_s"])
         tables = min(r["tables_run"] for r in rows), rows[0]["tables"]
         print(f"- {tag} ({len(rows)} ranks, tables {tables[0]}/{tables[1]}): step without update "
               f"{step[0]:.2f} s [{step[1]:.2f}], AdamW {update[0]:.2f} s [{update[1]:.2f}], exposed "
-              f"after-step {after[0]:.2f} s [{after[1]:.2f}], exposed overlapped {over[0]:.2f} s "
-              f"[{over[1]:.2f}], hidden {hidden[0]:.0%} [{hidden[1]:.0%}], GPU slowdown "
+              f"after-step {after[0]:.2f} s [{after[1]:.2f}], exposed deferred {over[0]:.2f} s "
+              f"[{over[1]:.2f}] (accept wait {wait[0]:.2f} s, forced rows/table {forced[0]:.0f}), hidden {hidden[0]:.0%} [{hidden[1]:.0%}], GPU slowdown "
               f"{slowdown[0]:.1%} [{slowdown[1]:.1%}]")
         verdict = "go" if hidden[1] >= 0.5 and slowdown[1] < 0.05 else "stop"
         print(f"  - Gate G1 ({tag}): {verdict} (needs hidden >= 50% and GPU slowdown < 5% on the worst rank)")
