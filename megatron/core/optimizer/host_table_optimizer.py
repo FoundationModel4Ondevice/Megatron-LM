@@ -12,7 +12,7 @@ state offloaded to the CPU (``--engram-offload-optimizer-state``).
 from __future__ import annotations
 
 import contextlib
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Dict, Iterable, Iterator, List, Optional, Tuple
 
 import torch
@@ -55,6 +55,81 @@ def has_host_tables(model_chunks: Iterable[torch.nn.Module]) -> bool:
     return next(_host_table_modules(model_chunks), None) is not None
 
 
+@dataclass(frozen=True)
+class AdamWStep:
+    """The hyperparameters of one AdamW step, fixed when the step is accepted."""
+
+    lr: float
+    beta1: float
+    beta2: float
+    eps: float
+    weight_decay: float
+    step: float
+    flush_subnormals: bool = False
+
+
+@torch.no_grad()
+def adamw_rows_(shard, exp_avg, exp_avg_sq, rows, hp: AdamWStep, keep=None) -> None:
+    """Apply one AdamW step to some rows of a host table shard.
+
+    ``rows`` is a ``slice`` (views, updated in place) or an index tensor of unique rows (copies,
+    written back). The fused kernel is elementwise, so any split of the rows gives the dense
+    step bit for bit when a row is a whole number of SIMD vectors (see the overlap rule on
+    ``head_dim``). Then the rows' weight is rounded from the main copy and their gradient,
+    consumed, is zeroed. The caller holds the shard's lock.
+
+    ``keep`` (with a slice): rows inside it, already updated, that must not change. One kernel
+    call over the whole slice is far cheaper than one per run of the other rows; the kept
+    rows' main copy and moments are restored afterwards; their weight is rewritten with the
+    same bytes (a gather reading it sees no change; writing the other rows by index instead
+    costs 15% more). Their gradient, which the next step may be adding to, is never written:
+    the other rows' gradient is zeroed by index. The kernel's reads of the kept rows' gradient
+    feed only the discarded results.
+    """
+    tensors = (shard.master, shard.grad, exp_avg, exp_avg_sq)
+    if isinstance(rows, slice):
+        master, grad, avg, avg_sq = (tensor[rows] for tensor in tensors)
+        if keep is not None:
+            kept = [tensor.index_select(0, keep) for tensor in (shard.master, exp_avg, exp_avg_sq)]
+    else:
+        master, grad, avg, avg_sq = (tensor.index_select(0, rows) for tensor in tensors)
+    torch._fused_adamw_(
+        [master],
+        [grad],
+        [avg],
+        [avg_sq],
+        [],
+        [torch.tensor(float(hp.step))],
+        amsgrad=False,
+        lr=hp.lr,
+        beta1=hp.beta1,
+        beta2=hp.beta2,
+        weight_decay=hp.weight_decay,
+        eps=hp.eps,
+        maximize=False,
+    )
+    if hp.flush_subnormals:
+        tiny = torch.finfo(torch.float32).tiny
+        for moment in (avg, avg_sq):
+            moment.masked_fill_(moment.abs() < tiny, 0.0)
+    if isinstance(rows, slice):
+        if keep is None:
+            shard.weight[rows].copy_(master)
+            grad.zero_()
+        else:
+            for target, source in zip((shard.master, exp_avg, exp_avg_sq), kept):
+                target.index_copy_(0, keep, source)
+            consumed = torch.ones(grad.shape[0], dtype=torch.bool)
+            consumed[keep - rows.start] = False
+            shard.weight[rows].copy_(master)
+            grad.index_fill_(0, consumed.nonzero().squeeze(1), 0.0)
+    else:
+        for target, source in zip((shard.master, exp_avg, exp_avg_sq), (master, avg, avg_sq)):
+            target.index_copy_(0, rows, source)
+        shard.weight.index_copy_(0, rows, master.to(shard.weight.dtype))
+        shard.grad.index_fill_(0, rows, 0.0)
+
+
 # An idle first moment decays from FP32's smallest normal to its smallest subnormal in about 150
 # steps (beta1 0.9) and then stays there; flushing every 100 steps bounds the time it spends as a
 # subnormal.
@@ -89,6 +164,15 @@ class HostTableOptimizer(MegatronOptimizer):
         for _, shard in shards:
             # The row passes in the forward, backward and DDP run with the same budget.
             shard.cpu_num_threads = self.cpu_num_threads
+        # The update runs behind the next step when every shard supports it (see host_workers).
+        self.deferred = bool(shards) and all(shard.pending is not None for _, shard in shards)
+        if self.deferred:
+            from ..models.engram import host_workers
+
+            # The worker is per process: an in-process restart must not inherit its error, job
+            # or thread (whose thread count was fixed at start).
+            host_workers._UPDATE_WORKER.reset()
+            host_workers._UPDATE_WORKER.num_threads = self.cpu_num_threads
         # Set when a checkpoint gave the state without its step (see adopt_chain_step).
         self._step_pending = False
 
@@ -163,9 +247,15 @@ class HostTableOptimizer(MegatronOptimizer):
         torch.distributed.all_reduce(total, group=self.grad_stats_parallel_group)
         return total.item()
 
+    def _wait_for_update(self, reason: str) -> None:
+        for _, shard in self.shards[:1]:  # one job covers every shard
+            shard.wait_for_update(reason)
+
     @torch.no_grad()
     def step_with_ready_grads(self) -> bool:
         """One AdamW update of the main copies, rounded into the tables."""
+        if self.deferred:
+            return self._accept_deferred()
         with self._cpu_threads():
             for master, (_, shard) in zip(self.masters, self.shards):
                 shard.write_back_grad_()
@@ -176,6 +266,40 @@ class HostTableOptimizer(MegatronOptimizer):
                 shard.round_master_to_weight_()
             if self._current_step() % _FLUSH_EVERY == 0:
                 self._flush_subnormal_moments()
+        return True
+
+    def _accept_deferred(self) -> bool:
+        """Fix this step's update and hand it to the worker, which runs it behind the next step.
+
+        Each row gets the AdamW step it would get here, with the hyperparameters of now: a
+        scheduler changing them after ``step()`` reaches the next step only.
+        """
+        from ..models.engram import host_workers
+
+        self._wait_for_update("the next optimizer step")
+        step = self._current_step() + 1
+        shard_of = {id(master): shard for master, (_, shard) in zip(self.masters, self.shards)}
+        with self._cpu_threads():
+            for group in self.optimizer.param_groups:
+                beta1, beta2 = group["betas"]
+                hp = AdamWStep(
+                    lr=float(group["lr"]),
+                    beta1=float(beta1),
+                    beta2=float(beta2),
+                    eps=float(group["eps"]),
+                    weight_decay=float(group["weight_decay"]),
+                    step=float(step),
+                    flush_subnormals=step % _FLUSH_EVERY == 0,
+                )
+                for master in group["params"]:
+                    shard = shard_of[id(master)]
+                    shard.write_back_grad_()
+                    state = self.optimizer.state[master]
+                    state["step"] += 1
+                    shard.begin_update_(state["exp_avg"], state["exp_avg_sq"], hp)
+        host_workers._UPDATE_WORKER.start(
+            host_workers.UpdateJob([shard for _, shard in self.shards], step)
+        )
         return True
 
     def _current_step(self) -> int:
@@ -199,6 +323,7 @@ class HostTableOptimizer(MegatronOptimizer):
 
     def reload_model_params(self, state_dict=None):
         """Set the main copies from the tables (a checkpoint loaded without optimizer state)."""
+        self._wait_for_update("reloading the main copies")
         for _, shard in self.shards:
             shard.refresh_master_()
 
@@ -234,6 +359,7 @@ class HostTableOptimizer(MegatronOptimizer):
         parameter's global shape. The same keys here let a checkpoint of GPU tables resume
         with host tables. The step is kept with the param groups in the common state.
         """
+        self._wait_for_update("saving or loading the optimizer state")
         sharding_type = (metadata or {}).get("distrib_optim_sharding_type")
         if sharding_type != "fully_reshardable":
             raise ValueError(
@@ -269,6 +395,7 @@ class HostTableOptimizer(MegatronOptimizer):
 
     def load_state_dict(self, state_dict):
         """Load what sharded_state_dict saved, or the matching state of GPU tables."""
+        self._wait_for_update("loading the optimizer state")
         param_groups = state_dict.get("host_table_param_groups")
         step = None
         if param_groups is not None:

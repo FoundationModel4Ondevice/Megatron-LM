@@ -11,6 +11,7 @@ sends back the per-row gradient sums (backward).
 from __future__ import annotations
 
 import contextlib
+import logging
 import math
 import mmap
 from typing import Optional, Sequence
@@ -18,7 +19,15 @@ from typing import Optional, Sequence
 import torch
 from torch import Tensor
 
+from megatron.core.models.engram import host_workers
 from megatron.core.utils import nvtx_range_pop, nvtx_range_push
+
+logger = logging.getLogger(__name__)
+
+# The deferred update needs rows of whole SIMD vectors (16 FP32 lanes with AVX-512): only then
+# does the fused AdamW on row subsets give the dense step bit for bit.
+_DEFERRED_WIDTH_MULTIPLE = 16
+_WARNED_WIDTH = False
 
 
 def host_zeros(shape: Sequence[int], dtype: torch.dtype) -> Tensor:
@@ -53,6 +62,8 @@ class HostTableShard:
         dtype: torch.dtype,
         trainable: bool,
         pin_staging: bool = True,
+        deferred_update: bool = False,
+        wait_timeout_s: Optional[float] = None,
     ) -> None:
         self.weight = host_zeros((local_rows, dim), dtype)
         self.master: Optional[Tensor] = None
@@ -72,18 +83,61 @@ class HostTableShard:
         self._rows_grad_dirty = False
         # Threads of the host-side passes; the host table optimizer sets its budget here.
         self.cpu_num_threads: Optional[int] = None
+        # Deferred update (see host_workers): rows not yet updated for the accepted step, the
+        # lock the worker and gathers share, and the step's (exp_avg, exp_avg_sq, AdamWStep).
+        self.pending: Optional[Tensor] = None
+        self.lock = host_workers.RowLock()
+        self.update_state: Optional[tuple] = None
+        self.wait_timeout_s = wait_timeout_s
         if trainable:
             self.master = host_zeros((local_rows, dim), torch.float32)
             self.grad = host_zeros((local_rows, dim), torch.float32)
             self.touched = host_zeros((local_rows,), torch.bool)
+            if deferred_update and dim % _DEFERRED_WIDTH_MULTIPLE == 0:
+                self.pending = host_zeros((local_rows,), torch.bool)
+            elif deferred_update:
+                global _WARNED_WIDTH
+                if not _WARNED_WIDTH:
+                    _WARNED_WIDTH = True
+                    logger.warning(
+                        "Engram host tables: head_dim %d is not a multiple of %d, so the table "
+                        "update runs synchronously after each step instead of overlapping the "
+                        "next one.",
+                        dim,
+                        _DEFERRED_WIDTH_MULTIPLE,
+                    )
 
     @property
     def trainable(self) -> bool:
         """Whether this shard has a gradient and a main copy."""
         return self.master is not None
 
+    def wait_for_update(self, reason: str) -> None:
+        """Block until the accepted step's update of this shard is finished.
+
+        Only a shard with an update in flight waits: tables built after an in-process restart
+        do not inherit the old worker's state.
+        """
+        if self.pending is not None and self.update_state is not None:
+            host_workers._UPDATE_WORKER.wait(reason, self.wait_timeout_s)
+
+    def begin_update_(self, exp_avg: Tensor, exp_avg_sq: Tensor, hp) -> None:
+        """Mark every row pending for the accepted step; the gradient is now the update's.
+
+        ``touched`` and the touched-row cache are cleared, so the zero_grad that follows the
+        step leaves the gradient alone: the update zeroes each row's gradient once it used it.
+        """
+        self.update_state = (exp_avg, exp_avg_sq, hp)
+        self.pending.fill_(True)
+        self.touched.zero_()
+        self._touched_rows = torch.empty(0, dtype=torch.int64)
+        self._rows_grad = self.grad.new_empty((0, self.grad.shape[1]))
+        self._rows_grad_dirty = False
+
     def freeze_(self) -> None:
         """Drop the main copy and gradient: the shard is then gather-only."""
+        self.wait_for_update("freezing the table")
+        self.pending = None
         self.master = None
         self.grad = None
         self.touched = None
@@ -97,6 +151,7 @@ class HostTableShard:
                 f"Engram host table shape mismatch: got {tuple(src.shape)}, expected "
                 f"{tuple(self.weight.shape)}."
             )
+        self.wait_for_update("setting the table weight")
         self.weight.copy_(src)
         if self.master is not None:
             self.master.copy_(self.weight)
@@ -173,11 +228,13 @@ class HostTableShard:
 
     def refresh_master_(self) -> None:
         """Set the FP32 main copy from the weight (after the weight was loaded alone)."""
+        self.wait_for_update("reloading the main copy")
         with self._threads():
             self.master.copy_(self.weight)
 
     def round_master_to_weight_(self) -> None:
         """Set the weight to the FP32 main copy rounded to the weight dtype."""
+        self.wait_for_update("rounding the main copy")
         with self._threads():
             self.weight.copy_(self.master)
 
@@ -190,6 +247,9 @@ class HostTableShard:
     def gather(self, local_row_ids: Tensor, device: torch.device) -> Tensor:
         """Return the requested rows of ``weight`` on ``device``."""
         ids = local_row_ids.to(device="cpu", dtype=torch.int64)
+        if self.pending is not None:
+            with self._threads():  # on the step's critical path: use the budget
+                host_workers._UPDATE_WORKER.ensure_rows(self, ids)
         count = ids.numel()
         if not self.pin_staging or device.type != "cuda":
             with self._threads():
@@ -218,6 +278,11 @@ class HostTableShard:
             raise RuntimeError(
                 "Engram host table: accumulating into a shard with an unwritten scaled gradient; "
                 "write_back_grad_() must run first."
+            )
+        if self.pending is not None and self.pending.index_select(0, rows).any():
+            raise RuntimeError(
+                "Engram host table: accumulating into rows whose update is still pending; the "
+                "forward gather updates the rows it reads first."
             )
         self._touched_rows = self._rows_grad = None
         with self._threads():

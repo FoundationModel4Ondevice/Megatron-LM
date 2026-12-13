@@ -3609,6 +3609,20 @@ def _add_engram_args(parser):
         'Requires expert data-parallel size 1, TP=PP=CP=1 and '
         '--dist-ckpt-optim-fully-reshardable.',
     )
+    group.add_argument(
+        '--no-engram-host-tables-deferred-update',
+        action='store_false',
+        dest='engram_host_tables_deferred_update',
+        help='With --engram-host-tables, update the tables synchronously after each step '
+        'instead of on a host thread during the next step.',
+    )
+    group.add_argument(
+        '--engram-host-tables-wait-timeout',
+        type=float,
+        default=600.0,
+        help='Seconds a wait for the deferred Engram host-table update may take before it '
+        'raises, naming the rank, step and reason.',
+    )
     return parser
 
 

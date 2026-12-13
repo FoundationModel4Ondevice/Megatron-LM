@@ -34,7 +34,7 @@ LR = 1e-2
 
 
 class _Toy(MegatronModule):
-    def __init__(self, host_tables):
+    def __init__(self, host_tables, deferred_update=True):
         config = make_module_config(dtype=torch.bfloat16, deterministic_mode=True)
         super().__init__(config=config)
         torch.manual_seed(1234)
@@ -44,6 +44,7 @@ class _Toy(MegatronModule):
             embedding_dim=DIM,
             init_method=config.init_method,
             host_tables=host_tables,
+            host_tables_deferred_update=deferred_update,
             ep_group=parallel_state.get_expert_model_parallel_group(),
         )
         # Large enough that every data-parallel rank owns part of it at 8 ranks, as in a real
@@ -83,9 +84,9 @@ def _optimizer_config(**overrides):
     return OptimizerConfig(**values)
 
 
-def _build(host_tables, ddp_overrides=None, **config_overrides):
+def _build(host_tables, ddp_overrides=None, deferred_update=True, **config_overrides):
     torch.manual_seed(0)
-    model = _Toy(host_tables).cuda()
+    model = _Toy(host_tables, deferred_update).cuda()
     ddp = DistributedDataParallel(
         TransformerConfig(num_attention_heads=1, num_layers=1),
         # FP32 gradient accumulation, the training default for BF16 (without --grad-reduce-in-bf16).
@@ -460,3 +461,67 @@ def test_touched_rows_found_once_per_step(monkeypatch):
     optimizer.zero_grad()
 
     assert sorted(calls.values()) == [1] * len(TABLE_SIZES)
+
+
+@pytest.mark.parametrize("dim", [16, 128])
+@pytest.mark.parametrize("threads", [1, 3, 14])
+def test_row_subset_adamw_matches_dense(threads, dim):
+    # The deferred update applies a step to row chunks and to the rows a gather needs first;
+    # together they must give the dense fused AdamW bit for bit.
+    from megatron.core.optimizer.host_table_optimizer import AdamWStep, adamw_rows_
+
+    previous = torch.get_num_threads()
+    torch.set_num_threads(threads)
+    try:
+        rows, generator = 4097, torch.Generator().manual_seed(3)
+        shard = HostTableShard(rows, dim, torch.bfloat16, trainable=True, pin_staging=False)
+        shard.master.copy_(torch.randn(rows, dim, generator=generator))
+        shard.round_master_to_weight_()
+        exp_avg, exp_avg_sq = torch.zeros(rows, dim), torch.zeros(rows, dim)
+        reference = torch.nn.Parameter(shard.master.clone())
+        optimizer = torch.optim.AdamW(
+            [reference], lr=LR, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.1, fused=True
+        )
+        for step in range(1, 6):
+            grad = torch.randn(rows, dim, generator=generator)
+            grad *= torch.rand(rows, 1, generator=generator) < 0.3
+            shard.grad.copy_(grad)
+            reference.grad = grad.clone()
+            optimizer.step()
+            hp = AdamWStep(
+                lr=LR,
+                beta1=0.9,
+                beta2=0.95,
+                eps=1e-8,
+                weight_decay=0.1,
+                step=float(step),
+                flush_subnormals=False,
+            )
+            rest = 1366 + torch.randperm(rows - 1366, generator=generator)
+            adamw_rows_(shard, exp_avg, exp_avg_sq, slice(0, 1366), hp)
+            adamw_rows_(shard, exp_avg, exp_avg_sq, rest[: len(rest) // 2], hp)
+            adamw_rows_(shard, exp_avg, exp_avg_sq, rest[len(rest) // 2 :], hp)
+            assert not shard.grad.any()
+    finally:
+        torch.set_num_threads(previous)
+
+    state = optimizer.state[reference]
+    assert torch.equal(shard.master, reference.detach())
+    assert torch.equal(exp_avg, state["exp_avg"]) and torch.equal(exp_avg_sq, state["exp_avg_sq"])
+    assert torch.equal(shard.weight, reference.detach().to(torch.bfloat16))
+
+
+def test_row_subset_adamw_flushes_subnormals():
+    from megatron.core.optimizer.host_table_optimizer import AdamWStep, adamw_rows_
+
+    shard = HostTableShard(20, 16, torch.bfloat16, trainable=True, pin_staging=False)
+    exp_avg, exp_avg_sq = torch.full((20, 16), 1e-41), torch.full((20, 16), 1e-41)
+    exp_avg[10:], exp_avg_sq[10:] = 1e-20, 1e-20
+    hp = AdamWStep(
+        lr=LR, beta1=0.9, beta2=0.95, eps=1e-8, weight_decay=0.0, step=100.0, flush_subnormals=True
+    )
+
+    adamw_rows_(shard, exp_avg, exp_avg_sq, torch.arange(20), hp)
+
+    assert not exp_avg[:10].any() and not exp_avg_sq[:10].any()
+    assert exp_avg[10:].all() and exp_avg_sq[10:].all()

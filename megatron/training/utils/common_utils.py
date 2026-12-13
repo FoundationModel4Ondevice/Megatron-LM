@@ -85,6 +85,7 @@ def _host_table_norm_2(model, trainable_only):
     norm_2 = 0.0
     for model_chunk in model:
         for shard in getattr(model_chunk, "host_table_shards", ()):
+            shard.wait_for_update("the parameter norm")
             if shard.master is not None:
                 norm_2 += torch.linalg.vector_norm(shard.master, dtype=torch.float64).item() ** 2
             elif not trainable_only:

@@ -351,6 +351,8 @@ class Engram(MegatronModule):
             tp_group=pg_collection.tp,
             expt_dp_group=pg_collection.expt_dp,
             host_tables=engram_config.host_tables,
+            host_tables_deferred_update=engram_config.host_tables_deferred_update,
+            host_tables_wait_timeout_s=engram_config.host_tables_wait_timeout_s,
         )
         if engram_config.freeze_embedding:
             for table in self.embedding.tables:
