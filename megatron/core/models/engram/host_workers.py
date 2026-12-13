@@ -146,6 +146,8 @@ class HostUpdateWorker:
                 _adamw_rows(shard, rows)
             except BaseException as error:
                 self._latch(error)
+                if not isinstance(error, Exception):
+                    raise  # an interrupt or a restart's exception keeps its type
                 raise self._error from error
             shard.pending.index_fill_(0, rows, False)
             self._stats["forced_rows"] += rows.numel()
@@ -258,6 +260,7 @@ class HostUpdateWorker:
                     if self._error is None:
                         for done in job.shards:
                             done.update_state = None  # no row is pending: release the moments
+                        job.shards = ()  # and the tables: a rebuilt model must not overlap them
                     # After an error the shards keep it: their waits still raise the error.
                     self._condition.notify_all()
         return True
@@ -470,6 +473,12 @@ class HostAccumulator:
 
 _UPDATE_WORKER = HostUpdateWorker()
 _ACCUMULATOR = HostAccumulator()
+
+
+def reset_workers() -> None:
+    """Drop both workers' queued work, errors and table references (in-process restart)."""
+    _ACCUMULATOR.reset()
+    _UPDATE_WORKER.reset()
 
 
 @atexit.register

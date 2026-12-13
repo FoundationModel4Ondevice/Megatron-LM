@@ -277,3 +277,53 @@ def test_a_dropped_update_names_itself(manual_worker):
 
     with pytest.raises(RuntimeError, match="dropped"):
         shard.gather(torch.tensor([3]), torch.device("cpu"))
+
+
+def test_a_finished_update_releases_its_tables(manual_worker):
+    # After an in-process restart the old model's host memory must go before the new one's.
+    import gc
+    import weakref
+
+    shard = _shard()
+    _accept(manual_worker, shard, _hp())
+    manual_worker.run()
+    manual_worker.wait("the test")
+    alive = weakref.ref(shard)
+    del shard
+    gc.collect()
+
+    assert alive() is None
+
+
+def test_an_interrupt_during_a_forced_update_stays_an_interrupt(manual_worker, monkeypatch):
+    shard = _shard()
+    _accept(manual_worker, shard, _hp())
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(host_workers, "_adamw_rows", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        shard.gather(torch.tensor([3]), torch.device("cpu"))
+
+
+def test_inprocess_restart_drops_the_host_workers_state(manual_worker, monkeypatch):
+    # A restart follows a fault: the job may be unfinished, holding the old tables and moments.
+    import gc
+    import weakref
+
+    from megatron.training import inprocess_restart, training
+
+    monkeypatch.setattr(training, "destroy_global_state", lambda: None)
+    monkeypatch.setattr(
+        inprocess_restart.rerun_state_machine, "destroy_rerun_state_machine", lambda: None
+    )
+    shard = _shard()
+    _accept(manual_worker, shard, _hp())  # unfinished
+    alive = weakref.ref(shard)
+
+    inprocess_restart.destroy_state()
+    del shard
+    gc.collect()
+
+    assert alive() is None
