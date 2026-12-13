@@ -153,7 +153,7 @@ def step(mode):
         bwd_ms.append((1e3 * (t2 - t1) - start.elapsed_time(end)) * scale)
     if mode == "after":
         side()
-    if mode == "deferred":
+    if mode in ("deferred", "overlapped"):
         accept_wait = accept_deferred()
     wall = time.perf_counter() - t_step
     # Scale the table work back to --tables; the GPU workload is already full size.
@@ -182,8 +182,12 @@ result = {
     "update_threads": update_threads,
     "modes": {},
 }
-for index, mode in enumerate(("none", "after", "deferred")):
+MODES = ("none", "after", "deferred", "overlapped")
+for index, mode in enumerate(MODES):
     time.sleep(max(0.0, args.start_at + index * mode_seconds - time.time()))
+    # overlapped: the deferred update plus the backward's additions on the accumulator thread.
+    for shard in shards:
+        shard.async_accumulate = mode == "overlapped"
     began = time.time()
     runs = [step(mode) for _ in range(args.steps + 1)][1:]
     host_workers._UPDATE_WORKER.wait("the end of the mode")
@@ -192,12 +196,15 @@ for index, mode in enumerate(("none", "after", "deferred")):
         **{key: statistics.median(run[key] for run in runs) for key in runs[0]},
         "wall_s_reps": [run["wall_s"] for run in runs],
     }
-none, after, deferred = (result["modes"][m] for m in ("none", "after", "deferred"))
+none, after, deferred, overlapped = (result["modes"][m] for m in MODES)
 update_alone = after["update_s"]
 result["exposed_update_s"] = {
     "after": after["wall_s"] - none["wall_s"],
     "deferred": deferred["wall_s"] - none["wall_s"],
 }
+# Below zero: the step is shorter than with no update at all (the additions left the backward).
+result["overlapped_vs_none_s"] = overlapped["wall_s"] - none["wall_s"]
+result["bwd_ms_saved_per_micro"] = none["bwd_ms_per_micro"] - overlapped["bwd_ms_per_micro"]
 result["hidden_fraction"] = (
     1 - result["exposed_update_s"]["deferred"] / update_alone if update_alone else None
 )

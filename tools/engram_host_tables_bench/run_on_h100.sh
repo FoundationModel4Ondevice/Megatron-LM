@@ -137,7 +137,7 @@ done
 # Gate G1 of the overlap plan reads these (summary.md prints the verdict).
 [ "$NGPU" -ge 8 ] && LEAD=240 RUN_TIMEOUT=1800 run_round overlap_x8_t14 8 14 bench_overlap.py \
   --rows 1250000 --ranks 8 --micro 32
-LEAD=300 RUN_TIMEOUT=2400 run_round overlap_x4_t28 4 28 bench_overlap.py --rows 2500000 --ranks 4 --micro 64
+LEAD=300 RUN_TIMEOUT=3000 run_round overlap_x4_t28 4 28 bench_overlap.py --rows 2500000 --ranks 4 --micro 64
 
 # --- 5) x4 host memory through a step, a checkpoint save and a load (full size) ----------
 MEMCKPT_DIR=${MEMCKPT_DIR:-${TMPDIR:-/tmp}/engram_host_memory_ckpt}

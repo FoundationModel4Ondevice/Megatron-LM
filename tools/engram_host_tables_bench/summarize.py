@@ -93,6 +93,12 @@ if overlap:
               f"after-step {after[0]:.2f} s [{after[1]:.2f}], exposed deferred {over[0]:.2f} s "
               f"[{over[1]:.2f}] (accept wait {wait[0]:.2f} s, forced rows/table {forced[0]:.0f}), hidden {hidden[0]:.0%} [{hidden[1]:.0%}], GPU slowdown "
               f"{slowdown[0]:.1%} [{slowdown[1]:.1%}]")
+        if "overlapped_vs_none_s" in rows[0]:
+            both = med(lambda r: r["overlapped_vs_none_s"])
+            saved = med(lambda r: r["bwd_ms_saved_per_micro"], min)
+            print(f"  - deferred update + background accumulation vs no update: {both[0]:+.2f} s "
+                  f"[{both[1]:+.2f}] per step; backward host time saved {saved[0]:.1f} ms/micro "
+                  f"[{saved[1]:.1f}]")
         verdict = "go" if hidden[1] >= 0.5 and slowdown[1] < 0.05 else "stop"
         print(f"  - Gate G1 ({tag}): {verdict} (needs hidden >= 50% and GPU slowdown < 5% on the worst rank)")
     print()
