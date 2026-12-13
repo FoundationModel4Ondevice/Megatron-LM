@@ -1,0 +1,9 @@
+pytest
+mock
+numpy
+packaging
+pyyaml
+requests
+tqdm
+click
+nvidia-ml-py

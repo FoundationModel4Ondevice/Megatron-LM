@@ -11,6 +11,7 @@
 #   bash tools/engram_host_tables_bench/run_on_h100.sh            # this checkout
 #   PY="uv run python" bash tools/engram_host_tables_bench/run_on_h100.sh
 #   bash tools/engram_host_tables_bench/run_on_h100.sh OTHER_CHECKOUT
+#   PUSH_RESULTS=1 bash tools/engram_host_tables_bench/run_on_h100.sh   # commit + push results
 # Under SLURM: sbatch tools/engram_host_tables_bench/run_on_h100.slurm (edit account/partition).
 # Results: tools/engram_host_tables_bench/results/<host>_<time>/ plus <same>.tgz;
 # summary.md there is short enough to paste back; status.txt lists every job's exit code.
@@ -137,4 +138,14 @@ log "done: $failed failed job(s); results in $OUT"
 $PY "$SIM/summarize.py" "$OUT" > "$OUT/summary.md" 2> "$OUT/summarize.err" || log "WARN: summarize failed"
 tar -czf "$OUT.tgz" -C "$(dirname "$OUT")" "$(basename "$OUT")"
 echo "summary: $OUT/summary.md   archive: $OUT.tgz"
+if [ "${PUSH_RESULTS:-0}" = 1 ]; then
+  # Send the results folder back through git (a cloud instance with push access to the fork).
+  (cd "$REPO" && git add -f "$OUT" \
+    && git -c user.name="${GIT_AUTHOR_NAME:-engram-host-bench}" \
+           -c user.email="${GIT_AUTHOR_EMAIL:-engram-host-bench@localhost}" \
+           commit -q -m "H100 results $(basename "$OUT")" \
+    && git push -q "${PUSH_REMOTE:-origin}" HEAD:"${PUSH_BRANCH:-engram/host-tables-bench}") \
+    && echo "pushed results to ${PUSH_REMOTE:-origin} ${PUSH_BRANCH:-engram/host-tables-bench}" \
+    || echo "WARN: pushing the results failed; send summary.md or the .tgz instead"
+fi
 [ "$failed" -eq 0 ]
