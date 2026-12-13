@@ -72,3 +72,22 @@ def make_module_config(
 def make_pg_collection(ep=None, tp=None, expt_dp=None, cp=None) -> ProcessGroupCollection:
     """Build only the process groups used by the Engram module."""
     return ProcessGroupCollection(ep=ep, tp=tp, expt_dp=expt_dp, cp=cp)
+
+
+def mapped_in_forked_child(tensors) -> bool:
+    """Whether a child forked now maps the memory of any of ``tensors`` (Linux)."""
+    import os
+
+    addresses = [tensor.data_ptr() for tensor in tensors]
+    pid = os.fork()
+    if pid == 0:  # pragma: no cover (child)
+        mapped = False
+        try:
+            with open("/proc/self/maps") as maps:
+                for line in maps:
+                    start, end = (int(value, 16) for value in line.split()[0].split("-"))
+                    mapped = mapped or any(start <= address < end for address in addresses)
+        finally:
+            os._exit(1 if mapped else 0)
+    _, status = os.waitpid(pid, 0)
+    return os.waitstatus_to_exitcode(status) != 0

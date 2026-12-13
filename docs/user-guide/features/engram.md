@@ -85,6 +85,7 @@ Engram is enabled by `--engram-vocab-sizes`.
 | `--engram-embedding-weight-decay` | 0.0 | Weight decay of the tables |
 | `--engram-freeze-embedding` | off | Keep the tables fixed; the dense part still trains |
 | `--engram-offload-optimizer-state` | off | Keep the tables' optimizer state and update on the CPU |
+| `--engram-host-tables` | off | Keep the tables, their gradient and optimizer state in host memory |
 
 Layer IDs follow `--hybrid-layer-pattern` with the pipeline separators (`|`) removed, so the
 same IDs work for any pipeline split. A selected layer must be a transformer layer (attention,
@@ -166,6 +167,49 @@ the distributed optimizer and TransformerEngine's FusedAdam are used without FP8
 The same selection is available without this flag as
 `--optimizer-cpu-offload-param-attrs is_engram_embedding`.
 
+### Host tables
+
+`--engram-host-tables` moves the tables themselves to host memory: each rank keeps its row
+shard (BF16), the FP32 main copy, the FP32 gradient and both Adam moments in pageable host
+memory, about 18 bytes per locally owned table parameter. The tables take no GPU memory. In
+the forward pass the owning rank copies only the requested rows to the GPU. In the backward
+pass it sums repeated rows on the GPU, in a deterministic order, and adds them to the host
+gradient. DDP scales, checks and zeroes the host gradient with its own buffers, and a CPU AdamW
+member of the chained optimizer clips it with the global norm and updates the tables.
+The updates are those of `--engram-offload-optimizer-state`: bit-identical without clipping
+until the first moment flush (below); the clipping norm is summed in a different order.
+
+The flag requires expert parallelism over every rank (EP equal to the world size): an expert
+data-parallel size of 1 and TP = PP = CP = 1, `--optimizer adam`, FP32 gradient accumulation (no `--grad-reduce-in-bf16`),
+no FSDP, no CUDA graphs, no `--dsa-indexer-clip-grad`, and dist-ckpt with
+`--dist-ckpt-optim-fully-reshardable` and without `--async-save`. It replaces
+`--engram-offload-optimizer-state`. A checkpoint of GPU tables saved fully reshardable resumes
+with host tables; the reverse direction is not supported.
+
+The row copies, the gradient accumulation and the AdamW update run on the critical path. The
+update is dense over the whole table: per locally owned table parameter it reads the FP32
+gradient and reads and writes the main copy and both moments (28 bytes), then rounds the main
+copy into the weight (6 more bytes). It therefore adds about 34 bytes / (host memory bandwidth)
+per locally owned parameter to every step; measure it on the target host. The update and the
+host-side row passes (gather, gradient accumulation, scaling, norm, zeroing) run with
+`--optimizer-cpu-num-threads` threads, by default the cores divided by the local ranks. The
+moments are allocated at startup, so host memory for about 18 bytes per locally owned
+parameter must be free before the first step, plus about 4 bytes per parameter while a
+checkpoint is loaded (a separate target for the FP32 main copy; the moments load in place),
+plus a reused buffer for the gradient rows touched in a step (its capacity grows by doubling,
+so it can reach twice their size, and briefly three times while it grows).
+
+The host tables and moments sit in mappings that forked processes do not inherit
+(`MADV_DONTFORK`). Otherwise the DataLoader workers, which fork after the model is built, would
+keep the pages that every step rewrites and the node would hold them twice. A forked process
+must not touch them, so asynchronous checkpoint saving, which forks, is not supported. Every 100
+steps, moments that decayed into subnormal numbers are set to zero; at the default eps this is
+below the FP32 resolution of the update. Subnormals slow the CPU AdamW several times over.
+
+When `--use-cpu-initialization` is not set, each table's local rows are initialized on the
+GPU, with the draws of a GPU table, and then moved to the host, one table at a time. Use
+`--use-cpu-initialization` when a single table's rows do not fit in free GPU memory.
+
 ## Checkpointing
 
 Each table is saved as an irregular `ShardedTensor` whose global shape is the full table and
@@ -224,9 +268,10 @@ Rejected at startup, unless noted:
   `--moe-expert-rank-capacity-factor`, wide residuals and muP;
 - hash-routed MoE layers together with sequence parallelism.
 
-Engram tables are plain PyTorch parameters in the model's parameter dtype. Request
-deduplication across microbatches, prefetching the rows of a later microbatch and FP8 table
-storage are not supported.
+Engram tables are plain PyTorch parameters in the model's parameter dtype (host tensors with
+`--engram-host-tables`). Request deduplication across microbatches, prefetching the rows of a
+later microbatch, overlapping the host table update with the next step and FP8 table storage
+are not supported.
 
 ## Credits
 

@@ -210,6 +210,11 @@ class EngramConfig:
     parameter stay on the GPU. Requires the hybrid device optimizer
     (``optimizer_cpu_offload``); only the tables are offloaded."""
 
+    host_tables: bool = False
+    """Keep each rank's table rows, their FP32 gradient and Adam state in host memory. The
+    GPU receives only the requested rows; their gradients are summed on the host and a CPU
+    AdamW updates the tables. Replaces ``offload_optimizer_state``."""
+
     variant_spec: EngramVariant = field(init=False, repr=False)
     """Conventions of the selected variant, resolved from variant."""
 
@@ -317,6 +322,11 @@ class EngramConfig:
             raise ValueError("engram_embedding_lr_multiplier must be positive.")
         if self.embedding_weight_decay < 0:
             raise ValueError("engram_embedding_weight_decay must be nonnegative.")
+        if self.host_tables and self.offload_optimizer_state:
+            raise ValueError(
+                "engram_host_tables already keeps the table optimizer state on the CPU; "
+                "do not combine it with engram_offload_optimizer_state."
+            )
         if self.offload_optimizer_state and self.freeze_embedding:
             raise ValueError(
                 "engram_offload_optimizer_state has no effect with engram_freeze_embedding: "

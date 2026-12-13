@@ -2,6 +2,7 @@
 
 """Round-trip and layer-selection tests for the HF PLE -> Megatron Engram weight converter."""
 
+import dataclasses
 import importlib.util
 import json
 import sys
@@ -181,3 +182,29 @@ def test_released_row_shards_restore_tables_across_head_and_file_boundaries(tmp_
     del index[f"{prefix}.shard_17.weight"]
     with pytest.raises(ValueError, match="consecutive shards"):
         convert_qwen_ple._load_head_tables(index, load, prefix, sizes)
+
+
+def test_bundle_load_sets_host_table_main_copy():
+    source = _build_module(seed=5)
+    state = _fake_hf_state(source, hf_layer_index=2)
+    bundle = convert_qwen_ple.convert_hf_ple_layer(
+        state,
+        state.__getitem__,
+        hf_layer_index=2,
+        ple_layer_index=0,
+        table_sizes=source.engram_config.table_sizes(1),
+    )
+    torch.manual_seed(11)
+    target = Engram(
+        config=make_module_config(num_streams=4),
+        engram_config=dataclasses.replace(_qwen_config(layer_ids=(1,)), host_tables=True),
+        layer_number=1,
+        pg_collection=make_pg_collection(),
+    )
+
+    convert_qwen_ple.load_bundle_into_engram(target, bundle)
+
+    for table, source_table in zip(target.embedding.tables, source.embedding.tables):
+        expected = source_table.weight.detach().to(table.host_table_shard.weight.dtype)
+        assert torch.equal(table.host_table_shard.weight, expected)
+        assert torch.equal(table.host_table_shard.master, expected.float())

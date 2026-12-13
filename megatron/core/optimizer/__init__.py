@@ -71,6 +71,7 @@ from .emerging_optimizers import (
 )
 from .fully_sharded_optimizer import FullyShardedChainedOptimizer, FullyShardedOptimizer
 from .grad_scaler import ConstantGradScaler, DynamicGradScaler
+from .host_table_optimizer import build_host_table_optimizer, has_host_tables
 from .layer_wise_optimizer import LayerWiseDistributedOptimizer, is_managed_by_layer_wise_optimizer
 from .optimizer import (
     ChainedOptimizer,
@@ -1559,6 +1560,21 @@ def _check_cpu_offload_selection_matched(
         )
 
 
+def _append_host_table_optimizer(
+    optimizers: List[MegatronOptimizer],
+    config: OptimizerConfig,
+    model_chunks: List[MegatronModule],
+    config_overrides: Optional[Dict[ParamKey, ParamGroupOverride]],
+    process_group: Optional[torch.distributed.ProcessGroup],
+) -> None:
+    """Add the optimizer of the Engram host tables, which are not model parameters."""
+    host_optimizer = build_host_table_optimizer(
+        config, model_chunks, config_overrides, process_group
+    )
+    if host_optimizer is not None:
+        optimizers.append(host_optimizer)
+
+
 def _clear_high_precision_initializers(model_chunks: List[MegatronModule]) -> None:
     """Release saved initializers after all local optimizer master weights are constructed.
 
@@ -1648,6 +1664,13 @@ def get_megatron_optimizer(
     ):
         param_norm_check.record_error(
             ValueError("embedding_min_norm is not supported with Megatron FSDP")
+        )
+    if has_host_tables(model_chunks) and (
+        config.optimizer != 'adam' or not config.decoupled_weight_decay
+    ):
+        raise ValueError(
+            "Engram host tables (--engram-host-tables) are updated with AdamW: use "
+            "--optimizer adam with decoupled weight decay."
         )
     # TODO: the standard and emerging optimizer paths handle pg_collection differently;
     # unify them so both use a single pg_collection-based flow.
@@ -1787,6 +1810,9 @@ def get_megatron_optimizer(
 
         param_norm_check.validate()
         _clear_high_precision_initializers(model_chunks)
+        _append_host_table_optimizer(
+            optimizers, config, model_chunks, config_overrides, param_group_process_group
+        )
         _check_cpu_offload_selection_matched(
             config, config_overrides, optimizers, param_group_process_group
         )
@@ -1900,6 +1926,9 @@ def get_megatron_optimizer(
     # and that peers agree on reduction order and tied embedding rules.
     param_norm_check.validate()
     _clear_high_precision_initializers(model_chunks)
+    _append_host_table_optimizer(
+        optimizers, config, model_chunks, config_overrides, param_group_process_group
+    )
     _check_cpu_offload_selection_matched(
         config, config_overrides, optimizers, param_group_process_group
     )

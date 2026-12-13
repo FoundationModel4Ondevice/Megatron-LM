@@ -3601,6 +3601,14 @@ def _add_engram_args(parser):
         '(and therefore --use-precision-aware-optimizer); only the tables are offloaded and '
         '--optimizer-offload-fraction is ignored.',
     )
+    group.add_argument(
+        '--engram-host-tables',
+        action='store_true',
+        help='Keep each rank\'s Engram table rows, their FP32 gradient and Adam state in host '
+        'memory. The GPU receives only the requested rows and a CPU AdamW updates the tables. '
+        'Requires expert data-parallel size 1, TP=PP=CP=1 and '
+        '--dist-ckpt-optim-fully-reshardable.',
+    )
     return parser
 
 

@@ -336,6 +336,8 @@ def test_hybrid_h2d_staging_rounds_like_a_gpu_cast(overlap: bool) -> None:
         gpu_optimizer_cls=AdamW,
         overlap_cpu_optimizer_d2h_h2d=overlap,
         main_params_rounding="nearest",
+        # The FP32 CPU copy is what the staging buffer rounds from.
+        param_update_in_fp32=True,
         **_ADAM_HYPERPARAMS,
     )
     reference_optimizer = AdamW([master], **_ADAM_HYPERPARAMS)
@@ -346,6 +348,7 @@ def test_hybrid_h2d_staging_rounds_like_a_gpu_cast(overlap: bool) -> None:
         optimizer.step()
         reference_optimizer.step()
         torch.cuda.synchronize()
+        assert len(optimizer._h2d_staging) == 1, "the copy did not go through the staging buffer"
         assert torch.equal(param, master.detach().cuda().to(torch.bfloat16))
 
 
