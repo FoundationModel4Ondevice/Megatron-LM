@@ -92,12 +92,12 @@ bind_prefix() {
 run_round() {
   local tag=$1 ranks=$2 threads=$3 script=$4
   shift 4
-  local start=$(($(date +%s) + 90)) pids=() g prefix
+  local start=$(($(date +%s) + ${LEAD:-90})) pids=() g prefix
   for ((g = 0; g < ranks; g++)); do
     prefix=$(bind_prefix $g $ranks)
     echo "$prefix" > "$OUT/$tag.r$g.bind"
     CUDA_VISIBLE_DEVICES=$g OMP_NUM_THREADS=$threads PYTHONPATH=$REPO \
-      timeout -k 10 1200 $prefix $PY "$SIM/$script" --threads $threads --start-at $start "$@" \
+      timeout -k 10 ${RUN_TIMEOUT:-1200} $prefix $PY "$SIM/$script" --threads $threads --start-at $start "$@" \
       > "$OUT/$tag.r$g.json" 2> "$OUT/$tag.r$g.err" &
     pids+=($!)
   done
@@ -132,6 +132,19 @@ for config in "8 14 1250000 32" "8 1 1250000 32" "4 28 2500000 64"; do
     run_round "host_x$1_t$2_$dist" $1 $2 bench_host_path.py --rows $3 --micro $4 --dist $dist
   done
 done
+
+# --- 4) overlap: does the table AdamW hide behind the next step, and does it slow the GPU? ---
+# Gate G1 of the overlap plan reads these (summary.md prints the verdict).
+[ "$NGPU" -ge 8 ] && LEAD=240 RUN_TIMEOUT=1800 run_round overlap_x8_t14 8 14 bench_overlap.py \
+  --rows 1250000 --ranks 8 --micro 32
+LEAD=300 RUN_TIMEOUT=2400 run_round overlap_x4_t28 4 28 bench_overlap.py --rows 2500000 --ranks 4 --micro 64
+
+# --- 5) x4 host memory through a step, a checkpoint save and a load (full size) ----------
+MEMCKPT_DIR=${MEMCKPT_DIR:-${TMPDIR:-/tmp}/engram_host_memory_ckpt}
+(cd "$REPO" && CUDA_VISIBLE_DEVICES=0,1,2,3 PYTHONPATH=$REPO timeout -k 30 3600 \
+  $PY -m torch.distributed.run --standalone --nproc-per-node 4 \
+  "$SIM/bench_host_memory.py" --ckpt-dir "$MEMCKPT_DIR") > "$OUT/host_memory_x4.log" 2>&1
+log "host_memory_x4 exit $?"
 
 failed=$(grep -c "exit [1-9]" "$STATUS")
 log "done: $failed failed job(s); results in $OUT"

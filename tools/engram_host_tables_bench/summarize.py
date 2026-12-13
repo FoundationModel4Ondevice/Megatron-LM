@@ -68,6 +68,46 @@ if host:
         touched = statistics.median(r["touched_fraction_per_step"] for r in rows)
         print(f"- {tag} ({len(rows)} ranks, touched {touched:.3f}): " + ", ".join(cells))
     print()
+overlap = [t for t in tags if t.startswith("overlap_")]
+if overlap:
+    print("## overlap (median over ranks [worst rank])\n")
+    for tag in overlap:
+        rows = ranks(tag)
+        if not rows:
+            print(f"- {tag}: no output")
+            continue
+        def med(get, worst=max):
+            values = [get(r) for r in rows]
+            return statistics.median(values), worst(values)
+        hidden = med(lambda r: r["hidden_fraction"] or 0.0, min)
+        slowdown = med(lambda r: r["gpu_slowdown"])
+        after = med(lambda r: r["exposed_update_s"]["after"])
+        over = med(lambda r: r["exposed_update_s"]["overlap"])
+        update = med(lambda r: r["modes"]["after"]["update_s"])
+        step = med(lambda r: r["modes"]["none"]["wall_s"])
+        tables = min(r["tables_run"] for r in rows), rows[0]["tables"]
+        print(f"- {tag} ({len(rows)} ranks, tables {tables[0]}/{tables[1]}): step without update "
+              f"{step[0]:.2f} s [{step[1]:.2f}], AdamW {update[0]:.2f} s [{update[1]:.2f}], exposed "
+              f"after-step {after[0]:.2f} s [{after[1]:.2f}], exposed overlapped {over[0]:.2f} s "
+              f"[{over[1]:.2f}], hidden {hidden[0]:.0%} [{hidden[1]:.0%}], GPU slowdown "
+              f"{slowdown[0]:.1%} [{slowdown[1]:.1%}]")
+        verdict = "go" if hidden[1] >= 0.5 and slowdown[1] < 0.05 else "stop"
+        print(f"  - Gate G1 ({tag}): {verdict} (needs hidden >= 50% and GPU slowdown < 5% on the worst rank)")
+    print()
+memory_log = out / "host_memory_x4.log"
+if memory_log.exists():
+    print("## x4 host memory (full size)\n")
+    lines = [json.loads(l[l.index("{"):]) for l in memory_log.read_text(errors="replace").splitlines() if '{"rank"' in l]
+    if not lines:
+        print("- no output (see host_memory_x4.log)")
+    for line in sorted(lines, key=lambda d: d["rank"]):
+        if "skipped" in line:
+            print(f"- rank {line['rank']}: skipped: {line['skipped']}")
+            continue
+        cells = ", ".join(f"{name} rss {p['rss_gib']:.0f} GiB / node avail {p['min_mem_available_gib']:.0f} GiB"
+                          for name, p in line["phases"].items())
+        print(f"- rank {line['rank']} (node {line['mem_total_gib']:.0f} GiB): {cells}")
+    print()
 errs = [p for p in sorted(out.glob("*.err")) if p.stat().st_size]
 if errs:
     print("## first stderr lines\n```")

@@ -1,5 +1,5 @@
 #!/bin/bash
-# One whole DGX H100 node for the Engram host-table tests and benchmarks (about 40-60 min).
+# One whole DGX H100 node for the Engram host-table tests and benchmarks (about 1.5-2 h).
 # Edit the account and partition, then from the checkout root:
 #   mkdir -p logs && sbatch tools/engram_host_tables_bench/run_on_h100.slurm
 #SBATCH --job-name=engram-host-bench
@@ -9,7 +9,7 @@
 #SBATCH --ntasks-per-node=1
 #SBATCH --gpus-per-node=8
 #SBATCH --exclusive
-#SBATCH --time=02:00:00
+#SBATCH --time=03:00:00
 #SBATCH --output=logs/%x-%j.out
 #SBATCH --error=logs/%x-%j.err
 set -u
