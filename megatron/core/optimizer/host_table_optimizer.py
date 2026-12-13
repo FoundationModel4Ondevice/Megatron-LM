@@ -12,7 +12,7 @@ state offloaded to the CPU (``--engram-offload-optimizer-state``).
 from __future__ import annotations
 
 import contextlib
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Dict, Iterable, Iterator, List, Optional, Tuple
 
 import torch
@@ -53,6 +53,63 @@ def _host_table_modules(model_chunks: Iterable[torch.nn.Module]):
 def has_host_tables(model_chunks: Iterable[torch.nn.Module]) -> bool:
     """Whether the model has trainable Engram host tables on this rank."""
     return next(_host_table_modules(model_chunks), None) is not None
+
+
+@dataclass(frozen=True)
+class AdamWStep:
+    """The hyperparameters of one AdamW step, fixed when the step is accepted."""
+
+    lr: float
+    beta1: float
+    beta2: float
+    eps: float
+    weight_decay: float
+    step: float
+    flush_subnormals: bool = False
+
+
+@torch.no_grad()
+def adamw_rows_(shard, exp_avg, exp_avg_sq, rows, hp: AdamWStep) -> None:
+    """Apply one AdamW step to some rows of a host table shard.
+
+    ``rows`` is a ``slice`` (views, updated in place) or an index tensor of unique rows (copies,
+    written back). The fused kernel is elementwise, so any split of the rows gives the dense
+    step bit for bit when a row is a whole number of SIMD vectors (see the overlap rule on
+    ``head_dim``). Then the rows' weight is rounded from the main copy and their gradient,
+    consumed, is zeroed. The caller holds the shard's lock.
+    """
+    tensors = (shard.master, shard.grad, exp_avg, exp_avg_sq)
+    if isinstance(rows, slice):
+        master, grad, avg, avg_sq = (tensor[rows] for tensor in tensors)
+    else:
+        master, grad, avg, avg_sq = (tensor.index_select(0, rows) for tensor in tensors)
+    torch._fused_adamw_(
+        [master],
+        [grad],
+        [avg],
+        [avg_sq],
+        [],
+        [torch.tensor(float(hp.step))],
+        amsgrad=False,
+        lr=hp.lr,
+        beta1=hp.beta1,
+        beta2=hp.beta2,
+        weight_decay=hp.weight_decay,
+        eps=hp.eps,
+        maximize=False,
+    )
+    if hp.flush_subnormals:
+        tiny = torch.finfo(torch.float32).tiny
+        for moment in (avg, avg_sq):
+            moment.masked_fill_(moment.abs() < tiny, 0.0)
+    if isinstance(rows, slice):
+        shard.weight[rows].copy_(master)
+        shard.grad[rows].zero_()
+    else:
+        for target, source in zip((shard.master, exp_avg, exp_avg_sq), (master, avg, avg_sq)):
+            target.index_copy_(0, rows, source)
+        shard.weight.index_copy_(0, rows, master.to(shard.weight.dtype))
+        shard.grad.index_fill_(0, rows, 0.0)
 
 
 # An idle first moment decays from FP32's smallest normal to its smallest subnormal in about 150
