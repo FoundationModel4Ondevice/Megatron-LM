@@ -121,6 +121,7 @@ class HostUpdateWorker:
             self._job = job
             self._condition.notify_all()
         if self.threaded and self._thread is None:
+            self._stop = False
             self._thread = threading.Thread(
                 target=self._loop, name="engram-host-update", daemon=True
             )
@@ -134,6 +135,11 @@ class HostUpdateWorker:
             pending = shard.pending.index_select(0, ids)
             if not pending.any():
                 return
+            if shard.update_state is None:
+                raise RuntimeError(
+                    "Engram host table: rows are pending for an update that reset() dropped "
+                    "(the tables outlived their optimizer); rebuild the model too."
+                )
             rows = torch.unique(ids[pending])
             try:
                 _adamw_rows(shard, rows)
@@ -192,6 +198,22 @@ class HostUpdateWorker:
             "wait_s": dict(self._wait_seconds),
         }
 
+    def reset(self) -> None:
+        """Forget the job, a latched error and the thread (for rebuilt tables in this process).
+
+        The thread stops after its current chunk; unfinished work is dropped.
+        """
+        self.shutdown()
+        with self._condition:
+            if self._job is not None:
+                for shard in self._job.shards:
+                    shard.update_state = None
+            self._job = None
+            self._error = None
+            self._stop = False
+            self._stats.clear()
+            self._wait_seconds.clear()
+
     def shutdown(self) -> None:
         """Stop the thread after its current chunk (unfinished work is dropped)."""
         with self._condition:
@@ -232,6 +254,10 @@ class HostUpdateWorker:
             with self._condition:
                 job.unfinished -= 1
                 if job.unfinished == 0:
+                    if self._error is None:
+                        for done in job.shards:
+                            done.update_state = None  # no row is pending: release the moments
+                    # After an error the shards keep it: their waits still raise the error.
                     self._condition.notify_all()
         return True
 

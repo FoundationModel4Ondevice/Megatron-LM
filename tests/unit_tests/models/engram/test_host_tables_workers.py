@@ -145,6 +145,7 @@ def test_update_error_latches(manual_worker, monkeypatch):
     for attempt in (
         lambda: shard.gather(torch.tensor([30]), torch.device("cpu")),
         lambda: manual_worker.wait("checkpoint save"),
+        lambda: shard.wait_for_update("checkpoint save"),  # what a save calls
         lambda: manual_worker.start(UpdateJob([shard], step=2)),
         lambda: shard.gather(torch.tensor([30]), torch.device("cpu")),
     ):
@@ -222,3 +223,57 @@ def test_row_lock_lets_a_waiting_gather_go_first():
     gather_thread.join()
 
     assert order == ["gather", "worker"]
+
+
+def test_forced_rows_update_with_the_shard_threads(manual_worker, monkeypatch):
+    # torchrun leaves the main thread one thread; a gather's forced update sits on the step's
+    # critical path and must use the optimizer's budget.
+    shard = _shard()
+    shard.cpu_num_threads = 3
+    _accept(manual_worker, shard, _hp())
+    seen, original = [], host_table_optimizer.adamw_rows_
+
+    def recording(*args, **kwargs):
+        seen.append(torch.get_num_threads())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(host_table_optimizer, "adamw_rows_", recording)
+    shard.gather(torch.tensor([5, 30]), torch.device("cpu"))
+
+    assert seen == [3]
+
+
+def test_reset_clears_a_latched_error_and_restarts(monkeypatch):
+    # An in-process restart rebuilds the model and optimizer in the same process: the new tables
+    # must not inherit the old worker's error, job or stopped thread.
+    worker = HostUpdateWorker(threaded=True)
+    monkeypatch.setattr(host_workers, "_UPDATE_WORKER", worker)
+    original = host_table_optimizer.adamw_rows_
+
+    def failing(*args, **kwargs):
+        raise ValueError("disk on fire")
+
+    monkeypatch.setattr(host_table_optimizer, "adamw_rows_", failing)
+    old = _shard()
+    _accept(worker, old, _hp())
+    with pytest.raises(RuntimeError, match="disk on fire"):
+        worker.wait("test")
+    monkeypatch.setattr(host_table_optimizer, "adamw_rows_", original)
+
+    worker.reset()
+    assert old.update_state is None
+    shard = _shard(seed=1)
+    master, _, _ = _dense_reference(shard)
+    _accept(worker, shard, _hp())
+    worker.wait("test")
+    assert torch.equal(shard.master, master)
+
+
+def test_a_dropped_update_names_itself(manual_worker):
+    # reset() drops an unfinished job; a table kept from before must not be read as updated.
+    shard = _shard()
+    _accept(manual_worker, shard, _hp())
+    manual_worker.reset()
+
+    with pytest.raises(RuntimeError, match="dropped"):
+        shard.gather(torch.tensor([3]), torch.device("cpu"))

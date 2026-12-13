@@ -80,9 +80,11 @@ def adamw_rows_(shard, exp_avg, exp_avg_sq, rows, hp: AdamWStep, keep=None) -> N
 
     ``keep`` (with a slice): rows inside it, already updated, that must not change. One kernel
     call over the whole slice is far cheaper than one per run of the other rows; the kept
-    rows' main copy and moments are restored afterwards (their weight is rewritten with the
-    same bytes) and their gradient, which the next step may be adding to, is not touched. The
-    kernel's reads of that gradient feed only the discarded results.
+    rows' main copy and moments are restored afterwards; their weight is rewritten with the
+    same bytes (a gather reading it sees no change; writing the other rows by index instead
+    costs 15% more). Their gradient, which the next step may be adding to, is never written:
+    the other rows' gradient is zeroed by index. The kernel's reads of the kept rows' gradient
+    feed only the discarded results.
     """
     tensors = (shard.master, shard.grad, exp_avg, exp_avg_sq)
     if isinstance(rows, slice):
@@ -117,10 +119,10 @@ def adamw_rows_(shard, exp_avg, exp_avg_sq, rows, hp: AdamWStep, keep=None) -> N
         else:
             for target, source in zip((shard.master, exp_avg, exp_avg_sq), kept):
                 target.index_copy_(0, keep, source)
-            shard.weight[rows].copy_(master)
             consumed = torch.ones(grad.shape[0], dtype=torch.bool)
             consumed[keep - rows.start] = False
-            grad.masked_fill_(consumed.unsqueeze(1), 0.0)
+            shard.weight[rows].copy_(master)
+            grad.index_fill_(0, consumed.nonzero().squeeze(1), 0.0)
     else:
         for target, source in zip((shard.master, exp_avg, exp_avg_sq), (master, avg, avg_sq)):
             target.index_copy_(0, rows, source)
@@ -167,6 +169,9 @@ class HostTableOptimizer(MegatronOptimizer):
         if self.deferred:
             from ..models.engram import host_workers
 
+            # The worker is per process: an in-process restart must not inherit its error, job
+            # or thread (whose thread count was fixed at start).
+            host_workers._UPDATE_WORKER.reset()
             host_workers._UPDATE_WORKER.num_threads = self.cpu_num_threads
         # Set when a checkpoint gave the state without its step (see adopt_chain_step).
         self._step_pending = False

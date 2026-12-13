@@ -113,8 +113,12 @@ class HostTableShard:
         return self.master is not None
 
     def wait_for_update(self, reason: str) -> None:
-        """Block until the accepted step's update of this shard is finished."""
-        if self.pending is not None:
+        """Block until the accepted step's update of this shard is finished.
+
+        Only a shard with an update in flight waits: tables built after an in-process restart
+        do not inherit the old worker's state.
+        """
+        if self.pending is not None and self.update_state is not None:
             host_workers._UPDATE_WORKER.wait(reason, self.wait_timeout_s)
 
     def begin_update_(self, exp_avg: Tensor, exp_avg_sq: Tensor, hp) -> None:
@@ -244,7 +248,8 @@ class HostTableShard:
         """Return the requested rows of ``weight`` on ``device``."""
         ids = local_row_ids.to(device="cpu", dtype=torch.int64)
         if self.pending is not None:
-            host_workers._UPDATE_WORKER.ensure_rows(self, ids)
+            with self._threads():  # on the step's critical path: use the budget
+                host_workers._UPDATE_WORKER.ensure_rows(self, ids)
         count = ids.numel()
         if not self.pin_staging or device.type != "cuda":
             with self._threads():

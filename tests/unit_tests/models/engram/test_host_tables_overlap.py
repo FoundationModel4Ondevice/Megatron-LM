@@ -134,25 +134,75 @@ def _slow_worker(monkeypatch):
     return _use_worker(monkeypatch, threaded=True)
 
 
-@pytest.mark.parametrize("what", ["optimizer", "model-only", "params-norm"])
+@pytest.mark.parametrize(
+    "what",
+    ["optimizer", "model-only", "params-norm", "state-dict", "reload", "load-weights", "load"],
+)
 def test_reads_wait_for_the_update(monkeypatch, what):
     _slow_worker(monkeypatch)
     ddp, optimizer = _build(True)
+    # Built before the step, so the optimizer case does not ride on the model state's wait.
+    model_state = _model_state(ddp)
     _run(ddp, optimizer, _batches(1, 1))
     child = _host_child(optimizer)
     assert any(shard.pending.any() for _, shard in child.shards)
+    tables = ddp.module.embedding.tables
 
     if what == "params-norm":
         from megatron.training.utils.common_utils import _host_table_norm_2
 
         _host_table_norm_2([ddp], trainable_only=False)
-    else:
+    elif what == "model-only":
         # A model-only save (--no-save-optim) reads the table weight from this state alone.
-        model_state = _model_state(ddp)
-        if what == "optimizer":
-            optimizer.sharded_state_dict(model_state, metadata=FULLY_RESHARDABLE)
+        _model_state(ddp)
+    elif what == "optimizer":
+        optimizer.sharded_state_dict(model_state, metadata=FULLY_RESHARDABLE)
+    elif what == "state-dict":
+        ddp.module.state_dict()
+    elif what == "reload":
+        optimizer.reload_model_params()
+    elif what == "load-weights":
+        tables[0].host_table_shard.copy_weight_(torch.zeros_like(tables[0].weight))
+    else:
+        _load_own_state(child)
 
     assert not any(shard.pending.any() for _, shard in child.shards)
+
+
+def _load_own_state(child):
+    state = {
+        name: {
+            "param": shard.master.clone(),
+            "exp_avg": torch.zeros_like(shard.master),
+            "exp_avg_sq": torch.zeros_like(shard.master),
+        }
+        for name, shard in child.shards
+    }
+    child.load_state_dict({"host_table_state": state})
+
+
+def test_accept_flushes_subnormals_every_hundred_steps(monkeypatch):
+    _use_worker(monkeypatch, threaded=False)
+    ddp, optimizer = _build(True)
+    child = _host_child(optimizer)
+    flushes = []
+    for step in (98, 99):
+        for master in child.masters:
+            child.optimizer.state[master]["step"].fill_(step)
+        _run(ddp, optimizer, _batches(1, 1), worker=host_workers._UPDATE_WORKER)
+        flushes.append([shard.update_state[2].flush_subnormals for _, shard in child.shards])
+        host_workers._UPDATE_WORKER.run()
+
+    assert flushes == [[False] * len(child.shards), [True] * len(child.shards)]
+
+
+def test_a_rebuilt_optimizer_starts_from_a_clean_worker(monkeypatch):
+    worker = _use_worker(monkeypatch, threaded=True)
+    monkeypatch.setattr(worker, "_error", RuntimeError("left over from before the restart"))
+    ddp, optimizer = _build(True)
+
+    _run(ddp, optimizer, _batches(2, 1))
+    worker.wait("test")
 
 
 @pytest.mark.parametrize("sequence", ["skip", "rerun"])
