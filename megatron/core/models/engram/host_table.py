@@ -258,9 +258,17 @@ class HostTableShard:
         with self._threads():
             return torch.linalg.vector_norm(rows_grad)
 
-    def gather(self, local_row_ids: Tensor, device: torch.device) -> Tensor:
-        """Return the requested rows of ``weight`` on ``device``."""
-        ids = local_row_ids.to(device="cpu", dtype=torch.int64)
+    def gather(
+        self, local_row_ids: Tensor, device: torch.device, host_row_ids: Optional[Tensor] = None
+    ) -> Tensor:
+        """Return the requested rows of ``weight`` on ``device``.
+
+        ``host_row_ids``, the same IDs already on the host, saves this table its own
+        device-to-host copy (a host stall) when the caller copied the IDs of all tables at once.
+        """
+        if host_row_ids is None:
+            host_row_ids = local_row_ids.to(device="cpu")
+        ids = host_row_ids.to(dtype=torch.int64)
         if self.pending is not None:
             with self._threads():  # on the step's critical path: use the budget
                 host_workers._UPDATE_WORKER.ensure_rows(self, ids)
@@ -308,12 +316,18 @@ class HostGather(torch.autograd.Function):
     """Owner-side lookup from a host shard; backward adds the row gradients on the host."""
 
     @staticmethod
-    def forward(ctx, anchor: Tensor, local_row_ids: Tensor, shard: HostTableShard) -> Tensor:
+    def forward(
+        ctx,
+        anchor: Tensor,
+        local_row_ids: Tensor,
+        shard: HostTableShard,
+        host_row_ids: Optional[Tensor] = None,
+    ) -> Tensor:
         """Gather rows; ``anchor`` only makes the output part of the autograd graph."""
         del anchor
         ctx.shard = shard
         ctx.save_for_backward(local_row_ids)
-        return shard.gather(local_row_ids, local_row_ids.device)
+        return shard.gather(local_row_ids, local_row_ids.device, host_row_ids)
 
     @staticmethod
     def backward(ctx, grad_output: Tensor):
@@ -335,6 +349,6 @@ class HostGather(torch.autograd.Function):
                     host_workers._ACCUMULATOR.submit(ctx.shard, unique_rows, row_grads)
                 else:
                     ctx.shard.accumulate_(unique_rows.cpu(), row_grads.cpu())
-            return None, None, None
+            return None, None, None, None
         finally:
             nvtx_range_pop(message)

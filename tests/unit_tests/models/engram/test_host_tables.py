@@ -191,3 +191,23 @@ def test_accumulate_after_unwritten_scaling_raises():
 
     with pytest.raises(RuntimeError, match="unwritten scaled gradient"):
         shard.accumulate_(torch.tensor([3]), torch.ones(1, DIM))
+
+
+def _device_to_host_copies(fn):
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as profile:
+        fn()
+        torch.cuda.synchronize()
+    return sum(
+        event.count
+        for event in profile.key_averages()
+        if "memcpy" in event.key.lower() and "dtoh" in event.key.lower()
+    )
+
+
+def test_one_device_to_host_copy_of_the_ids_per_lookup():
+    # Each table's own copy would stall the host once per table on the step's critical path.
+    host = _build(True)
+    ids = _random_ids(torch.Generator().manual_seed(0), (4, 16))
+    host(ids)  # warm-up: staging buffers, kernels
+
+    assert _device_to_host_copies(lambda: host(ids)) == 1

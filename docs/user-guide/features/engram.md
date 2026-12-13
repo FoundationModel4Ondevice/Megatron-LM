@@ -86,6 +86,9 @@ Engram is enabled by `--engram-vocab-sizes`.
 | `--engram-freeze-embedding` | off | Keep the tables fixed; the dense part still trains |
 | `--engram-offload-optimizer-state` | off | Keep the tables' optimizer state and update on the CPU |
 | `--engram-host-tables` | off | Keep the tables, their gradient and optimizer state in host memory |
+| `--no-engram-host-tables-deferred-update` | (deferred) | Run the host tables' AdamW at the step instead of during the next step |
+| `--no-engram-host-tables-async-accumulate` | (async) | Add the host tables' row gradients in the backward instead of on a worker thread |
+| `--engram-host-tables-wait-timeout` | 600 | Seconds a wait for the host-table workers may take before it raises |
 
 Layer IDs follow `--hybrid-layer-pattern` with the pipeline separators (`|`) removed, so the
 same IDs work for any pipeline split. A selected layer must be a transformer layer (attention,
@@ -186,8 +189,27 @@ no FSDP, no CUDA graphs, no `--dsa-indexer-clip-grad`, and dist-ckpt with
 `--engram-offload-optimizer-state`. A checkpoint of GPU tables saved fully reshardable resumes
 with host tables; the reverse direction is not supported.
 
-The row copies, the gradient accumulation and the AdamW update run on the critical path. The
-update is dense over the whole table: per locally owned table parameter it reads the FP32
+By default two worker threads take host work off the step's critical path; the results are
+bit-identical to running it inline:
+
+- **Deferred update.** At the optimizer step every row is marked pending and a worker runs the
+  AdamW in row chunks while the next step computes. A forward that reads a pending row updates
+  it first, on the main thread with the shard's threads, so no row is read stale. The next
+  step's optimizer step, a checkpoint save or load, the parameter norm and a weight reload wait
+  for the update. It needs `head_dim` to be a multiple of 16 (the row-subset AdamW is then
+  bit-identical to the dense one); other widths run the update at the step and log a warning.
+- **Background accumulation.** The backward copies each micro-batch's unique rows and their
+  gradient sums into one of two pinned buffers per table and returns; a worker adds them to
+  the host gradient in submission order. Reads of the gradient (scaling, NaN check, norm,
+  zeroing, the update) wait for the table's additions.
+
+A worker error is raised by every later wait, at the latest at the next step or checkpoint
+save; a wait that takes longer than `--engram-host-tables-wait-timeout` seconds raises with the
+rank, the step and what it waited for. The multi-table lookup copies the row IDs of all tables
+to the host in one transfer per micro-batch.
+
+Without the workers the row copies, the gradient accumulation and the AdamW update run on the
+critical path. The update is dense over the whole table: per locally owned table parameter it reads the FP32
 gradient and reads and writes the main copy and both moments (28 bytes), then rounds the main
 copy into the weight (6 more bytes). It therefore adds about 34 bytes / (host memory bandwidth)
 per locally owned parameter to every step; measure it on the target host. The update and the
@@ -270,8 +292,7 @@ Rejected at startup, unless noted:
 
 Engram tables are plain PyTorch parameters in the model's parameter dtype (host tensors with
 `--engram-host-tables`). Request deduplication across microbatches, prefetching the rows of a
-later microbatch, overlapping the host table update with the next step and FP8 table storage
-are not supported.
+later microbatch and FP8 table storage are not supported.
 
 ## Credits
 
