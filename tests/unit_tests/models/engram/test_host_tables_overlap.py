@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from megatron.core.models.engram import host_workers
-from megatron.core.models.engram.host_workers import HostUpdateWorker
+from megatron.core.models.engram.host_workers import HostAccumulator, HostUpdateWorker
 from megatron.core.optimizer import host_table_optimizer
 
 from . import test_host_tables_training as training
@@ -79,7 +79,7 @@ def _assert_same_tables(ddp_a, opt_a, ddp_b, opt_b):
 @pytest.mark.parametrize("threaded", [True, False], ids=["thread", "manual"])
 def test_deferred_update_matches_synchronous(monkeypatch, threaded, clip_grad):
     batches = _batches(5, 2)
-    reference = _build(True, deferred_update=False, clip_grad=clip_grad)
+    reference = _build(True, deferred_update=False, async_accumulate=False, clip_grad=clip_grad)
     _run(*reference, batches)
 
     worker = _use_worker(monkeypatch, threaded)
@@ -216,3 +216,27 @@ def test_pending_update_survives_skipped_and_rerun_steps(monkeypatch, sequence):
     _run(*deferred, batches, worker=worker, **kwargs)
 
     _assert_same_tables(*reference, *deferred)
+
+
+@pytest.mark.parametrize("threaded", [True, False], ids=["thread", "manual"])
+def test_background_accumulation_matches_synchronous(monkeypatch, threaded):
+    batches = _batches(2, 16)
+    reference = _build(True, deferred_update=False, async_accumulate=False, clip_grad=1e-3)
+    _run(*reference, batches)
+
+    accumulator = HostAccumulator(threaded=threaded)
+    monkeypatch.setattr(host_workers, "_ACCUMULATOR", accumulator)
+    ddp, optimizer = _build(True, deferred_update=False, clip_grad=1e-3)
+    assert all(shard.async_accumulate for _, shard in _host_child(optimizer).shards)
+    for micro_batches in batches:
+        ddp.zero_grad_buffer()
+        optimizer.zero_grad()
+        for ids in micro_batches:
+            ddp(ids).backward()
+            if not threaded:
+                accumulator.run()  # each shard has two slots: a third submit would wait
+        ddp.finish_grad_sync()
+        optimizer.step()
+
+    _assert_same_tables(*reference, ddp, optimizer)
+    accumulator.shutdown()

@@ -64,6 +64,7 @@ class HostTableShard:
         pin_staging: bool = True,
         deferred_update: bool = False,
         wait_timeout_s: Optional[float] = None,
+        async_accumulate: bool = False,
     ) -> None:
         self.weight = host_zeros((local_rows, dim), dtype)
         self.master: Optional[Tensor] = None
@@ -89,6 +90,9 @@ class HostTableShard:
         self.lock = host_workers.RowLock()
         self.update_state: Optional[tuple] = None
         self.wait_timeout_s = wait_timeout_s
+        # The backward hands its row gradients to host_workers' accumulator instead of adding
+        # them itself; reads of the gradient wait for this shard's items.
+        self.async_accumulate = async_accumulate and trainable
         if trainable:
             self.master = host_zeros((local_rows, dim), torch.float32)
             self.grad = host_zeros((local_rows, dim), torch.float32)
@@ -121,12 +125,17 @@ class HostTableShard:
         if self.pending is not None and self.update_state is not None:
             host_workers._UPDATE_WORKER.wait(reason, self.wait_timeout_s)
 
+    def wait_for_accumulation(self, reason: str = "reading the gradient") -> None:
+        if self.async_accumulate:
+            host_workers._ACCUMULATOR.wait(reason, shard=self, timeout_s=self.wait_timeout_s)
+
     def begin_update_(self, exp_avg: Tensor, exp_avg_sq: Tensor, hp) -> None:
         """Mark every row pending for the accepted step; the gradient is now the update's.
 
         ``touched`` and the touched-row cache are cleared, so the zero_grad that follows the
         step leaves the gradient alone: the update zeroes each row's gradient once it used it.
         """
+        self.wait_for_accumulation()
         self.update_state = (exp_avg, exp_avg_sq, hp)
         self.pending.fill_(True)
         self.touched.zero_()
@@ -137,6 +146,8 @@ class HostTableShard:
     def freeze_(self) -> None:
         """Drop the main copy and gradient: the shard is then gather-only."""
         self.wait_for_update("freezing the table")
+        self.wait_for_accumulation()
+        self.async_accumulate = False
         self.pending = None
         self.master = None
         self.grad = None
@@ -171,6 +182,7 @@ class HostTableShard:
 
     def touched_grad(self) -> tuple:
         """The touched rows and a compact copy of their gradient (cached until they change)."""
+        self.wait_for_accumulation()
         if self._touched_rows is None:
             with self._threads():
                 rows = self._find_touched_rows()
@@ -188,6 +200,7 @@ class HostTableShard:
 
     def write_back_grad_(self) -> None:
         """Copy the compact gradient into the full one if a multiply changed it."""
+        self.wait_for_accumulation()
         if self._rows_grad_dirty:
             with self._threads():
                 self.grad.index_copy_(0, self._touched_rows, self._rows_grad)
@@ -204,6 +217,7 @@ class HostTableShard:
 
     def zero_grad_(self) -> None:
         """Zero the gradient and forget which rows were touched."""
+        self.wait_for_accumulation()  # a rerun drops what is still in flight
         with self._threads():
             rows = (
                 self._touched_rows if self._touched_rows is not None else self._find_touched_rows()
@@ -316,7 +330,11 @@ class HostGather(torch.autograd.Function):
                 row_grads = torch.segment_reduce(sorted_grads, "sum", lengths=counts)
                 # Round to the table dtype first: the GPU table's gradient has that dtype.
                 row_grads = row_grads.to(ctx.shard.weight.dtype)
-                ctx.shard.accumulate_(unique_rows.cpu(), row_grads.cpu())
+                if ctx.shard.async_accumulate:
+                    # Returns at once: the GPU backward goes on while the host adds them.
+                    host_workers._ACCUMULATOR.submit(ctx.shard, unique_rows, row_grads)
+                else:
+                    ctx.shard.accumulate_(unique_rows.cpu(), row_grads.cpu())
             return None, None, None
         finally:
             nvtx_range_pop(message)

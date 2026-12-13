@@ -353,6 +353,7 @@ class Engram(MegatronModule):
             host_tables=engram_config.host_tables,
             host_tables_deferred_update=engram_config.host_tables_deferred_update,
             host_tables_wait_timeout_s=engram_config.host_tables_wait_timeout_s,
+            host_tables_async_accumulate=engram_config.host_tables_async_accumulate,
         )
         if engram_config.freeze_embedding:
             for table in self.embedding.tables:
