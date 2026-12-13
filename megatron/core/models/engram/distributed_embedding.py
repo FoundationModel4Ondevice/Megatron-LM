@@ -131,6 +131,8 @@ class EPShardedEmbeddingTable(MegatronModule):
         tp_group=None,
         expt_dp_group=None,
         host_tables: bool = False,
+        host_tables_deferred_update: bool = True,
+        host_tables_wait_timeout_s: Optional[float] = None,
     ) -> None:
         super().__init__(config=config)
         self.global_num_embeddings = global_num_embeddings
@@ -158,7 +160,11 @@ class EPShardedEmbeddingTable(MegatronModule):
             if config.perform_initialization:
                 self._initialize_weight(init_method, initial)
             self.host_table_shard = HostTableShard(
-                *local_shape, dtype=config.params_dtype, trainable=True
+                *local_shape,
+                dtype=config.params_dtype,
+                trainable=True,
+                deferred_update=host_tables_deferred_update,
+                wait_timeout_s=host_tables_wait_timeout_s,
             )
             self.host_table_shard.copy_weight_(initial)
             del initial
@@ -209,6 +215,7 @@ class EPShardedEmbeddingTable(MegatronModule):
     def _save_to_state_dict(self, destination, prefix, keep_vars):
         super()._save_to_state_dict(destination, prefix, keep_vars)
         if self.host_table_shard is not None:
+            self.host_table_shard.wait_for_update("saving the model state")
             destination[prefix + "weight"] = self.host_table_shard.weight
 
     def _load_from_state_dict(
@@ -252,6 +259,9 @@ class EPShardedEmbeddingTable(MegatronModule):
     ) -> ShardedStateDict:
         """Represent this uneven EP row shard with its exact global logical shape."""
         del metadata
+        if self.host_table_shard is not None:
+            # The checkpoint reads the weight later: the accepted step's update must be in it.
+            self.host_table_shard.wait_for_update("saving or loading the model state")
         prepend_axis_num = len(sharded_offsets)
         global_shape = [1] * prepend_axis_num + [self.global_num_embeddings, self.embedding_dim]
         global_offset = [0] * prepend_axis_num + [self.row_start, 0]
@@ -289,6 +299,8 @@ class EPShardedMultiTableEmbedding(MegatronModule):
         tp_group=None,
         expt_dp_group=None,
         host_tables: bool = False,
+        host_tables_deferred_update: bool = True,
+        host_tables_wait_timeout_s: Optional[float] = None,
     ) -> None:
         super().__init__(config=config)
         self.table_sizes = tuple(table_sizes)
@@ -306,6 +318,8 @@ class EPShardedMultiTableEmbedding(MegatronModule):
                     tp_group=tp_group,
                     expt_dp_group=expt_dp_group,
                     host_tables=host_tables,
+                    host_tables_deferred_update=host_tables_deferred_update,
+                    host_tables_wait_timeout_s=host_tables_wait_timeout_s,
                 )
                 for table_size in self.table_sizes
             ]

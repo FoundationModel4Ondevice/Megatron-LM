@@ -215,6 +215,15 @@ class EngramConfig:
     GPU receives only the requested rows; their gradients are summed on the host and a CPU
     AdamW updates the tables. Replaces ``offload_optimizer_state``."""
 
+    host_tables_deferred_update: bool = True
+    """With ``host_tables``, run each step's table update on a host thread during the next step
+    (the rows a lookup needs are updated first, so results are unchanged). Needs ``head_dim`` to
+    be a multiple of 16; other widths update synchronously after the step."""
+
+    host_tables_wait_timeout_s: float = 600.0
+    """Seconds a wait for the deferred table update (next step, checkpoint, parameter norm) may
+    take before it raises, naming the rank, step and reason."""
+
     variant_spec: EngramVariant = field(init=False, repr=False)
     """Conventions of the selected variant, resolved from variant."""
 

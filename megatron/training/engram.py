@@ -136,6 +136,8 @@ def build_engram_config(args: Any, transformer_config: Any) -> EngramConfig | No
         freeze_embedding=getattr(args, "engram_freeze_embedding", False),
         offload_optimizer_state=getattr(args, "engram_offload_optimizer_state", False),
         host_tables=getattr(args, "engram_host_tables", False),
+        host_tables_deferred_update=getattr(args, "engram_host_tables_deferred_update", True),
+        host_tables_wait_timeout_s=getattr(args, "engram_host_tables_wait_timeout", 600.0),
     )
     if config.host_tables:
         validate_host_tables_args(args)
