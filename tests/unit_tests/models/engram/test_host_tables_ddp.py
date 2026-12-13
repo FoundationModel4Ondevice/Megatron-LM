@@ -95,6 +95,7 @@ def test_finish_grad_sync_applies_expert_factor(ddp):
     ddp.finish_grad_sync()
 
     for shard, grad in zip(ddp.host_table_shards, unscaled):
+        shard.write_back_grad_()
         assert torch.equal(shard.grad, grad * factor)
 
 
@@ -105,6 +106,7 @@ def test_scale_gradients_scales_host_grads(ddp):
     ddp.scale_gradients(torch.tensor(0.5, device="cuda"))
 
     for shard, grad in zip(ddp.host_table_shards, unscaled):
+        shard.write_back_grad_()
         assert torch.equal(shard.grad, grad * 0.5)
 
 
