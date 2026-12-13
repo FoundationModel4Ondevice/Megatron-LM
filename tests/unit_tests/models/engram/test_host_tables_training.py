@@ -2,12 +2,15 @@
 
 """Training with Engram host tables matches the GPU tables with CPU-offloaded optimizer state."""
 
+import collections
+
 import pytest
 import torch
 
 from megatron.core import parallel_state
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
 from megatron.core.models.engram.distributed_embedding import EPShardedMultiTableEmbedding
+from megatron.core.models.engram.host_table import HostTableShard
 from megatron.core.optimizer import (
     OptimizerConfig,
     get_engram_config_overrides,
@@ -80,13 +83,15 @@ def _optimizer_config(**overrides):
     return OptimizerConfig(**values)
 
 
-def _build(host_tables, **config_overrides):
+def _build(host_tables, ddp_overrides=None, **config_overrides):
     torch.manual_seed(0)
     model = _Toy(host_tables).cuda()
     ddp = DistributedDataParallel(
         TransformerConfig(num_attention_heads=1, num_layers=1),
         # FP32 gradient accumulation, the training default for BF16 (without --grad-reduce-in-bf16).
-        DistributedDataParallelConfig(use_distributed_optimizer=True, grad_reduce_in_fp32=True),
+        DistributedDataParallelConfig(
+            use_distributed_optimizer=True, grad_reduce_in_fp32=True, **(ddp_overrides or {})
+        ),
         model,
     )
     config = _optimizer_config(**config_overrides)
@@ -253,8 +258,9 @@ def test_count_zeros_counts_host_grads():
     _, optimizer = _build(True, log_num_zeros_in_grad=True)
     child = next(c for c in optimizer.chained_optimizers if isinstance(c, HostTableOptimizer))
     for _, shard in child.shards:
-        shard.grad[2, :3] = 1.0
-        shard.touched[2] = True
+        row_grad = torch.zeros(1, DIM)
+        row_grad[0, :3] = 1.0
+        shard.accumulate_(torch.tensor([2]), row_grad)
 
     # Every EP rank marks three entries of its shard of each table.
     assert child.count_zeros() == sum(TABLE_SIZES) * DIM - len(TABLE_SIZES) * 3 * Utils.world_size
@@ -424,3 +430,33 @@ def test_flush_keeps_normal_moments():
     for master in child.masters:
         state = child.optimizer.state[master]
         assert state["exp_avg"].all() and state["exp_avg_sq"].all()
+
+
+def test_touched_rows_found_once_per_step(monkeypatch):
+    # The NaN check, the DDP and per-token scaling, the norm, clipping, zero counting, the step
+    # and both zeroings of the next step share one scan of the touched rows per shard.
+    calls = collections.Counter()
+    original = HostTableShard._find_touched_rows
+
+    def counting(self):
+        calls[id(self)] += 1
+        return original(self)
+
+    monkeypatch.setattr(HostTableShard, "_find_touched_rows", counting)
+    ddp, optimizer = _build(
+        True,
+        ddp_overrides={"check_for_nan_in_grad": True},
+        clip_grad=1e-3,
+        log_num_zeros_in_grad=True,
+    )
+    ddp.zero_grad_buffer()
+    optimizer.zero_grad()
+    for ids in _batches(1, 2)[0]:
+        ddp(ids).backward()
+    ddp.finish_grad_sync()
+    ddp.scale_gradients(torch.tensor(0.5, device="cuda"))
+    assert optimizer.step()[0]
+    ddp.zero_grad_buffer()
+    optimizer.zero_grad()
+
+    assert sorted(calls.values()) == [1] * len(TABLE_SIZES)

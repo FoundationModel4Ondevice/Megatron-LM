@@ -168,6 +168,7 @@ class HostTableOptimizer(MegatronOptimizer):
         """One AdamW update of the main copies, rounded into the tables."""
         with self._cpu_threads():
             for master, (_, shard) in zip(self.masters, self.shards):
+                shard.write_back_grad_()
                 master.grad = shard.grad
             self.optimizer.step()
             for master, (_, shard) in zip(self.masters, self.shards):

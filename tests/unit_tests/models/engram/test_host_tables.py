@@ -176,6 +176,18 @@ def test_shard_operations_use_the_configured_cpu_threads(monkeypatch):
 
     shard.accumulate_(torch.tensor([1, 2]), torch.ones(2, DIM))
     shard.scale_grad_(0.5)
+    shard.write_back_grad_()
     shard.zero_grad_()
 
     assert len(seen) == 3 and set(seen) == {3} and torch.get_num_threads() == before
+
+
+def test_accumulate_after_unwritten_scaling_raises():
+    # Scaling works on a compact copy of the touched rows; adding to the full gradient before
+    # that copy is written back would lose the addition.
+    shard = HostTableShard(16, DIM, torch.float32, trainable=True, pin_staging=False)
+    shard.accumulate_(torch.tensor([1, 2]), torch.ones(2, DIM))
+    shard.scale_grad_(0.5)
+
+    with pytest.raises(RuntimeError, match="unwritten scaled gradient"):
+        shard.accumulate_(torch.tensor([3]), torch.ones(1, DIM))

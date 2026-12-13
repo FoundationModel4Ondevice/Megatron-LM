@@ -64,6 +64,12 @@ class HostTableShard:
         # Rows of the touched-row passes; reused, as a fresh buffer this large costs mmap and
         # page faults on every pass.
         self._scratch: Optional[Tensor] = None
+        # The touched rows and a compact copy of their gradient, found once per step and shared
+        # by the NaN check, scaling, norm, clipping and zero counting. None: not known yet.
+        # A multiply changes the compact copy only (dirty) until write_back_grad_().
+        self._touched_rows: Optional[Tensor] = torch.empty(0, dtype=torch.int64)
+        self._rows_grad: Optional[Tensor] = torch.empty(0, dim, dtype=torch.float32)
+        self._rows_grad_dirty = False
         # Threads of the host-side passes; the host table optimizer sets its budget here.
         self.cpu_num_threads: Optional[int] = None
         if trainable:
@@ -81,6 +87,7 @@ class HostTableShard:
         self.master = None
         self.grad = None
         self.touched = None
+        self._touched_rows = self._rows_grad = None
 
     def copy_weight_(self, src: Tensor) -> None:
         """Set the weight (and the FP32 main copy when trainable) from ``src``."""
@@ -104,45 +111,64 @@ class HostTableShard:
         finally:
             torch.set_num_threads(previous)
 
-    def _touched_grad(self) -> tuple:
-        """The touched rows and their gradient, copied into the scratch buffer."""
-        rows = self.touched.nonzero().squeeze(1)
-        count = rows.numel()
-        if self._scratch is None or self._scratch.shape[0] < count:
-            capacity = min(
-                self.grad.shape[0],
-                max(count, 2 * (0 if self._scratch is None else self._scratch.shape[0])),
-            )
-            self._scratch = host_zeros((capacity, self.grad.shape[1]), torch.float32)
-        rows_grad = self._scratch[:count]
-        torch.index_select(self.grad, 0, rows, out=rows_grad)
-        return rows, rows_grad
+    def _find_touched_rows(self) -> Tensor:
+        return self.touched.nonzero().squeeze(1)
+
+    def touched_grad(self) -> tuple:
+        """The touched rows and a compact copy of their gradient (cached until they change)."""
+        if self._touched_rows is None:
+            with self._threads():
+                rows = self._find_touched_rows()
+                count = rows.numel()
+                if self._scratch is None or self._scratch.shape[0] < count:
+                    capacity = min(
+                        self.grad.shape[0],
+                        max(count, 2 * (0 if self._scratch is None else self._scratch.shape[0])),
+                    )
+                    self._scratch = host_zeros((capacity, self.grad.shape[1]), torch.float32)
+                rows_grad = self._scratch[:count]
+                torch.index_select(self.grad, 0, rows, out=rows_grad)
+            self._touched_rows, self._rows_grad = rows, rows_grad
+        return self._touched_rows, self._rows_grad
+
+    def write_back_grad_(self) -> None:
+        """Copy the compact gradient into the full one if a multiply changed it."""
+        if self._rows_grad_dirty:
+            with self._threads():
+                self.grad.index_copy_(0, self._touched_rows, self._rows_grad)
+            self._rows_grad_dirty = False
 
     def scale_grad_(self, factor) -> None:
         """Multiply the gradient by ``factor`` (a number or a one-element tensor)."""
         if isinstance(factor, Tensor):
             factor = factor.to(device="cpu")
+        _, rows_grad = self.touched_grad()
         with self._threads():
-            rows, rows_grad = self._touched_grad()
             rows_grad.mul_(factor)
-            self.grad.index_copy_(0, rows, rows_grad)
+        self._rows_grad_dirty = True
 
     def zero_grad_(self) -> None:
         """Zero the gradient and forget which rows were touched."""
         with self._threads():
-            self.grad.index_fill_(0, self.touched.nonzero().squeeze(1), 0.0)
+            rows = (
+                self._touched_rows if self._touched_rows is not None else self._find_touched_rows()
+            )
+            self.grad.index_fill_(0, rows, 0.0)
             self.touched.zero_()
+        self._touched_rows = torch.empty(0, dtype=torch.int64)
+        self._rows_grad = self.grad.new_empty((0, self.grad.shape[1]))
+        self._rows_grad_dirty = False
 
     def grad_sum_of_squares(self) -> Tensor:
         """Sum of the squared gradient entries, accumulated in FP64 (a host scalar)."""
+        _, rows_grad = self.touched_grad()
         with self._threads():
-            _, rows_grad = self._touched_grad()
             return torch.linalg.vector_norm(rows_grad, dtype=torch.float64).square()
 
     def count_grad_zeros(self) -> int:
         """Number of zero gradient entries (untouched rows count as zero)."""
+        _, rows_grad = self.touched_grad()
         with self._threads():
-            _, rows_grad = self._touched_grad()
             return self.grad.numel() - int(torch.count_nonzero(rows_grad))
 
     def refresh_master_(self) -> None:
@@ -157,8 +183,8 @@ class HostTableShard:
 
     def grad_norm(self) -> Tensor:
         """FP32 L2 norm of the gradient (a host scalar)."""
+        _, rows_grad = self.touched_grad()
         with self._threads():
-            _, rows_grad = self._touched_grad()
             return torch.linalg.vector_norm(rows_grad)
 
     def gather(self, local_row_ids: Tensor, device: torch.device) -> Tensor:
@@ -188,6 +214,12 @@ class HostTableShard:
 
     def accumulate_(self, rows: Tensor, row_grads: Tensor) -> None:
         """Add the gradients of unique ``rows`` (host tensors) to the FP32 gradient."""
+        if self._rows_grad_dirty:
+            raise RuntimeError(
+                "Engram host table: accumulating into a shard with an unwritten scaled gradient; "
+                "write_back_grad_() must run first."
+            )
+        self._touched_rows = self._rows_grad = None
         with self._threads():
             self.grad.index_add_(0, rows, row_grads.to(torch.float32))
             self.touched[rows] = True
