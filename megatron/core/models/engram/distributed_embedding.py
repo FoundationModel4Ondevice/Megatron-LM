@@ -242,16 +242,16 @@ class EPShardedEmbeddingTable(MegatronModule):
         else:
             self.weight.requires_grad_(False)
 
-    def forward(self, local_row_ids: Tensor) -> Tensor:
-        """Look up owner-local row IDs."""
+    def forward(self, local_row_ids: Tensor, host_row_ids: Optional[Tensor] = None) -> Tensor:
+        """Look up owner-local row IDs (``host_row_ids``: the same IDs already on the host)."""
         shard = self.host_table_shard
         if shard is not None:
             if not shard.trainable:
-                return shard.gather(local_row_ids, local_row_ids.device)
+                return shard.gather(local_row_ids, local_row_ids.device, host_row_ids)
             # A fresh leaf that requires grad puts the gather in the autograd graph even when
             # this rank owns no requested row, so the return all-to-all's backward still runs.
             anchor = torch.empty(0, requires_grad=True)
-            return HostGather.apply(anchor, local_row_ids, shard)
+            return HostGather.apply(anchor, local_row_ids, shard, host_row_ids)
         if self.deterministic_mode:
             return _DeterministicEmbedding.apply(self.weight, local_row_ids)
         return F.embedding(local_row_ids, self.weight)
@@ -378,6 +378,12 @@ class EPShardedMultiTableEmbedding(MegatronModule):
             )
         return sharded_state_dict
 
+    def _ids_on_host(self, ids: Tensor) -> Optional[Tensor]:
+        """All tables' IDs in one device-to-host copy, when every table is in host memory."""
+        if self.tables[0].host_table_shard is None:
+            return None
+        return ids.cpu()
+
     def _lookup_received_requests(self, requests: Tensor, table_counts: list[int]) -> Tensor:
         """Look up owner-local rows, grouping the received requests by table.
 
@@ -386,10 +392,12 @@ class EPShardedMultiTableEmbedding(MegatronModule):
         """
         order = torch.argsort(requests[:, 0], stable=True)
         sorted_rows = requests[:, 1].index_select(0, order)
+        host_rows = self._ids_on_host(sorted_rows)
         values = []
         start = 0
         for table, count in zip(self.tables, table_counts):
-            values.append(table(sorted_rows.narrow(0, start, count)))
+            host = None if host_rows is None else host_rows.narrow(0, start, count)
+            values.append(table(sorted_rows.narrow(0, start, count), host))
             start += count
         values = torch.cat(values)
         output = values.new_empty((requests.shape[0], self.embedding_dim))
@@ -413,8 +421,12 @@ class EPShardedMultiTableEmbedding(MegatronModule):
 
         if self.ep_size == 1:
             # Per-table layout is statically known: no routing, sorting, or host sync needed.
+            host_ids = self._ids_on_host(hash_ids.reshape(-1, len(self.tables)).to(torch.int64))
             values = [
-                table(hash_ids[..., table_id].reshape(-1).to(torch.int64))
+                table(
+                    hash_ids[..., table_id].reshape(-1).to(torch.int64),
+                    None if host_ids is None else host_ids[:, table_id],
+                )
                 for table_id, table in enumerate(self.tables)
             ]
             return torch.stack(values, dim=-2).view(*original_shape, self.embedding_dim)
