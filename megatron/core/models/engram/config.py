@@ -220,6 +220,10 @@ class EngramConfig:
     (the rows a lookup needs are updated first, so results are unchanged). Needs ``head_dim`` to
     be a multiple of 16; other widths update synchronously after the step."""
 
+    host_tables_async_accumulate: bool = True
+    """With ``host_tables``, add the backward's row gradients to the host tables on a worker
+    thread, so the GPU backward does not wait for the host additions (results are unchanged)."""
+
     host_tables_wait_timeout_s: float = 600.0
     """Seconds a wait for the deferred table update (next step, checkpoint, parameter norm) may
     take before it raises, naming the rank, step and reason."""

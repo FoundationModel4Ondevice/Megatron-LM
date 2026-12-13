@@ -166,8 +166,11 @@ class HostTableOptimizer(MegatronOptimizer):
             shard.cpu_num_threads = self.cpu_num_threads
         # The update runs behind the next step when every shard supports it (see host_workers).
         self.deferred = bool(shards) and all(shard.pending is not None for _, shard in shards)
+        from ..models.engram import host_workers
+
+        if any(shard.async_accumulate for _, shard in shards):
+            host_workers._ACCUMULATOR.reset()  # see the update worker's reset below
         if self.deferred:
-            from ..models.engram import host_workers
 
             # The worker is per process: an in-process restart must not inherit its error, job
             # or thread (whose thread count was fixed at start).

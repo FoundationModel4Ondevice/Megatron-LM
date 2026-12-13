@@ -89,6 +89,8 @@ def test_finish_grad_sync_applies_expert_factor(ddp):
         ddp.expert_gradient_scaling_factor = 0.25
     factor = ddp.expert_gradient_scaling_factor
     ddp(_ids(0)).backward()
+    for shard in ddp.host_table_shards:
+        shard.wait_for_accumulation()  # read directly, not through a waiting accessor
     unscaled = [shard.grad.clone() for shard in ddp.host_table_shards]
     assert all(grad.any() for grad in unscaled)
 
@@ -101,6 +103,8 @@ def test_finish_grad_sync_applies_expert_factor(ddp):
 
 def test_scale_gradients_scales_host_grads(ddp):
     ddp(_ids(0)).backward()
+    for shard in ddp.host_table_shards:
+        shard.wait_for_accumulation()  # read directly, not through a waiting accessor
     unscaled = [shard.grad.clone() for shard in ddp.host_table_shards]
 
     ddp.scale_gradients(torch.tensor(0.5, device="cuda"))
@@ -110,9 +114,16 @@ def test_scale_gradients_scales_host_grads(ddp):
         assert torch.equal(shard.grad, grad * 0.5)
 
 
+def _added_grads(ddp):
+    for shard in ddp.host_table_shards:
+        shard.wait_for_accumulation()  # read directly, not through a waiting accessor
+    return [shard.grad.clone() for shard in ddp.host_table_shards]
+
+
 def test_zero_grad_buffer_discards_previous_attempt(ddp):
     ddp(_ids(0)).backward()
-    once = [shard.grad.clone() for shard in ddp.host_table_shards]
+    once = _added_grads(ddp)
+    assert all(grad.any() for grad in once)
     ddp(_ids(1)).backward()
     ddp.zero_grad_buffer()
     for shard in ddp.host_table_shards:
@@ -120,13 +131,14 @@ def test_zero_grad_buffer_discards_previous_attempt(ddp):
 
     ddp(_ids(0)).backward()
 
-    for shard, grad in zip(ddp.host_table_shards, once):
-        assert torch.equal(shard.grad, grad)
+    for again, grad in zip(_added_grads(ddp), once):
+        assert torch.equal(again, grad)
 
 
 @pytest.mark.parametrize("ddp", [{"check_for_nan_in_grad": True}], indirect=True)
 def test_nan_check_covers_host_grads(ddp):
     ddp(_ids(0)).backward()
+    _added_grads(ddp)
     # On every rank, so every rank raises.
     shard = ddp.host_table_shards[1]
     shard.grad[0, 0] = float("nan")

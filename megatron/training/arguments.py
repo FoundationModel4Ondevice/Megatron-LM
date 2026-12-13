@@ -3617,6 +3617,13 @@ def _add_engram_args(parser):
         'instead of on a host thread during the next step.',
     )
     group.add_argument(
+        '--no-engram-host-tables-async-accumulate',
+        action='store_false',
+        dest='engram_host_tables_async_accumulate',
+        help='With --engram-host-tables, add the row gradients to the host tables in the '
+        'backward itself instead of on a worker thread.',
+    )
+    group.add_argument(
         '--engram-host-tables-wait-timeout',
         type=float,
         default=600.0,

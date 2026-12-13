@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Background work of the Engram host tables: the deferred AdamW update.
+"""Background work of the Engram host tables: the deferred AdamW update and the gradient
+accumulation.
 
 At accept the host table optimizer marks every row of every shard ``pending`` and hands the
 step to a worker thread, which updates the rows chunk by chunk while the next step runs. A
@@ -289,9 +290,189 @@ class HostUpdateWorker:
             raise self._error
 
 
+class HostAccumulator:
+    """Adds the backward's row gradients to the host shards on a worker thread.
+
+    The autograd thread copies each micro-batch's unique rows and their gradient sums into one
+    of two pinned slots of the shard (device-to-host, non-blocking), records an event and
+    returns, so the GPU backward goes on. The worker waits for the event and adds them, in
+    submission order (so the sums equal the synchronous ones bit for bit). A third submit to a
+    shard waits for a free slot. Reads of the gradient wait for the shard's items first.
+
+    ``threaded=False`` runs nothing on its own: ``run()`` does the work in the calling thread.
+    """
+
+    _SLOTS = 2
+
+    def __init__(self, threaded: bool = True) -> None:
+        self.threaded = threaded
+        self.timeout_s = 600.0
+        self._condition = threading.Condition()
+        self._queue: collections.deque = collections.deque()
+        self._busy: dict = {}  # id(shard) -> items submitted and not yet processed
+        self._slots: dict = {}  # id(shard) -> [free slot buffers]
+        self._error: Optional[RuntimeError] = None
+        self._thread: Optional[threading.Thread] = None
+        self._device: Optional[torch.device] = None
+        self._stop = False
+
+    # --- autograd thread ---------------------------------------------------------------------
+
+    def submit(self, shard, rows: torch.Tensor, row_grads: torch.Tensor) -> None:
+        """Queue the addition of ``row_grads`` (unique ``rows``) to ``shard.grad``."""
+        self._raise_if_failed()
+        key = id(shard)
+        with self._condition:
+            free = self._slots.setdefault(key, [None] * self._SLOTS)
+            self._wait_locked(
+                lambda: free or self._error is not None, "a free slot", shard.wait_timeout_s
+            )
+            self._raise_if_failed()
+            slot = free.pop()
+            self._busy[key] = self._busy.get(key, 0) + 1
+        try:
+            item = self._stage(slot, rows, row_grads)
+        except BaseException as error:  # give the slot back; later waits raise the error
+            with self._condition:
+                free.append(slot)
+                self._busy[key] -= 1
+                self._latch_locked(error)
+                self._condition.notify_all()
+            raise
+        with self._condition:
+            self._queue.append((shard,) + item)
+            self._condition.notify_all()
+        if self.threaded and self._thread is None:
+            self._stop = False
+            self._thread = threading.Thread(
+                target=self._loop, name="engram-host-accumulate", daemon=True
+            )
+            self._thread.start()
+
+    def _stage(self, slot, rows: torch.Tensor, row_grads: torch.Tensor):
+        """Copy the rows and their gradient into a pinned slot; return the queue item."""
+        count = rows.numel()
+        if slot is None or slot[0].shape[0] < count:
+            # Grow geometrically: the pinned allocator caches retired blocks for good.
+            capacity = max(count, 1, 2 * (0 if slot is None else slot[0].shape[0]))
+            pin = rows.is_cuda
+            slot = (
+                torch.empty(capacity, dtype=torch.int64, pin_memory=pin),
+                torch.empty((capacity, row_grads.shape[1]), dtype=row_grads.dtype, pin_memory=pin),
+            )
+        slot[0][:count].copy_(rows, non_blocking=True)
+        slot[1][:count].copy_(row_grads, non_blocking=True)
+        event = None
+        if rows.is_cuda:
+            event = torch.cuda.Event()
+            event.record(torch.cuda.current_stream(rows.device))  # the stream of both copies
+            self._device = rows.device
+        return slot, count, event
+
+    # --- main thread -------------------------------------------------------------------------
+
+    def wait(self, reason: str, shard=None, timeout_s: Optional[float] = None) -> None:
+        """Block until every item (of ``shard``, if given) is added; raise a latched error."""
+        if shard is None:
+            done = lambda: not any(self._busy.values())
+        else:
+            done = lambda: not self._busy.get(id(shard), 0)
+        with self._condition:
+            self._wait_locked(lambda: done() or self._error is not None, reason, timeout_s)
+        self._raise_if_failed()
+
+    def run(self, items: Optional[int] = None) -> None:
+        """Process up to ``items`` queued items (all by default) in the calling thread."""
+        with torch.no_grad():
+            processed = 0
+            while items is None or processed < items:
+                if not self._run_one():
+                    return
+                processed += 1
+
+    def reset(self) -> None:
+        """Forget queued items, slots and a latched error (for rebuilt tables in this process)."""
+        self.shutdown()
+        with self._condition:
+            self._queue.clear()
+            self._busy.clear()
+            self._slots.clear()
+            self._error = None
+            self._stop = False
+
+    def shutdown(self) -> None:
+        """Stop the thread after its current item (queued items are dropped)."""
+        with self._condition:
+            self._stop = True
+            self._condition.notify_all()
+        if self._thread is not None:
+            self._thread.join(timeout=60)
+            self._thread = None
+
+    # --- worker ------------------------------------------------------------------------------
+
+    def _wait_locked(self, predicate, reason, timeout_s) -> None:
+        timeout_s = self.timeout_s if timeout_s is None else timeout_s
+        if not self._condition.wait_for(predicate, timeout=timeout_s):
+            raise RuntimeError(
+                f"Engram host-table accumulation: rank {_rank()} waited {timeout_s:.1f} s for "
+                f"{reason}; {len(self._queue)} items queued."
+            )
+
+    def _loop(self) -> None:
+        try:
+            if self._device is not None:
+                torch.cuda.set_device(self._device)
+        except BaseException as error:  # latched; _run_one then only releases the items
+            with self._condition:
+                self._latch_locked(error)
+                self._condition.notify_all()
+        with torch.no_grad():
+            while True:
+                with self._condition:
+                    self._condition.wait_for(lambda: self._stop or self._queue)
+                    if self._stop:
+                        return
+                self._run_one()
+
+    def _latch_locked(self, error: BaseException) -> None:
+        if self._error is None:
+            self._error = RuntimeError(
+                f"Engram host-table accumulation failed on rank {_rank()}: {error}"
+            )
+            self._error.__cause__ = error
+
+    def _run_one(self) -> bool:
+        with self._condition:
+            if not self._queue:
+                return False
+            shard, slot, count, event = self._queue.popleft()
+        try:
+            if self._error is None:
+                if event is not None:
+                    event.synchronize()
+                shard.accumulate_(slot[0][:count], slot[1][:count])
+        except BaseException as error:  # latched; keep consuming so no producer blocks
+            with self._condition:
+                self._latch_locked(error)
+        finally:
+            with self._condition:
+                key = id(shard)
+                self._slots.setdefault(key, []).append(slot)
+                self._busy[key] -= 1
+                self._condition.notify_all()
+        return True
+
+    def _raise_if_failed(self) -> None:
+        if self._error is not None:
+            raise self._error
+
+
 _UPDATE_WORKER = HostUpdateWorker()
+_ACCUMULATOR = HostAccumulator()
 
 
 @atexit.register
 def _shutdown_at_exit() -> None:
+    _ACCUMULATOR.shutdown()
     _UPDATE_WORKER.shutdown()

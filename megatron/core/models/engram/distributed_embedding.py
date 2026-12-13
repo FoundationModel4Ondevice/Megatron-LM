@@ -133,6 +133,7 @@ class EPShardedEmbeddingTable(MegatronModule):
         host_tables: bool = False,
         host_tables_deferred_update: bool = True,
         host_tables_wait_timeout_s: Optional[float] = None,
+        host_tables_async_accumulate: bool = True,
     ) -> None:
         super().__init__(config=config)
         self.global_num_embeddings = global_num_embeddings
@@ -165,6 +166,7 @@ class EPShardedEmbeddingTable(MegatronModule):
                 trainable=True,
                 deferred_update=host_tables_deferred_update,
                 wait_timeout_s=host_tables_wait_timeout_s,
+                async_accumulate=host_tables_async_accumulate,
             )
             self.host_table_shard.copy_weight_(initial)
             del initial
@@ -301,6 +303,7 @@ class EPShardedMultiTableEmbedding(MegatronModule):
         host_tables: bool = False,
         host_tables_deferred_update: bool = True,
         host_tables_wait_timeout_s: Optional[float] = None,
+        host_tables_async_accumulate: bool = True,
     ) -> None:
         super().__init__(config=config)
         self.table_sizes = tuple(table_sizes)
@@ -320,6 +323,7 @@ class EPShardedMultiTableEmbedding(MegatronModule):
                     host_tables=host_tables,
                     host_tables_deferred_update=host_tables_deferred_update,
                     host_tables_wait_timeout_s=host_tables_wait_timeout_s,
+                    host_tables_async_accumulate=host_tables_async_accumulate,
                 )
                 for table_size in self.table_sizes
             ]

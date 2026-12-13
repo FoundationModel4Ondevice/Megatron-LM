@@ -34,7 +34,7 @@ LR = 1e-2
 
 
 class _Toy(MegatronModule):
-    def __init__(self, host_tables, deferred_update=True):
+    def __init__(self, host_tables, deferred_update=True, async_accumulate=True):
         config = make_module_config(dtype=torch.bfloat16, deterministic_mode=True)
         super().__init__(config=config)
         torch.manual_seed(1234)
@@ -45,6 +45,7 @@ class _Toy(MegatronModule):
             init_method=config.init_method,
             host_tables=host_tables,
             host_tables_deferred_update=deferred_update,
+            host_tables_async_accumulate=async_accumulate,
             ep_group=parallel_state.get_expert_model_parallel_group(),
         )
         # Large enough that every data-parallel rank owns part of it at 8 ranks, as in a real
@@ -84,9 +85,11 @@ def _optimizer_config(**overrides):
     return OptimizerConfig(**values)
 
 
-def _build(host_tables, ddp_overrides=None, deferred_update=True, **config_overrides):
+def _build(
+    host_tables, ddp_overrides=None, deferred_update=True, async_accumulate=True, **config_overrides
+):
     torch.manual_seed(0)
-    model = _Toy(host_tables, deferred_update).cuda()
+    model = _Toy(host_tables, deferred_update, async_accumulate).cuda()
     ddp = DistributedDataParallel(
         TransformerConfig(num_attention_heads=1, num_layers=1),
         # FP32 gradient accumulation, the training default for BF16 (without --grad-reduce-in-bf16).

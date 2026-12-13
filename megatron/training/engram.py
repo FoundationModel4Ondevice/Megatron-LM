@@ -138,6 +138,7 @@ def build_engram_config(args: Any, transformer_config: Any) -> EngramConfig | No
         host_tables=getattr(args, "engram_host_tables", False),
         host_tables_deferred_update=getattr(args, "engram_host_tables_deferred_update", True),
         host_tables_wait_timeout_s=getattr(args, "engram_host_tables_wait_timeout", 600.0),
+        host_tables_async_accumulate=getattr(args, "engram_host_tables_async_accumulate", True),
     )
     if config.host_tables:
         validate_host_tables_args(args)
