@@ -25,9 +25,14 @@ def _get_inprocess_module():
 
 
 def destroy_state():
+    from megatron.core.models.engram import host_workers
+
     from . import training
     training.destroy_global_state()
     rerun_state_machine.destroy_rerun_state_machine()
+    # The host-table workers may hold the old model's tables and moments (a fault can leave the
+    # update unfinished); the rebuilt model would otherwise allocate next to them.
+    host_workers.reset_workers()
 
 def inprocess_restart(train, args):
     inprocess = _get_inprocess_module()

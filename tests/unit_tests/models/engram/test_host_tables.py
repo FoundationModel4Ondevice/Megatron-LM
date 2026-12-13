@@ -197,11 +197,10 @@ def _device_to_host_copies(fn):
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as profile:
         fn()
         torch.cuda.synchronize()
-    return sum(
-        event.count
-        for event in profile.key_averages()
-        if "memcpy" in event.key.lower() and "dtoh" in event.key.lower()
-    )
+    copies = [e for e in profile.key_averages() if "memcpy" in e.key.lower()]
+    if not copies:  # the gather's host-to-device copy is always there when tracing works
+        pytest.skip("the profiler recorded no CUDA copies (no CUPTI)")
+    return sum(e.count for e in copies if "dtoh" in e.key.lower())
 
 
 def test_one_device_to_host_copy_of_the_ids_per_lookup():
