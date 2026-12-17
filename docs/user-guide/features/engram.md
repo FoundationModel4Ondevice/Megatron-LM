@@ -110,6 +110,24 @@ EP group. Engram issues its own all-to-alls over the EP group, separately from t
 dispatcher, so it works with any dispatcher. `--moe-expert-rank-capacity-factor` is rejected
 (see the limitations).
 
+### Memory of the tables
+
+The tables are usually Engram's largest parameters, and every row takes memory whether or not
+a step reads it: a step touches few rows, but the gradient buffer and the optimizer state are
+dense. With BF16 weights, FP32 gradient accumulation and FP32 main weights and Adam moments
+(the defaults), each locally owned table parameter takes:
+
+| State | Bytes | Where |
+|---|---|---|
+| Weight | 2 | GPU |
+| Gradient buffer | 4 | GPU |
+| Main weight and Adam moments | 12 / D | GPU, sharded by the distributed optimizer over the expert data-parallel size D |
+
+A rank owns about 1/EP of every table's rows, so the tables take about (6 + 12 / D) bytes times
+the total table parameters / EP on each GPU. For example, 16 tables of 10M rows and width 128
+(20.5B parameters) take about 46 GB per GPU at EP = 8 and D = 1, and about 23 GB at EP = 16.
+`--engram-freeze-embedding` leaves only the 2-byte weight.
+
 ## Lookup
 
 The owner of each row is computed in closed form. Requests are exchanged with
