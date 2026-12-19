@@ -2794,6 +2794,23 @@ def _add_regularization_args(parser):
                        choices=['adam', 'lion'],
                        help='Optimizer for scalar parameters (embeddings, biases, norms) '
                        'when using muon. Defaults to adam.')
+    # MuonH (Muon + Hyperball, arXiv:2606.16899), ported from Galvatron-LM.
+    group.add_argument('--muonh-momentum', type=float, default=0.95,
+                       help='Momentum for MuonH (Muon + Hyperball, arXiv:2606.16899). '
+                       'MuonH reuses every --muon-* Newton-Schulz flag. Default: 0.95.')
+    group.add_argument('--muonh-no-nesterov', action='store_false', dest='muonh_nesterov',
+                       help='Disable Nesterov momentum in MuonH (enabled by default).')
+    group.add_argument('--muonh-no-split-heads', action='store_false',
+                       dest='muonh_split_heads',
+                       help='Use one Newton-Schulz / one hyperball radius for linear_qkv in '
+                       'MuonH instead of one per head (the default splits linear_qkv rows and '
+                       'gives every head its own radius).')
+    group.add_argument('--muonh-split-proj-heads', action='store_true',
+                       help='Also treat linear_proj per head (head_dim column blocks) in MuonH. '
+                       'By default only linear_qkv is split per head and linear_proj is one '
+                       'hyperball matrix.')
+    group.add_argument('--muonh-eps', type=float, default=1e-8,
+                       help='Lower clamp for the Frobenius norms MuonH divides by.')
     group.add_argument('--lion-beta1', type=float, default=0.95,
                        help='First beta coefficient for Lion optimizer '
                        '(used in sign update). Default: 0.95.')
@@ -2878,7 +2895,8 @@ def _add_training_args(parser):
                        help='use FlashAttention implementation of attention. '
                        'https://arxiv.org/abs/2205.14135')
     group.add_argument('--optimizer', type=str, default='adam',
-                       choices=['adam', 'sgd', 'muon', 'dist_muon', 'lion', 'soap', 'adaptive_muon'],
+                       choices=['adam', 'sgd', 'muon', 'dist_muon', 'lion', 'soap', 'adaptive_muon',
+                                'muonh'],
                        help='Optimizer function. '
                             'Note: dist_muon is deprecated; use --optimizer muon '
                             'with --use-distributed-optimizer instead.')

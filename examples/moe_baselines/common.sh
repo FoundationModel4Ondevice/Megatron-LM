@@ -17,6 +17,10 @@ TOKENIZER_ARGS="--tokenizer-type HuggingFaceTokenizer --tokenizer-model ${TOKENI
 #  1) 컨테이너에 transformers 가 없어 research/runs/pylibs 에 따로 설치했다
 #     (pip install --no-deps --target pylibs transformers "huggingface-hub>=2.4,<3" "tokenizers>=0.23.1,<0.24" safetensors).
 #     그 경로를 PYTHONPATH 에 넣는다(PYLIBS 로 덮어쓸 수 있음).
+#     MuonH(--optimizer muonh)는 emerging_optimizers 가 필요해 같은 곳에 v0.5.0 을 설치했다(upstream pyproject 의 pin):
+#       pip install --no-deps --target pylibs "emerging_optimizers @ git+https://github.com/NVIDIA-NeMo/Emerging-Optimizers.git@v0.5.0"
+#     Galvatron 은 0.3.0 이었지만 upstream 은 0.5.0 에만 있는 emerging_optimizers.legacy_soap 을 import 해서
+#     0.3.0 이면 emerging optimizer 전체가 꺼진다. 0.3.0 은 비교 테스트 골든 생성용으로만 runs/ref_pylibs/eo030 에 따로 둔다.
 #  2) 학습/검사 전에 `make -C megatron/core/datasets` 로 helpers_cpp 를 한 번 빌드해야 한다(공유 FS, gitignore).
 REPO_ROOT=${REPO_ROOT:-/groups/AI-LMM/users/taehwak.kwon/research/Megatron-LM}
 PYLIBS=${PYLIBS:-/groups/AI-LMM/users/taehwak.kwon/research/runs/pylibs}

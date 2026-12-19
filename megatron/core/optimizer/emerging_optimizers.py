@@ -952,6 +952,27 @@ def _adaptive_muon_config_to_kwargs(config, model_chunks, pg_collection) -> Dict
     return kwargs
 
 
+def _muonh_config_to_cls(config) -> type:
+    """The ``muonh`` registry entry's class (lazy import; muonh.py subclasses this module)."""
+    from megatron.core.optimizer.muonh import TensorParallelMuonH
+
+    return TensorParallelMuonH
+
+
+def _muonh_config_to_kwargs(config, model_chunks, pg_collection) -> Dict[str, Any]:
+    """Convert OptimizerConfig to TensorParallelMuonH constructor kwargs (ported from Galvatron-LM).
+
+    All ``muon_*`` Newton-Schulz flags are inherited unchanged via :func:`_muon_config_to_kwargs`;
+    MuonH only overrides momentum / Nesterov and adds its own head-split and eps settings.
+    """
+    kwargs = _muon_config_to_kwargs(config, model_chunks, pg_collection)
+    kwargs["momentum"] = config.muonh_momentum
+    kwargs["nesterov"] = config.muonh_nesterov
+    kwargs["split_heads"] = config.muonh_split_heads
+    kwargs["eps"] = config.muonh_eps
+    return kwargs
+
+
 def _default_adam_based_eopt_config_to_kwargs(
     eopt_name, config, model_chunks, pg_collection
 ) -> Dict[str, Any]:
@@ -974,6 +995,20 @@ _EMERGING_OPTIMIZERS.update(
             init_state_fn=_eopt_init_state_fn,
             config_to_kwargs=_muon_registry_config_to_kwargs,
             config_to_cls=_muon_config_to_cls,
+            default_param_overrides={
+                ParamKey(predicate=ParamPredicate(name="muon_excluded", fn=_is_muon_excluded)): {
+                    'optimizer': 'adam'
+                }
+            },
+        ),
+        # Muon + Hyperball (arXiv:2606.16899), ported from Galvatron-LM. ``optimizer_cls`` is a
+        # placeholder: ``config_to_cls`` always returns TensorParallelMuonH, imported lazily
+        # because muonh.py subclasses TensorParallelMuon from this module.
+        "muonh": EmergingOptimizerEntry(
+            optimizer_cls=TensorParallelMuon,
+            init_state_fn=_eopt_init_state_fn,
+            config_to_kwargs=_muonh_config_to_kwargs,
+            config_to_cls=_muonh_config_to_cls,
             default_param_overrides={
                 ParamKey(predicate=ParamPredicate(name="muon_excluded", fn=_is_muon_excluded)): {
                     'optimizer': 'adam'

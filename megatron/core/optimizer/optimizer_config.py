@@ -458,6 +458,29 @@ class OptimizerConfig:
     """Optimizer for nonlinear parameters (embeddings, biases, norms) when using muon.
     One of 'adam' or 'lion'. Defaults to 'adam'."""
 
+    # MuonH (Muon + Hyperball, arXiv:2606.16899; ported from Galvatron-LM). Shares every muon_*
+    # Newton-Schulz flag above.
+    muonh_momentum: float = 0.95
+    """Momentum for MuonH. Kept separate from muon_momentum so MuonH's default (0.95, paper
+    setting) does not change Muon's."""
+
+    muonh_nesterov: bool = True
+    """Use Nesterov momentum in MuonH. Defaults to True."""
+
+    muonh_split_heads: bool = True
+    """Treat the fused attention linear_qkv weight per head in MuonH: each head_dim-row block
+    gets its own Newton-Schulz, its own update normalization and its own fixed Frobenius radius
+    R_head = ||W_head,0||_F. Other matrices use one radius for the whole matrix. Defaults to
+    True."""
+
+    muonh_split_proj_heads: bool = False
+    """Also treat the attention output projection linear_proj per head (head_dim column blocks).
+    Off by default: only the fused linear_qkv weight is split per head and linear_proj is one
+    hyperball matrix. Requires muonh_split_heads. Defaults to False."""
+
+    muonh_eps: float = 1e-8
+    """Lower clamp for the Frobenius norms MuonH divides by."""
+
     # Lion.
     lion_beta1: float = 0.95
     """First beta coefficient for Lion optimizer (used in sign update). Defaults to 0.95."""
@@ -680,6 +703,12 @@ class OptimizerConfig:
                 f"use_distributed_optimizer={self.use_distributed_optimizer}."
             )
 
+        if self.optimizer == "muonh" and self.muon_tp_mode != "duplicated":
+            raise ValueError(
+                f"optimizer='muonh' requires muon_tp_mode='duplicated' (got "
+                f"{self.muon_tp_mode!r}): the hyperball normalization and projection need the "
+                "whole matrix (or whole attention head) on every rank."
+            )
         if self.muon_split_qkv_per_head and not self.muon_split_qkv:
             raise ValueError("muon_split_qkv_per_head requires muon_split_qkv=True.")
         if self.muon_split_mla_qkv and not self.muon_split_qkv:

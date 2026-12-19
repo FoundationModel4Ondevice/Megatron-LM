@@ -916,11 +916,48 @@ def _get_default_param_overrides(config: OptimizerConfig, eopt_name: str) -> Dic
     deep-copy the registry defaults before rewriting so we never mutate shared state.
     """
     default_param_overrides = copy.deepcopy(_EMERGING_OPTIMIZERS[eopt_name].default_param_overrides)
-    if eopt_name in ('muon', 'adaptive_muon'):
+    if eopt_name in ('muon', 'adaptive_muon', 'muonh'):
         for override in default_param_overrides.values():
             if override.get('optimizer') in ('adam', 'lion'):
                 override['optimizer'] = config.muon_scalar_optimizer
     return default_param_overrides
+
+
+def _tag_muonh_head_split(
+    name: str, param: torch.nn.Parameter, model_config, config: OptimizerConfig
+) -> None:
+    """Tag an attention weight for MuonH's per-head treatment (ported from Galvatron-LM).
+
+    ``linear_qkv`` is split into head_dim-row blocks (whatever the q/k/v/gate interleaving) and,
+    with ``muonh_split_proj_heads``, ``linear_proj`` into head_dim-column blocks. Rows are
+    counted before GTP sharding for the same reason as the ``is_qkv`` tag. Sets
+    ``param.hyperball_head_split = (dim, head_dim)``; leaves other parameters untouched.
+    """
+    if not config.muonh_split_heads or len(param.shape) != 2:
+        return
+    is_qkv = name.endswith("linear_qkv.weight")
+    if not (is_qkv or (config.muonh_split_proj_heads and name.endswith("linear_proj.weight"))):
+        return
+    head_dim = getattr(model_config, "kv_channels", None)
+    if is_qkv:
+        extent = (
+            param._unsharded_shape[0]
+            if getattr(param, "is_gtp_weight_remat", False)
+            else param.shape[0]
+        )
+        split_dim = 0
+    else:
+        extent = param.shape[1]
+        split_dim = 1
+    if head_dim and extent % head_dim == 0:
+        param.hyperball_head_split = (split_dim, head_dim)
+    else:
+        log_single_rank(
+            logger,
+            logging.WARNING,
+            f"MuonH per-head split skipped for {name}: shape={tuple(param.shape)}, "
+            f"head_dim={head_dim}; using one radius for the whole matrix.",
+        )
 
 
 def _get_megatron_emerging_optimizer(
@@ -1007,6 +1044,8 @@ def _get_megatron_emerging_optimizer(
                 param.expert_tp = True
             if len(param.shape) != 2:
                 continue
+            if eopt_name == 'muonh':
+                _tag_muonh_head_split(name, param, model_chunk.config, config)
             qkv_layout = getattr(param, 'qkv_layout', None)
             if qkv_layout is None and 'linear_qkv.weight' in name:
                 if config_qkv_layout is None:
