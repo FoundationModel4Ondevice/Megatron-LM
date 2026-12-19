@@ -136,7 +136,13 @@ case "$ROUTER_OPT" in
 esac
 # 구조 기능(route_prev_01): XSA, fan-in init(행렬 N(0,1/fan_in), 임베딩은 --init-method-std 0.02). ARCH=0 이면 끈다.
 #   XSA 는 backward 에서 재계산(값·grad 동일). 안 하면 fp32 중간값 ~12GB 로 dense micro 4 가 첫 step 에 OOM(12-19 smoke).
-if [ "${ARCH:-1}" = 1 ]; then ARCH_HOOK_ARGS=(--exclusive-self-attention --exclusive-self-attention-recompute --init-method-fan-in); else ARCH_HOOK_ARGS=(); fi
+# XSA 재계산(--exclusive-self-attention-recompute): @jit_fuser 복원 후 dense micro 4·token 모두 필요 없음
+# (12-19 A/B 20 step: dense 3.85 vs 3.89 s/step, peak 55.2 vs 55.8GB; token 6.98 vs 7.02, 39.5 vs 39.8GB). 기본 끔.
+XSA_RECOMPUTE=${XSA_RECOMPUTE:-0}
+if [ "${ARCH:-1}" = 1 ]; then
+  ARCH_HOOK_ARGS=(--exclusive-self-attention --init-method-fan-in)
+  [ "$XSA_RECOMPUTE" = 1 ] && ARCH_HOOK_ARGS+=(--exclusive-self-attention-recompute)
+else ARCH_HOOK_ARGS=(); fi
 
 # ---------------------------------------------------------------------------------------------
 # 3. Megatron 인자 (Galvatron 261010_chunk_moe/run1.sh + launch_moe.sh 와 같은 값, upstream 이름)
