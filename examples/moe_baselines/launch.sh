@@ -10,13 +10,13 @@
 #   --local   : srun 없이 지금 셸(컨테이너 안)에서 torchrun 1노드로 띄운다. GPU 개발 잡 smoke 용:
 #                 GPUS=8 research/runs/tools/gtest.sh env SIM_DATA_LIST=<리허설 sim.tsv> bash examples/moe_baselines/launch.sh token --smoke 50 --local
 #   --submit  : 로그인 노드에서 본 런 제출. 자기 자신을 sbatch 로 PARTITION 에 NNODES 노드로 올린다(아래 srun 경로로 실행됨).
-#                 PARTITION=gpu-dit-queue(기본; --exclude=gpu-dit-queue-st-p5-node-2 자동) | gpu-aisystem-queue
-#                 예) PARTITION=gpu-aisystem-queue bash examples/moe_baselines/launch.sh token --submit
+#                 PARTITION=gpu-dit-queue(기본; --exclude=gpu-dit-queue-st-p5-node-2 자동). gpu-aisystem-queue 에는 제출하지 않는다
+#                 예) bash examples/moe_baselines/launch.sh token --submit
 #   --dry-run : 계산값과 최종 명령만 출력(--submit 과 함께 주면 sbatch 명령).
 #
 #   본 런(기본 경로): sbatch 할당 안에서 실행한다. 먼저 노드마다(컨테이너 밖) ensure_sqsh.sh 로 컨테이너 이미지를 로컬 NVMe 에
-#     준비하고(aisystem 노드엔 없음; 있으면 바로 끝남, SKIP_ENSURE_SQSH=1 로 건너뜀), 노드마다 컨테이너 task 1개(srun + pyxis)가
-#     torchrun(c10d rendezvous)을 띄운다. NNODES(기본 4) x GPUS_PER_NODE(기본 8), TP 1, PP 1, EP 8(token 류).
+#     준비하고(있으면 바로 끝남, SKIP_ENSURE_SQSH=1 로 건너뜀), 노드마다 컨테이너 task 1개(srun + pyxis)가
+#     torchrun(c10d rendezvous)을 띄운다. NNODES(기본 2) x GPUS_PER_NODE(기본 8), TP 1, PP 1, EP 8(token 류).
 #     기존 잡에 붙여 시험할 때는 SRUN_EXTRA="--jobid=<id> --overlap --gres=gpu:8" 처럼 srun 인자를 덧붙인다.
 #
 #   출력: research/runs/<run>/{logs,checkpoints,tensorboard} (저장소 밖). 같은 <run> 으로 다시 실행하면 체크포인트에서 이어간다.
@@ -66,7 +66,7 @@ fi
 # ---------------------------------------------------------------------------------------------
 # 1. 규모·길이 (Global Constraints)
 # ---------------------------------------------------------------------------------------------
-NNODES=${NNODES:-4}
+NNODES=${NNODES:-2}
 GPUS_PER_NODE=${GPUS_PER_NODE:-8}
 [ "$LOCAL" = 1 ] && NNODES=1
 WORLD=$(( NNODES * GPUS_PER_NODE ))
@@ -76,7 +76,7 @@ WARMUP_ITERS=2000
 LR=${LR:-5e-3}             # 레시피(route_prev_01) 값. MuonH 기준이며 A3 에서 옵티마이저와 함께 확정된다.
 MIN_LR=${MIN_LR:-$(python3 -c "print('%g' % (float('${LR}') / 10))")}
 SEED=${SEED:-1}
-SAVE_INTERVAL=${SAVE_INTERVAL:-2000}   # 4노드 ~31h 런 기준 약 1.3h 마다
+SAVE_INTERVAL=${SAVE_INTERVAL:-2000}   # 2노드(16 GPU) 기준 약 2.6h 마다(4노드 ~31h 런 추정의 2배)
 PARAM_WAIT=${PARAM_WAIT:-3600}
 
 if [ $(( GBS % (MICRO_BATCH * WORLD) )) -ne 0 ]; then
