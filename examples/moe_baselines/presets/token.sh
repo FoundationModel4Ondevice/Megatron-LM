@@ -20,6 +20,7 @@ MOE_ARGS=(
   --moe-router-dtype fp32
   --moe-token-dispatcher-type alltoall
   --moe-grouped-gemm
+  --moe-permute-fusion   # route_prev_01 SPEED_ARGS(261024_route_prev/common.sh)
   --expert-model-parallel-size 8
   --moe-per-layer-logging
 )

@@ -124,8 +124,9 @@ fi
 OPTIMIZER=${OPTIMIZER:-muonh}
 ROUTER_OPT=${ROUTER_OPT:-muonh}
 case "$OPTIMIZER" in
+  # --overlap-param-gather: route_prev_01 SPEED_ARGS(261024_route_prev/common.sh). layer-wise 도 다음 forward 와 겹쳐 all-gather.
   muonh) OPT_ARGS=(--optimizer muonh --muon-coefficient-type simple --muon-num-ns-steps 8 --adam-eps 1e-10
-                   --use-distributed-optimizer) ;;
+                   --use-distributed-optimizer --overlap-param-gather) ;;
   adam)  OPT_ARGS=(--optimizer adam --adam-eps 1e-8 --use-distributed-optimizer --overlap-param-gather) ;;
   *) echo "[ERROR] OPTIMIZER=$OPTIMIZER 지원 안 함(muonh|adam)" >&2; exit 1 ;;
 esac
