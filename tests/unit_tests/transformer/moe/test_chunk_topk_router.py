@@ -11,6 +11,7 @@ import torch
 
 import megatron.core.transformer.moe.router as router_mod
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_submodules
+from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.transformer.moe.chunk_router import ChunkTopKRouter, pool_anchor_logits
 from megatron.core.transformer.moe.moe_layer import MoELayer, MoESubmodules
 from megatron.core.transformer.moe.moe_logging import get_expert_load_tracker
@@ -48,9 +49,9 @@ def _config(C=None, pooling="last", aux=1e-2, z=1e-3, shared=None, **kw):
     )
 
 
-def _layer(config):
+def _layer(config, grouped_gemm=False):
     submodules = get_submodules(
-        get_gpt_layer_local_submodules(num_experts=E, moe_grouped_gemm=False).mlp
+        get_gpt_layer_local_submodules(num_experts=E, moe_grouped_gemm=grouped_gemm).mlp
     )
     assert isinstance(submodules, MoESubmodules)
     return MoELayer(config, submodules, layer_number=1).cuda().train()
@@ -134,9 +135,12 @@ class TestChunkTopKRouter:
             assert torch.equal(aux_p, aux_c) and torch.equal(z_p, z_c)
 
     @pytest.mark.parametrize("C,pooling", [(16, "mean"), (1, "last")])
-    def test_shared_only_rows_zero_output(self, C, pooling):
-        """Routed output of shared-only rows is exactly 0 and sends no gradient anywhere."""
-        layer = _layer(_config(C, pooling, aux=0.0, z=0.0))
+    @pytest.mark.parametrize("preset_path", [False, True], ids=["local", "grouped_permute_fusion"])
+    def test_shared_only_rows_zero_output(self, C, pooling, preset_path):
+        """Routed output of shared-only rows is exactly 0 and sends no gradient anywhere.
+        ``preset_path``: grouped GEMM experts + permute fusion, as the presets run them."""
+        kw = dict(moe_grouped_gemm=True, moe_permute_fusion=True) if preset_path else {}
+        layer = _layer(_config(C, pooling, aux=0.0, z=0.0, **kw), grouped_gemm=preset_path)
         B = 2
         x = _x(B, seed=1).requires_grad_(True)
         out, _ = layer(x)
@@ -221,3 +225,87 @@ class TestChunkTopKRouter:
         router(_x(B))
         assert len(recorded) == 1
         assert int(recorded[0].sum()) == (S - 16) * B * K
+
+
+    # --- B3: causality through the router, Next == token-shifted Token, packed guard ---
+
+    @pytest.mark.parametrize("C,pooling", [(16, "mean"), (1, "last")])
+    def test_routing_causal(self, C, pooling):
+        """Through ChunkTopKRouter.forward (real gate): perturbing the router input at positions
+        >= start of chunk(t) leaves the routing_map rows of chunk(t) and everything before it
+        unchanged (Hidden-Avg: row t reads only the previous chunk; Next: perturbing >= t leaves
+        rows <= t unchanged). Batch B > 1, every column perturbed differently."""
+        B = 3
+        router = _layer(_config(C, pooling)).router
+        x = _x(B, seed=4)
+        _, base = router(x)
+        base = base.view(S, B, E)
+        for start in range(0, S, C):  # start = first position of a chunk
+            y = x.clone()
+            y[start:] += 3 * torch.randn_like(y[start:])
+            _, pert = router(y)
+            pert = pert.view(S, B, E)
+            # rows < start + C (chunk of `start` and earlier) do not see positions >= start
+            end = start + C
+            assert torch.equal(pert[:end], base[:end]), (start, C, pooling)
+        # sanity: the perturbation does reach later rows (the test can fail)
+        y = x.clone()
+        y[0:C] += 3 * torch.randn_like(y[0:C])
+        _, pert = router(y)
+        assert not torch.equal(pert.view(S, B, E)[C : 2 * C], base[C : 2 * C])
+
+    def test_next_equals_token_shifted(self):
+        """Next MoE routes token t like Token MoE routes token t-1 (same weights, t >= 1),
+        per batch column."""
+        B = 3
+        nxt = _layer(_config(1, "last")).router
+        tok = cast(TopKRouter, _layer(_config(None)).router)
+        tok.weight.data.copy_(nxt.weight.data)
+        x = _x(B, seed=5)
+        x[:, 1] *= -1.5
+        p_n, m_n = nxt(x)
+        p_t, m_t = tok(x)
+        m_n, m_t = m_n.view(S, B, E), m_t.view(S, B, E)
+        p_n, p_t = p_n.view(S, B, E), p_t.view(S, B, E)
+        assert torch.equal(m_n[1:], m_t[:-1])
+        torch.testing.assert_close(p_n[1:], p_t[:-1])
+        assert p_n[0].abs().sum() == 0  # t = 0 shared-only
+
+    def test_packed_input_rejected(self):
+        router = _layer(_config(16, "mean")).router
+        psp = PackedSeqParams(qkv_format="thd")
+        with pytest.raises(ValueError, match="packed"):
+            router(_x(1), packed_seq_params=psp)
+        router(_x(1))  # unpacked still fine
+
+
+
+def _chunk_args(monkeypatch, **overrides):
+    import sys
+
+    from megatron.training.arguments import parse_args
+
+    monkeypatch.setattr(sys, "argv", ["t"])
+    args = parse_args()
+    for k, v in dict(
+        num_layers=2, hidden_size=128, num_attention_heads=4, max_position_embeddings=1024,
+        seq_length=1024, micro_batch_size=1, num_experts=8, moe_ffn_hidden_size=64,
+        moe_router_topk=2, moe_chunk_size=16, moe_token_dispatcher_type="alltoall",
+        moe_shared_expert_intermediate_size=64, bf16=True,
+    ).items():
+        setattr(args, k, v)
+    for k, v in overrides.items():
+        setattr(args, k, v)
+    return args
+
+
+def test_validate_args_chunk_needs_shared_experts(monkeypatch):
+    from megatron.training.arguments import validate_args
+
+    validate_args(_chunk_args(monkeypatch))  # ok with shared experts
+    with pytest.raises(AssertionError, match="shared experts"):
+        validate_args(_chunk_args(monkeypatch, moe_shared_expert_intermediate_size=None))
+    with pytest.raises(AssertionError, match="packed"):
+        validate_args(_chunk_args(monkeypatch, sft=True))
+    # the config level stays permissive: no shared experts is fine there
+    assert _config(16, 'mean').moe_shared_expert_intermediate_size is None

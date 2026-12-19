@@ -1532,6 +1532,15 @@ def validate_args(args, defaults={}):
         assert args.tensor_model_parallel_size == 1 and args.context_parallel_size == 1 \
             and not args.sequence_parallel, "--moe-chunk-size needs TP = CP = 1, no sequence parallel"
         assert args.moe_expert_capacity_factor is None, "--moe-chunk-size is dropless only"
+        assert args.moe_shared_expert_intermediate_size is not None, (
+            "--moe-chunk-size needs shared experts (--moe-shared-expert-intermediate-size): the "
+            "first chunk is routed to no expert and would otherwise get no MoE output"
+        )
+        assert args.sequence_packing_scheduler is None and not args.use_varlen_dataset \
+            and not args.sft, (
+            "--moe-chunk-size does not support packed sequences (sequence packing, varlen dataset, "
+            "SFT): chunk anchors must not cross sample boundaries"
+        )
 
     # Expert parallelism check
     if args.expert_model_parallel_size  > 1:

@@ -130,6 +130,9 @@ class ChunkTopKRouter(TopKRouter):
             input (torch.Tensor): ``[seq_length, bsz, hidden]``.
             padding_mask (torch.Tensor, optional): ``[seq_length, bsz]`` bool, True = padding
                 (statistics only, like the stock router).
+            packed_seq_params: must be None. Packed/flattened input (``[mbs*S, 1, H]``) would put
+                chunk anchors across sample boundaries, so it is rejected (the training CLI also
+                rejects sequence packing / varlen datasets with chunk routing).
 
         Returns:
             ``(probs, routing_map)``, both ``[seq_length * bsz, num_experts]``; shared-only rows
@@ -141,6 +144,11 @@ class ChunkTopKRouter(TopKRouter):
                 "router input, so KV-cache decode would silently drop the routed experts."
             )
         assert input.dim() == 3, f"chunk routing needs [S, B, H] input, got {tuple(input.shape)}"
+        if packed_seq_params is not None:
+            raise ValueError(
+                "Chunk routing does not support packed (THD) input: chunk anchors are counted "
+                "from the start of the router input and would cross sample boundaries."
+            )
         seq_length, bsz = input.shape[:2]
         if seq_length % self.chunk_size != 0:
             raise ValueError(

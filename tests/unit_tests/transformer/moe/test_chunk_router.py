@@ -141,3 +141,4 @@ def test_chunk_config_validation():
     for kw in bad:
         with pytest.raises(ValueError, match="moe_chunk_size|Chunk routing"):
             _chunk_config(**kw)
+
