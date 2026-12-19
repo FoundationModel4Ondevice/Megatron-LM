@@ -9,8 +9,8 @@ real tokens:
 
     <chunk> t[0] ... t[N-1] <chunk> t[N] ... t[2N-1] ... <chunk> t[S-N] ... t[S-1]
 
-so the model runs on ``S + S / N`` positions (``max_seq_length_per_sample``) and no real token is
-dropped. This is the layout of Galvatron's hidden markers (``insert_variable_chunk_markers`` with
+so the model runs on ``S + S / N`` positions and no real token is dropped (the dataset, token
+accounting and ``max_seq_length_per_sample`` stay at ``S``: only the model tensors are longer). This is the layout of Galvatron's hidden markers (``insert_variable_chunk_markers`` with
 the regular placement, the path route_prev_01 took):
 
 * every real token keeps its own input -> target pair: ``tokens[j] -> labels[j]`` with the loss
@@ -22,7 +22,8 @@ the regular placement, the path route_prev_01 took):
   markers (``position_ids[:, j]``, i.e. ``j``), a marker takes the position of the real token right
   after it, so distances between real tokens are the same as without markers.
 
-Hiding the markers in attention (C2) and routing by the markers (C3) are separate steps.
+Hiding the markers in attention is ``megatron/core/transformer/marker_attention.py``
+(``--chunk-marker-hide``); routing by the markers is a separate step.
 Not supported with packed sequences / THD, attention masks built in the dataloader, TP > 1,
 CP > 1 or PP > 1 (checked in ``validate_args`` and at the call site).
 """

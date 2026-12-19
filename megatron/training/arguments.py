@@ -1560,7 +1560,29 @@ def validate_args(args, defaults={}):
             "--chunk-marker-interval does not support CUDA graphs (the model input is longer "
             "than --seq-length)"
         )
+    if getattr(args, 'chunk_marker_hide', False) or getattr(args, 'chunk_marker_split_attention', False) \
+            or getattr(args, 'chunk_marker_move_last', False):
+        assert getattr(args, 'chunk_marker_interval', 0), (
+            "--chunk-marker-hide / --chunk-marker-split-attention / --chunk-marker-move-last need "
+            "--chunk-marker-interval"
+        )
+        assert not args.chunk_marker_split_attention or args.chunk_marker_hide, (
+            "--chunk-marker-split-attention needs --chunk-marker-hide"
+        )
+        assert not args.chunk_marker_move_last or args.chunk_marker_split_attention, (
+            "--chunk-marker-move-last needs --chunk-marker-split-attention (the bias path assumes "
+            "the markers in position order)"
+        )
+        if args.chunk_marker_hide:
+            assert args.transformer_impl == 'transformer_engine', (
+                "--chunk-marker-hide needs --transformer-impl transformer_engine"
+            )
+            assert args.attention_dropout == 0.0, "--chunk-marker-hide needs --attention-dropout 0"
     if getattr(args, 'rope_from_position_ids', False):
+        assert getattr(args, 'chunk_marker_interval', 0), (
+            "--rope-from-position-ids is only used with --chunk-marker-interval (the marker hook "
+            "passes one row of position ids, which the fused RoPE kernel needs)"
+        )
         assert args.position_embedding_type == 'rope' or args.use_rotary_position_embeddings, (
             "--rope-from-position-ids needs --position-embedding-type rope"
         )
@@ -3430,6 +3452,22 @@ def _add_data_args(parser):
     group.add_argument('--chunk-marker-token-id', type=int, default=None,
                        help='Token id of the <chunk> marker (an id of the tokenizer vocab, '
                        'e.g. 128002 = <|reserved_special_token_0|> of Llama-3).')
+    group.add_argument('--chunk-marker-hide', action='store_true',
+                       help='Hide the <chunk> markers in self-attention: no position attends to '
+                       'a marker except the marker itself; a marker attends to the real tokens '
+                       'before it and itself (megatron/core/transformer/marker_attention.py). '
+                       'Without --chunk-marker-split-attention this is an additive attention '
+                       'bias (cuDNN post_scale_bias kernel).')
+    group.add_argument('--chunk-marker-split-attention', action='store_true',
+                       help='Compute the hidden-marker attention without a bias: TE causal '
+                       'attention on the real tokens, SDPA for the marker queries. Same values '
+                       'as the bias. Needs --chunk-marker-hide and --transformer-impl '
+                       'transformer_engine.')
+    group.add_argument('--chunk-marker-move-last', action='store_true',
+                       help='Store the markers after the real tokens ([real | markers]) instead '
+                       'of in front of each chunk. Storage only: positions, masks and values are '
+                       'the same; the split attention needs no permutation. Needs '
+                       '--chunk-marker-split-attention.')
     group.add_argument('--no-create-attention-mask-in-dataloader', action='store_false',
                        help='If set, do not create attention_masks in dataloader.',
                        dest='create_attention_mask_in_dataloader')

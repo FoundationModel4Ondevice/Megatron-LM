@@ -51,7 +51,7 @@ from megatron.core.utils import (
 from megatron.training import get_timers
 from megatron.training.datasets.utils import get_dataset_input_length
 from megatron.training.distillation.utils import prepare_cached_logits_batch
-from megatron.training.global_vars import get_run_config
+from megatron.training.global_vars import get_args, get_run_config
 from megatron.training.models.hybrid import HybridModelConfig
 from megatron.training.training import update_seqlen_stats_from_cu_seqlens
 
@@ -209,6 +209,13 @@ def forward_step(
     data_iterator: Iterator | None, model: torch.nn.Module, return_schedule_plan: bool = False
 ) -> tuple[torch.Tensor, Callable]:
     """Run a GPT/Hybrid microbatch and return the masked next-token loss callback."""
+    args = get_args()
+    # <chunk> markers (--chunk-marker-*) are inserted only by pretrain_gpt.forward_step.
+    assert args is None or not (
+        getattr(args, 'chunk_marker_interval', 0)
+        or getattr(args, 'chunk_marker_hide', False)
+        or getattr(args, 'rope_from_position_ids', False)
+    ), "--chunk-marker-* / --rope-from-position-ids are supported only by pretrain_gpt.py"
     cfg = get_run_config()
     timers = get_timers()
     pg_collection = get_attr_wrapped_model(model, "pg_collection", allow_none=False)

@@ -67,6 +67,11 @@ from megatron.core.tensor_parallel.random import (
 from megatron.core.tensor_parallel.utils import divide
 from megatron.core.transformer.custom_layers import batch_invariant_kernels as bi_kernels
 from megatron.core.transformer.enums import AttnMaskType
+from megatron.core.transformer.marker_attention import (
+    get_marker_layout,
+    marker_split_active,
+    marker_split_attention,
+)
 from megatron.core.transformer.mlp import MLP, MLPSubmodules
 from megatron.core.transformer.module import is_first_microbatch_tracked
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -2694,6 +2699,9 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
         self.config = config
         self.te_forward_mask_type = False
         self.qkv_format: str = "sbhd"
+        # Softmax scale of the hidden-marker split path (marker_attention.py): the marker queries
+        # run outside TE and must use TE's scale (TE's default is k_channels ** -0.5).
+        self.marker_softmax_scale = softmax_scale or (k_channels or config.kv_channels) ** -0.5
         # Default to 1 split when batch-invariant mode is enabled, unless explicitly overridden
         self.num_splits: Optional[int] = (
             1 if (num_splits is None and self.config.batch_invariant_mode) else num_splits
@@ -3013,6 +3021,26 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
     ) -> torch.Tensor:
         """Forward."""
         with self._temporary_runtime_context_parallel_group(packed_seq_params):
+            if attention_bias is None and packed_seq_params is None and marker_split_active():
+                # Hidden <chunk> markers without a bias (--chunk-marker-split-attention): real
+                # tokens run TE's causal kernel on [real] rows, the marker queries SDPA.
+                self._check_marker_split_supported(attn_mask_type, attention_mask)
+                return marker_split_attention(
+                    query,
+                    key,
+                    value,
+                    get_marker_layout(),
+                    real_attention=lambda q, k, v: self._forward(
+                        q,
+                        k,
+                        v,
+                        None,
+                        attn_mask_type,
+                        num_splits=num_splits,
+                        bf16_backward=bf16_backward,
+                    ),
+                    scale=self.marker_softmax_scale,
+                )
             return self._forward(
                 query,
                 key,
@@ -3024,6 +3052,30 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
                 num_splits=num_splits,
                 bf16_backward=bf16_backward,
             )
+
+    def _check_marker_split_supported(
+        self, attn_mask_type: AttnMaskType, attention_mask: Optional[Tensor]
+    ) -> None:
+        """Settings the hidden-marker split path supports (Galvatron ``_check_split_supported``):
+        the marker queries are computed outside ``self._forward``, so settings only TE applies
+        would silently differ from the bias path."""
+        flag = "--chunk-marker-split-attention"
+        assert attn_mask_type == AttnMaskType.causal, f"{flag} needs a causal mask, got {attn_mask_type}"
+        assert attention_mask is None, f"{flag} does not support an attention mask"
+        assert self.qkv_format == "sbhd", f"{flag} needs sbhd inputs, got {self.qkv_format}"
+        assert not (self.config.qk_clip or self.config.log_max_attention_logit), (
+            f"{flag} does not support qk_clip / log_max_attention_logit"
+        )
+        assert self.config.window_size is None, f"{flag} does not support sliding window attention"
+        assert self.attention_dropout == 0.0, f"{flag} needs --attention-dropout 0"
+        assert self.config.softmax_type == "vanilla", (
+            f"{flag} needs softmax_type 'vanilla', got {self.config.softmax_type!r}"
+        )
+        assert self.config.attn_logit_softcapping is None, (
+            f"{flag} does not support attn_logit_softcapping"
+        )
+        assert not self.config.multi_latent_attention, f"{flag} does not support MLA"
+        assert get_pg_size(self.cp_group) == 1, f"{flag} needs CP = 1"
 
     def _forward(
         self,

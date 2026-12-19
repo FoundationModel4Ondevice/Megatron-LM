@@ -212,6 +212,9 @@ def get_batch(
     return cp_batch.prepare_module_layouts()
 
 
+_HIDE_BIAS_CACHE: dict = {}
+
+
 def _insert_chunk_markers(
     args, vocab_size, tokens, labels, loss_mask, position_ids, attention_mask, packed_seq_params,
     padding_mask,
@@ -219,7 +222,17 @@ def _insert_chunk_markers(
     """<chunk> markers (megatron/training/chunk_markers.py, --chunk-marker-interval): every row of
     seq_length real tokens becomes seq_length + seq_length / interval positions. Every real token
     keeps its target and loss mask (EOD masking included); marker rows get loss mask 0, so the loss
-    is normalised by the same real-target count as without markers."""
+    is normalised by the same real-target count as without markers.
+
+    Also sets the micro-batch's marker layout (megatron/core/transformer/marker_attention.py,
+    ``get_marker_layout()``: ``is_marker [b, L]`` in storage order, read by attention and by the
+    marker routing). Returns ``extra_block_kwargs`` for the model: the hide bias when
+    --chunk-marker-hide runs without --chunk-marker-split-attention, else None."""
+    from megatron.core.transformer.marker_attention import (
+        marker_hide_bias,
+        regular_marker_layout,
+        set_marker_layout,
+    )
     from megatron.training.chunk_markers import insert_regular_chunk_markers
 
     if packed_seq_params is not None or attention_mask is not None or padding_mask is not None:
@@ -229,19 +242,47 @@ def _insert_chunk_markers(
         raise ValueError(f"--chunk-marker-token-id {marker_id} is outside the vocab ({vocab_size})")
     if position_ids is None:
         position_ids = torch.arange(tokens.shape[1], device=tokens.device).expand_as(tokens)
-    tokens, labels, loss_mask, position_ids, _is_marker = insert_regular_chunk_markers(
-        tokens, labels, loss_mask, position_ids, args.chunk_marker_interval, marker_id
+    num_real = tokens.shape[1]
+    tokens, labels, loss_mask, position_ids, is_marker = insert_regular_chunk_markers(
+        tokens, labels, loss_mask, position_ids, args.chunk_marker_interval, marker_id,
+        move_last=args.chunk_marker_move_last,
     )
-    if not getattr(_insert_chunk_markers, "logged", False):
+    split = args.chunk_marker_hide and args.chunk_marker_split_attention
+    # Same layout for every micro-batch of this shape (regular placement): cached.
+    layout = regular_marker_layout(
+        tokens.shape[0], args.chunk_marker_interval, num_real, tokens.device,
+        move_last=args.chunk_marker_move_last, split=split,
+    )
+    first = not getattr(_insert_chunk_markers, "logged", False)
+    if first:
+        # The cached layout must be the one the insertion produced (checked once: host sync).
+        assert torch.equal(layout.is_marker, is_marker), "marker layout differs from the insertion"
+        if args.chunk_marker_move_last:
+            assert torch.equal(layout.before, position_ids[:, num_real:]), (
+                "markers stored last: real tokens before each marker != its RoPE position"
+            )
+    set_marker_layout(layout)
+    extra_block_kwargs = None
+    if args.chunk_marker_hide and not split:
+        dtype = torch.bfloat16 if args.bf16 else (torch.float16 if args.fp16 else torch.float32)
+        key = (tuple(is_marker.shape), str(is_marker.device), dtype)
+        if key not in _HIDE_BIAS_CACHE:
+            _HIDE_BIAS_CACHE.clear()
+            _HIDE_BIAS_CACHE[key] = marker_hide_bias(is_marker, dtype)
+        extra_block_kwargs = {"attention_bias": _HIDE_BIAS_CACHE[key]}
+    if first:
         _insert_chunk_markers.logged = True
+        mode = "visible" if not args.chunk_marker_hide else (
+            "hidden, split attention" if split else "hidden, attention bias")
         print_rank_0(
             f"[chunk markers] id={marker_id} interval={args.chunk_marker_interval}: "
-            f"model seq {tokens.shape[1]} ({int(_is_marker[0].sum())} markers), "
+            f"model seq {tokens.shape[1]} ({int(is_marker[0].sum())} markers, {mode}, "
+            f"{'stored last' if args.chunk_marker_move_last else 'interleaved'}), "
             f"real targets in this micro-batch {int(loss_mask.sum())}"
         )
     # Every sample has the same marker layout: one row of RoPE positions keeps the [s, 1, 1, d]
     # embedding (and the fused RoPE kernel) under --rope-from-position-ids.
-    return tokens, labels, loss_mask, position_ids[:1].contiguous()
+    return tokens, labels, loss_mask, position_ids[:1].contiguous(), extra_block_kwargs
 
 
 def forward_step(
@@ -342,8 +383,9 @@ def forward_step(
                 )
 
         args = get_args()
+        extra_block_kwargs = None
         if args.chunk_marker_interval > 0 and tokens is not None:
-            tokens, labels, loss_mask, position_ids = _insert_chunk_markers(
+            tokens, labels, loss_mask, position_ids, extra_block_kwargs = _insert_chunk_markers(
                 args, get_attr_wrapped_model(model, "vocab_size"),
                 tokens, labels, loss_mask, position_ids, attention_mask,
                 packed_seq_params, padding_mask,
@@ -364,6 +406,7 @@ def forward_step(
             assert (
                 cfg.model.transformer.overlap_moe_expert_parallel_comm
             ), "overlap_moe_expert_parallel_comm must be enabled to return the schedule plan"
+            assert extra_block_kwargs is None, "the marker hide bias needs the plain forward"
             schedule_plan = model.build_schedule_plan(
                 tokens,
                 position_ids,
@@ -383,6 +426,7 @@ def forward_step(
                 loss_mask=loss_mask,
                 packed_seq_params=packed_seq_params,
                 padding_mask=padding_mask,
+                **({"extra_block_kwargs": extra_block_kwargs} if extra_block_kwargs else {}),
             )
 
     return output_tensor, partial(loss_func, loss_mask, model=model)

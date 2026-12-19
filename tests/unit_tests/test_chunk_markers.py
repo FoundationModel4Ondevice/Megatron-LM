@@ -181,9 +181,21 @@ def test_validate_args(monkeypatch):
         (dict(sft=True), "packed"),
         (dict(reset_position_ids=True), "plain rows"),
         (dict(create_attention_mask_in_dataloader=True), "plain rows"),
+        (dict(chunk_marker_interval=0), "only used with --chunk-marker-interval"),
+        (dict(chunk_marker_interval=0, rope_from_position_ids=False, chunk_marker_hide=True),
+         "need --chunk-marker-interval"),
+        (dict(chunk_marker_split_attention=True), "needs --chunk-marker-hide"),
+        (dict(chunk_marker_hide=True, chunk_marker_move_last=True), "needs --chunk-marker-split"),
+        (dict(chunk_marker_hide=True, transformer_impl='local'), "transformer_engine"),
     ):
         with pytest.raises(AssertionError, match=match):
             validate_args(_marker_args(monkeypatch, **overrides))
+    for hide in (dict(chunk_marker_hide=True),
+                 dict(chunk_marker_hide=True, chunk_marker_split_attention=True),
+                 dict(chunk_marker_hide=True, chunk_marker_split_attention=True,
+                      chunk_marker_move_last=True)):
+        validate_args(_marker_args(monkeypatch, transformer_impl='transformer_engine',
+                                   attention_dropout=0.0, **hide))
 
 
 def test_cli_flags(monkeypatch):
@@ -193,10 +205,13 @@ def test_cli_flags(monkeypatch):
     monkeypatch.setattr(sys, "argv", [
         "t", "--chunk-marker-interval", "16", "--chunk-marker-token-id", str(MARKER),
         "--rope-from-position-ids", "--num-layers", "2", "--hidden-size", "128",
-        "--num-attention-heads", "4",
+        "--num-attention-heads", "4", "--chunk-marker-hide", "--chunk-marker-split-attention",
+        "--chunk-marker-move-last",
     ])
     args = parse_args()
     assert (args.chunk_marker_interval, args.chunk_marker_token_id) == (16, MARKER)
+    assert args.chunk_marker_hide and args.chunk_marker_split_attention
+    assert args.chunk_marker_move_last
     args.params_dtype = torch.float32
     assert core_transformer_config_from_args(args).rope_from_position_ids is True
 
