@@ -194,6 +194,7 @@ else
 fi
 TRAIN_ARGS=("${COMMON_MODEL_ARGS[@]}" "${COMMON_DATA_ARGS[@]}" "${COMMON_TRAIN_ARGS[@]}" "${RUN_ARGS[@]}"
             "${MODEL_ARGS[@]}" "${MOE_ARGS[@]}" "${EXTRA_ARGS[@]}")
+# (routed_tokens 는 활성화 재계산이나 SP 없는 TP>1 에서 배수로 늘어난다. max/mean·0토큰 수는 영향 없음.)
 # 첫 MoE 층(--moe-layer-freq 에서 유도: 1:23 → 2층, 6:18 → 7층)의 전역 expert 부하(max/평균, 0 토큰 expert 수)를 TensorBoard
 #   moe/first_layer_* 와 텍스트 로그에 낸다(결정 18: MuonH 라우터 붕괴 감시). MoE 프리셋에만 붙는다. LOG_EXPERT_LOAD=0 으로 끔.
 [ "${#MOE_ARGS[@]}" -gt 0 ] && [ "${LOG_EXPERT_LOAD:-1}" = 1 ] && TRAIN_ARGS+=(--moe-log-expert-load)
@@ -263,11 +264,15 @@ TRAIN_PID=$!
 #   tools/prune_ckpt.py 는 latest_checkpointed_iteration.txt 보다 오래된 iter 만 지운다(트래커는 저장이 끝난 뒤 갱신되므로
 #   저장 중인 디렉터리는 항상 트래커보다 크다 -> 건드리지 않음). 트래커가 없으면 아무것도 안 지운다.
 PRUNE_PID=""
+# 정리 실패(권한·python3 없음 등)는 학습 종료코드 RC 를 가리면 안 되므로 항상 || true.
+run_prune() { python3 "${PRUNE_SCRIPT:-$HERE/tools/prune_ckpt.py}" "$CKPT_DIR" 2>&1 | tee -a "$LOG" || true; }
 if [ "${PRUNE_CKPT:-1}" = 1 ] && { [ "$SMOKE" = 0 ] || [ "${SMOKE_CKPT:-0}" = 1 ]; }; then
-  ( while sleep "${PRUNE_EVERY:-600}"; do python3 "$HERE/tools/prune_ckpt.py" "$CKPT_DIR" 2>&1 | tee -a "$LOG"; done ) &
+  # 루프는 자기 프로세스 그룹(setsid)에서 돌려 stop_prune 이 sleep·python 자식까지 같이 죽인다.
+  export -f run_prune; export HERE CKPT_DIR LOG PRUNE_SCRIPT
+  setsid bash -c 'while sleep "${PRUNE_EVERY:-600}"; do run_prune; done' &
   PRUNE_PID=$!
 fi
-stop_prune() { [ -n "$PRUNE_PID" ] && kill "$PRUNE_PID" 2>/dev/null || true; }
+stop_prune() { [ -n "$PRUNE_PID" ] && { kill -TERM -- "-$PRUNE_PID" 2>/dev/null || kill "$PRUNE_PID" 2>/dev/null; }; return 0; }
 
 stop_training() {
   kill -TERM "$TRAIN_PID" 2>/dev/null || true
@@ -291,6 +296,6 @@ wait "$TRAIN_PID"
 RC=$?
 set -e
 stop_prune
-[ -n "$PRUNE_PID" ] && python3 "$HERE/tools/prune_ckpt.py" "$CKPT_DIR" 2>&1 | tee -a "$LOG"   # 마지막 한 번 더
+[ -z "$PRUNE_PID" ] || run_prune   # 마지막 한 번 더(실패해도 RC 는 그대로)
 echo "[launch] 학습 종료 rc=$RC" | tee -a "$LOG"
 exit "$RC"
