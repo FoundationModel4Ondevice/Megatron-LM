@@ -1249,6 +1249,22 @@ class TransformerConfig(ModelParallelConfig):
     token total. TensorBoard tags moe/first_layer_{max_over_mean,zero_experts,routed_tokens}.
     Needs pipeline_model_parallel_size == 1."""
 
+    moe_chunk_size: Optional[int] = None
+    """Chunk routing (ChunkTopKRouter): every chunk of this many tokens is routed by the gate
+    logits pooled at the chunk's anchor ``C * c - 1 - moe_chunk_lead`` (strictly before the chunk,
+    so causal). Chunks without an anchor (the first one for lead 0) use only the shared experts:
+    zero routed probs, excluded from aux / z-loss / expert-load statistics. None = token routing.
+    Needs TP = CP = 1, no sequence parallel, dropless, softmax score function, and
+    seq_length % moe_chunk_size == 0."""
+
+    moe_chunk_lead: int = 0
+    """How many tokens before the chunk start the anchor lies: anchor = C * c - 1 - lead.
+    -1 routes each chunk by its own first token (no shared-only chunk). Range [-1, C - 1]."""
+
+    moe_chunk_pooling: Literal['last', 'mean'] = 'last'
+    """Chunk routing pooling: 'last' = gate logits at the anchor; 'mean' = mean of the logits of the
+    C positions ending at the anchor (= logits of the mean hidden state; the gate is linear)."""
+
     moe_expert_capacity_factor: Optional[float] = None
     """moe_expert_capacity_factor (float): The capacity factor for each expert, None means no token
     will be dropped. The default is None."""
@@ -2255,6 +2271,54 @@ class TransformerConfig(ModelParallelConfig):
         if self.batch_invariant_peer_tp_size is None:
             return None
         return math.lcm(self.tensor_model_parallel_size, self.batch_invariant_peer_tp_size)
+
+    def _validate_moe_chunk_routing(self) -> None:
+        """Raise ValueError if moe_chunk_size is set with a feature chunk routing does not support."""
+        if self.moe_chunk_size is None:
+            return
+        chunk_size, lead = self.moe_chunk_size, self.moe_chunk_lead
+        problems = []
+        if self.num_moe_experts is None:
+            problems.append("needs num_moe_experts")
+        if chunk_size < 1:
+            problems.append(f"moe_chunk_size must be >= 1, got {chunk_size}")
+        if not -1 <= lead <= chunk_size - 1:
+            problems.append(f"moe_chunk_lead must be in [-1, {chunk_size - 1}], got {lead}")
+        if self.moe_chunk_pooling not in ('last', 'mean'):
+            problems.append(
+                f"moe_chunk_pooling must be 'last' or 'mean', got {self.moe_chunk_pooling!r}"
+            )
+        if self.tensor_model_parallel_size > 1 or self.sequence_parallel:
+            problems.append("tensor / sequence parallelism is not supported (pools over sequence)")
+        if self.context_parallel_size > 1:
+            problems.append("context parallelism is not supported (pools over the sequence)")
+        if self.moe_router_score_function != 'softmax':
+            problems.append("only moe_router_score_function='softmax' is supported")
+        lb_types = self.moe_router_load_balancing_type
+        lb_types = [lb_types] if isinstance(lb_types, str) else list(lb_types)
+        bad_lb = [
+            t for t in lb_types if t not in ('aux_loss', 'seq_aux_loss', 'global_aux_loss', 'none')
+        ]
+        if bad_lb:
+            problems.append(f"moe_router_load_balancing_type {bad_lb} is not supported (TopK only)")
+        if self.moe_expert_capacity_factor is not None or self.moe_pad_expert_input_to_capacity:
+            problems.append("token dropping / capacity padding is not supported (dropless only)")
+        if self.moe_token_dispatcher_type == 'flex':
+            problems.append("the flex dispatcher (dense top-k indices) is not supported")
+        if self.moe_apply_probs_on_input:
+            problems.append("moe_apply_probs_on_input is not supported (zero probs must zero output)")
+        if self.moe_input_jitter_eps is not None:
+            problems.append("moe_input_jitter_eps is not supported")
+        if self.moe_num_hash_layers > 0:
+            problems.append("hash routing layers are not supported")
+        if self.moe_enable_routing_replay:
+            problems.append("routing replay is not supported")
+        if self.moe_router_force_load_balancing:
+            problems.append("moe_router_force_load_balancing is not supported")
+        if self.mlp_chunks_for_training != 1:
+            problems.append("mlp_chunks_for_training > 1 splits the sequence (anchors break)")
+        if problems:
+            raise ValueError("Chunk routing (moe_chunk_size) config error: " + "; ".join(problems))
 
     def __post_init__(self):
         """Python dataclass method that is used to modify attributes after initialization.
@@ -3561,6 +3625,8 @@ class TransformerConfig(ModelParallelConfig):
                     )
                 if self.moe_router_qb_num_bins <= 1:
                     raise ValueError("moe_router_qb_num_bins must be greater than one.")
+
+        self._validate_moe_chunk_routing()
 
         if self.moe_expert_capacity_factor is not None:
             if self.moe_expert_capacity_factor < 0:

@@ -10,5 +10,17 @@
     "active": 685165824,
     "logged_per_rank": 956484864,
     "ep": 8
+  },
+  "hidden_avg": {
+    "total": 4754951424,
+    "active": 685165824,
+    "logged_per_rank": 956484864,
+    "ep": 8
+  },
+  "next_moe": {
+    "total": 4754951424,
+    "active": 685165824,
+    "logged_per_rank": 956484864,
+    "ep": 8
   }
 }

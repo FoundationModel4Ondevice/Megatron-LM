@@ -65,6 +65,9 @@ def estimate(hidden=1280, layers=24, ffn=4096, heads=16, kv=2, num_experts=0, to
 PRESETS = {
     'dense': dict(),
     'token': dict(num_experts=64, topk=4, moe_ffn=768, shared_ffn=1024, ep=8, moe_layer_freq='[0]*1+[1]*23'),
+    # chunk 라우팅(B2)은 라우터 파라미터를 더하지 않는다: token 과 같은 값
+    'hidden_avg': dict(num_experts=64, topk=4, moe_ffn=768, shared_ffn=1024, ep=8, moe_layer_freq='[0]*1+[1]*23'),
+    'next_moe': dict(num_experts=64, topk=4, moe_ffn=768, shared_ffn=1024, ep=8, moe_layer_freq='[0]*1+[1]*23'),
 }
 
 

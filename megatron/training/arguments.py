@@ -1523,6 +1523,16 @@ def validate_args(args, defaults={}):
         args.moe_ffn_hidden_size = args.ffn_hidden_size
         warn_rank_0("moe_ffn_hidden_size is not set, using ffn_hidden_size for MoE instead.")
 
+    # Chunk routing (ChunkTopKRouter): the rest is checked in TransformerConfig.
+    if getattr(args, 'moe_chunk_size', None) is not None:
+        assert args.num_experts is not None, "--moe-chunk-size needs --num-experts"
+        assert args.moe_chunk_size >= 1 and args.seq_length % args.moe_chunk_size == 0, (
+            f"--moe-chunk-size {args.moe_chunk_size} must divide --seq-length {args.seq_length}"
+        )
+        assert args.tensor_model_parallel_size == 1 and args.context_parallel_size == 1 \
+            and not args.sequence_parallel, "--moe-chunk-size needs TP = CP = 1, no sequence parallel"
+        assert args.moe_expert_capacity_factor is None, "--moe-chunk-size is dropless only"
+
     # Expert parallelism check
     if args.expert_model_parallel_size  > 1:
         assert args.num_experts is not None, "num_experts must be non None to use expert model parallelism"

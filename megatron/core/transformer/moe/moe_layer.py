@@ -319,8 +319,17 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
 
         self.tp_group = pg_collection.tp
 
-        # Initialize router.
-        self.router = self.submodules.router(
+        # Initialize router. moe_chunk_size swaps the stock TopKRouter for chunk routing.
+        router_cls = self.submodules.router
+        if self.config.moe_chunk_size is not None:
+            from megatron.core.transformer.moe.chunk_router import ChunkTopKRouter
+
+            if router_cls is not TopKRouter and router_cls is not ChunkTopKRouter:
+                raise ValueError(
+                    f"moe_chunk_size needs the TopKRouter spec, got {getattr(router_cls, '__name__', router_cls)}"
+                )
+            router_cls = ChunkTopKRouter
+        self.router = router_cls(
             config=self.config,
             pg_collection=pg_collection,
             is_mtp_layer=is_mtp_layer,

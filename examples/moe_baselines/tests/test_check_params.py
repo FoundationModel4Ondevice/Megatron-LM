@@ -23,6 +23,8 @@ def test_reference_values():
     assert exp['dense']['logged_per_rank'] == 683_281_664
     # EP 8 rank 로컬: non_expert + routed/8
     assert exp['token']['logged_per_rank'] == 956_484_864
+    # chunk 라우팅(Hidden-Avg, Next MoE)은 라우터 파라미터를 더하지 않는다
+    assert exp['hidden_avg'] == exp['token'] and exp['next_moe'] == exp['token']
 
 
 def test_json_matches_estimator():
