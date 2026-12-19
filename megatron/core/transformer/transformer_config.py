@@ -694,6 +694,14 @@ class TransformerConfig(ModelParallelConfig):
     apply_rope_fusion: bool = False
     """If True, use fused RoPE kernel."""
 
+    rope_from_position_ids: bool = False
+    """RoPE from the ``position_ids`` passed to the model (``[batch, seq]``) instead of positions
+    0 .. seq_length - 1 (ported from Galvatron-LM). Used by ``<chunk>`` markers
+    (``--chunk-marker-interval``): real tokens keep their marker-free positions and a marker takes the
+    position of the real token after it. With one row of position ids the embedding keeps the
+    usual ``[seq, 1, 1, dim]`` shape (fused RoPE works); with several rows it is
+    ``[seq, batch, 1, dim]`` and needs the unfused kernel. Not supported with packed sequences."""
+
     use_fused_weighted_squared_relu: bool = False
     """If True, uses the fused squared relu kernel: for MoE experts, the per-token
     weighted variant; for the dense MLP, the tanh soft-clamped variant when

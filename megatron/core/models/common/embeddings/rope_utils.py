@@ -314,6 +314,18 @@ def _apply_rotary_pos_emb_thd(
     ).squeeze(1)
 
 
+def rotary_pos_emb_from_position_ids(rotary_pos_emb: Tensor, position_ids: Tensor) -> Tensor:
+    """Pick the rows of a ``[seq, 1, 1, dim]`` RoPE table at ``position_ids`` (``[batch, seq]``).
+
+    Returns ``[seq, batch, 1, dim]``: token ``t`` of sample ``b`` gets ``rotary_pos_emb[position_ids[b, t]]``
+    (``--rope-from-position-ids``; ported from Galvatron-LM). The table must cover every position id.
+    """
+    assert rotary_pos_emb.dim() == 4 and rotary_pos_emb.shape[1] == 1, tuple(rotary_pos_emb.shape)
+    batch, seq = position_ids.shape
+    rows = rotary_pos_emb[:, 0].index_select(0, position_ids.t().reshape(-1).long())
+    return rows.view(seq, batch, 1, rotary_pos_emb.shape[-1])
+
+
 def apply_rotary_pos_emb(
     t: Tensor,
     freqs: Tensor,

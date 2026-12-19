@@ -24,6 +24,7 @@ from megatron.core.models.common.embeddings.rotary_pos_embedding import (
     MultimodalRotaryEmbedding,
     RotaryEmbedding,
 )
+from megatron.core.models.common.embeddings.rope_utils import rotary_pos_emb_from_position_ids
 from megatron.core.models.common.language_module.language_module import LanguageModule
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
@@ -534,6 +535,20 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                     and packed_seq_params.qkv_format == 'thd',
                     cp_group=packed_seq_params.cp_group if packed_seq_params is not None else None,
                 )
+                if self.config.rope_from_position_ids:
+                    # <chunk> markers: RoPE positions from position_ids (a marker shares the
+                    # position of the real token after it), [seq, rows, 1, dim].
+                    if position_ids is None or packed_seq_params is not None:
+                        raise ValueError(
+                            "rope_from_position_ids needs position_ids and no packed sequences"
+                        )
+                    if position_ids.shape[0] > 1 and self.config.apply_rope_fusion:
+                        raise ValueError(
+                            "rope_from_position_ids with several rows of position_ids needs the "
+                            "unfused RoPE kernel (no --apply-rope-fusion); pass one row when every "
+                            "sample has the same positions"
+                        )
+                    rotary_pos_emb = rotary_pos_emb_from_position_ids(rotary_pos_emb, position_ids)
         elif self.position_embedding_type == 'yarn':
             if not InferenceMode.is_active() or not self.config.flash_decode:
                 rotary_seq_len = self.rotary_pos_emb.get_rotary_seq_len(

@@ -18,6 +18,8 @@ suppress_duplicate_logs_off_rank0()
 from functools import partial
 from typing import Optional
 
+import torch
+
 from gpt_builders import gpt_builder
 from megatron.core import mpu
 from megatron.core.context_parallel import ContextParallelBatch, get_batches_on_this_cp_rank
@@ -210,6 +212,38 @@ def get_batch(
     return cp_batch.prepare_module_layouts()
 
 
+def _insert_chunk_markers(
+    args, vocab_size, tokens, labels, loss_mask, position_ids, attention_mask, packed_seq_params,
+    padding_mask,
+):
+    """<chunk> markers (megatron/training/chunk_markers.py, --chunk-marker-interval): every row of
+    seq_length real tokens becomes seq_length + seq_length / interval positions. Every real token
+    keeps its target and loss mask (EOD masking included); marker rows get loss mask 0, so the loss
+    is normalised by the same real-target count as without markers."""
+    from megatron.training.chunk_markers import insert_regular_chunk_markers
+
+    if packed_seq_params is not None or attention_mask is not None or padding_mask is not None:
+        raise ValueError("chunk markers support only plain [batch, seq] batches without masks")
+    marker_id = args.chunk_marker_token_id
+    if not 0 <= marker_id < vocab_size:
+        raise ValueError(f"--chunk-marker-token-id {marker_id} is outside the vocab ({vocab_size})")
+    if position_ids is None:
+        position_ids = torch.arange(tokens.shape[1], device=tokens.device).expand_as(tokens)
+    tokens, labels, loss_mask, position_ids, _is_marker = insert_regular_chunk_markers(
+        tokens, labels, loss_mask, position_ids, args.chunk_marker_interval, marker_id
+    )
+    if not getattr(_insert_chunk_markers, "logged", False):
+        _insert_chunk_markers.logged = True
+        print_rank_0(
+            f"[chunk markers] id={marker_id} interval={args.chunk_marker_interval}: "
+            f"model seq {tokens.shape[1]} ({int(_is_marker[0].sum())} markers), "
+            f"real targets in this micro-batch {int(loss_mask.sum())}"
+        )
+    # Every sample has the same marker layout: one row of RoPE positions keeps the [s, 1, 1, d]
+    # embedding (and the fused RoPE kernel) under --rope-from-position-ids.
+    return tokens, labels, loss_mask, position_ids[:1].contiguous()
+
+
 def forward_step(
     data_iterator,
     model: GPTModel,
@@ -306,6 +340,14 @@ def forward_step(
                     cp_group=dynamic_cp_group,
                     tokens_per_sample=get_dataset_input_length(cfg.data.dataset),
                 )
+
+        args = get_args()
+        if args.chunk_marker_interval > 0 and tokens is not None:
+            tokens, labels, loss_mask, position_ids = _insert_chunk_markers(
+                args, get_attr_wrapped_model(model, "vocab_size"),
+                tokens, labels, loss_mask, position_ids, attention_mask,
+                packed_seq_params, padding_mask,
+            )
 
         from megatron.training.distillation.utils import prepare_cached_logits_batch
 

@@ -1523,6 +1523,51 @@ def validate_args(args, defaults={}):
         args.moe_ffn_hidden_size = args.ffn_hidden_size
         warn_rank_0("moe_ffn_hidden_size is not set, using ffn_hidden_size for MoE instead.")
 
+    # <chunk> markers (megatron/training/chunk_markers.py): the dataset keeps rows of --seq-length
+    # real tokens; forward_step inserts a marker before every --chunk-marker-interval of them, so
+    # the model runs on seq_length + seq_length / interval positions. Token accounting, the
+    # dataset and max_seq_length_per_sample stay at --seq-length (real tokens).
+    if getattr(args, 'chunk_marker_interval', 0):
+        n = args.chunk_marker_interval
+        assert n > 0, f"--chunk-marker-interval must be positive, got {n}"
+        assert args.seq_length is not None and args.seq_length % n == 0, (
+            f"--chunk-marker-interval {n} must divide --seq-length {args.seq_length}"
+        )
+        assert args.chunk_marker_token_id is not None and args.chunk_marker_token_id >= 0, (
+            "--chunk-marker-interval needs --chunk-marker-token-id (an id of the tokenizer vocab)"
+        )
+        assert args.rope_from_position_ids, (
+            "--chunk-marker-interval needs --rope-from-position-ids (real tokens keep their "
+            "marker-free RoPE positions, a marker takes the position of the real token after it)"
+        )
+        assert args.tensor_model_parallel_size == 1 and args.context_parallel_size == 1 \
+            and args.pipeline_model_parallel_size == 1 \
+            and args.virtual_pipeline_model_parallel_size is None and not args.sequence_parallel, (
+            "--chunk-marker-interval needs TP = CP = PP = 1 (no sequence parallel, no virtual "
+            "pipeline): the markers are inserted per rank after the batch is fetched"
+        )
+        assert args.sequence_packing_scheduler is None and not args.use_varlen_dataset \
+            and not args.sft and not getattr(args, 'dataloader_inter_document_masking', False), (
+            "--chunk-marker-interval does not support packed sequences (sequence packing, varlen "
+            "dataset, SFT, inter-document masking)"
+        )
+        assert not args.reset_position_ids and not args.reset_attention_mask \
+            and not args.create_attention_mask_in_dataloader, (
+            "--chunk-marker-interval needs plain rows: no --reset-position-ids / "
+            "--reset-attention-mask, and --no-create-attention-mask-in-dataloader"
+        )
+        assert args.cuda_graph_impl == 'none', (
+            "--chunk-marker-interval does not support CUDA graphs (the model input is longer "
+            "than --seq-length)"
+        )
+    if getattr(args, 'rope_from_position_ids', False):
+        assert args.position_embedding_type == 'rope' or args.use_rotary_position_embeddings, (
+            "--rope-from-position-ids needs --position-embedding-type rope"
+        )
+        assert args.context_parallel_size == 1 and args.sequence_packing_scheduler is None, (
+            "--rope-from-position-ids needs CP = 1 and no packed sequences"
+        )
+
     # Chunk routing (ChunkTopKRouter): the rest is checked in TransformerConfig.
     if getattr(args, 'moe_chunk_size', None) is not None:
         assert args.num_experts is not None, "--moe-chunk-size needs --num-experts"
@@ -3376,6 +3421,15 @@ def _add_data_args(parser):
                        'to individual documents.')
     group.add_argument('--eod-mask-loss', action='store_true',
                        help='Mask loss for the end of document tokens.')
+    group.add_argument('--chunk-marker-interval', type=int, default=0,
+                       help='Insert a <chunk> marker token before every N real tokens of each '
+                       'sample (forward_step; 0 = off). The dataset keeps --seq-length real '
+                       'tokens; the model sees seq_length + seq_length / N positions. Markers '
+                       'are never loss targets (every real token keeps its target and loss '
+                       'mask). Needs --chunk-marker-token-id and --rope-from-position-ids.')
+    group.add_argument('--chunk-marker-token-id', type=int, default=None,
+                       help='Token id of the <chunk> marker (an id of the tokenizer vocab, '
+                       'e.g. 128002 = <|reserved_special_token_0|> of Llama-3).')
     group.add_argument('--no-create-attention-mask-in-dataloader', action='store_false',
                        help='If set, do not create attention_masks in dataloader.',
                        dest='create_attention_mask_in_dataloader')
