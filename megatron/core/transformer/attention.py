@@ -333,6 +333,7 @@ def resolve_absorbed_mla_decode_kernel(config: MLATransformerConfig) -> Tuple[Op
     return "flash_mla", ""
 
 
+@jit_fuser
 def _remove_own_value_component(x: Tensor, v: Tensor) -> Tensor:
     """Project ``x`` onto the orthogonal complement of ``v`` along the last dim.
 

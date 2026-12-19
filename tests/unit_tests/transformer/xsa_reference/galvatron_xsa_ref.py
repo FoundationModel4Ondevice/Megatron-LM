@@ -3,13 +3,17 @@
 Used by test_exclusive_self_attention.py to compare the port in the same process (bitwise), next
 to the stored goldens (which were produced on another node and differ by CPU reduction order).
 ``apply_exclusive_self_attention`` is Galvatron's ``Attention._apply_exclusive_self_attention``
-as a free function of a stub ``self``.
+as a free function of a stub ``self``. ``@jit_fuser`` is kept as in Galvatron (here it resolves to
+this repository's ``megatron.core.jit.jit_fuser``, i.e. torch.compile).
 """
 
 import torch
 from torch import Tensor
 
+from megatron.core.jit import jit_fuser
 
+
+@jit_fuser
 def _remove_own_value_component(x: Tensor, v: Tensor) -> Tensor:
     """Project ``x`` onto the orthogonal complement of ``v`` along the last dim.
 
