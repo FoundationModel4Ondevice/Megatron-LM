@@ -333,6 +333,12 @@ class TransformerConfig(ModelParallelConfig):
     GQA). The output then carries only information attended from other positions. Parameter-free.
     Not supported with inference contexts yet."""
 
+    exclusive_self_attention_recompute: bool = False
+    """Recompute the exclusive self-attention projection in backward instead of storing its fp32
+    intermediates (training only; identical values and gradients, about 0.5 GB less activation
+    memory per layer at 32k tokens x 2048 channels). Ported from Galvatron-LM's
+    MEGATRON_ATTN_GATE_RECOMPUTE environment switch."""
+
     qk_clip: bool = False
     """Whether to clip the query and key weights. Needed for Muon MLA Model training."""
 

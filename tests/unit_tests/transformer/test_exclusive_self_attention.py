@@ -149,3 +149,56 @@ def test_xsa_wiring_in_self_attention():
         assert along.max() < 1e-2 * per_head.norm(dim=-1).mean(), along.max()
     finally:
         Utils.destroy_model_parallel()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU (TE attention)")
+def test_xsa_recompute_same_values_and_grads():
+    """exclusive_self_attention_recompute only changes what is stored, not the numbers."""
+    from megatron.core.models.gpt.gpt_layer_specs import (
+        get_gpt_layer_with_transformer_engine_submodules,
+    )
+    from megatron.core.process_groups_config import ProcessGroupCollection
+    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+    from megatron.core.transformer import TransformerConfig
+    from megatron.core.transformer.attention import SelfAttention
+    from megatron.core.transformer.enums import AttnMaskType
+    from tests.unit_tests.test_utilities import Utils
+
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        model_parallel_cuda_manual_seed(123)
+
+        def build(recompute):
+            cfg = TransformerConfig(
+                num_layers=1, hidden_size=128, num_attention_heads=8, num_query_groups=2,
+                kv_channels=32, normalization="RMSNorm", qk_layernorm=True, add_bias_linear=False,
+                attention_dropout=0.0, hidden_dropout=0.0, bf16=True, params_dtype=torch.bfloat16,
+                use_cpu_initialization=True, exclusive_self_attention=True,
+                exclusive_self_attention_recompute=recompute,
+            )
+            return SelfAttention(
+                cfg,
+                get_gpt_layer_with_transformer_engine_submodules(qk_layernorm=True)
+                .self_attention.submodules,
+                layer_number=1,
+                attn_mask_type=AttnMaskType.causal,
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                    required_pgs=['tp', 'cp', 'dp']
+                ),
+            ).cuda()
+
+        plain, rec = build(False), build(True)
+        rec.load_state_dict(plain.state_dict())
+        x = torch.randn(16, 2, 128, dtype=torch.bfloat16, device="cuda")
+        outs, grads = [], []
+        for m in (plain, rec):
+            xi = x.clone().requires_grad_(True)
+            out, _ = m(xi, attention_mask=None)
+            out.float().square().sum().backward()
+            outs.append(out.detach())
+            grads.append([xi.grad] + [p.grad for p in m.parameters()])
+        torch.testing.assert_close(outs[0], outs[1], rtol=0, atol=0)
+        for a, b in zip(*grads):
+            torch.testing.assert_close(a, b, rtol=0, atol=0)
+    finally:
+        Utils.destroy_model_parallel()

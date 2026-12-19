@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Callable, Optional, Protocol, Tuple, Union
 
 import torch
+import torch.utils.checkpoint
 from torch import Tensor
 
 from megatron.core import tensor_parallel
@@ -1946,7 +1947,24 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                     "(fused/unsplit QKV path); XSA would be silently skipped."
                 )
             nvtx_range_push(suffix="exclusive_self_attention")
-            core_attn_out = self._apply_exclusive_self_attention(core_attn_out, own_value)
+            if (
+                self.config.exclusive_self_attention_recompute
+                and self.training
+                and torch.is_grad_enabled()
+            ):
+                # Recompute in backward from core_attn_out and the value (both already kept by the
+                # attention backward) instead of storing the fp32 intermediates (~0.5 GB per layer
+                # at 32k tokens x 2048). Same values and gradients (Galvatron-LM's
+                # MEGATRON_ATTN_GATE_RECOMPUTE, as a config flag).
+                core_attn_out = torch.utils.checkpoint.checkpoint(
+                    self._apply_exclusive_self_attention,
+                    core_attn_out,
+                    own_value,
+                    use_reentrant=False,
+                    preserve_rng_state=False,
+                )
+            else:
+                core_attn_out = self._apply_exclusive_self_attention(core_attn_out, own_value)
             nvtx_range_pop(suffix="exclusive_self_attention")
 
         # Output gate
