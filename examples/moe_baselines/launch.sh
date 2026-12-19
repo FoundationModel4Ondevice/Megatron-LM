@@ -7,6 +7,7 @@
 #   <preset>  : presets/<preset>.sh (dense | token | ...). 프리셋은 MODEL_ARGS / MOE_ARGS / EXTRA_ARGS(bash 배열)와
 #               PARAM_KEY(expected_params.json 키)를 채우고, 이 파일이 Global Constraints(구조·데이터·배치·스케줄)를 공통으로 붙인다.
 #   --smoke N : 같은 스케줄 그대로 N step 후 종료(--exit-interval N). 런 이름 <run>_smoke, 체크포인트 저장/로드 없음.
+#             SMOKE_CKPT=1 이면 smoke 도 체크포인트 저장·로드(재개 시험용, SAVE_INTERVAL 로 주기 지정).
 #   --local   : srun 없이 지금 셸(컨테이너 안)에서 torchrun 1노드로 띄운다. GPU 개발 잡 smoke 용:
 #                 GPUS=8 research/runs/tools/gtest.sh env SIM_DATA_LIST=<리허설 sim.tsv> bash examples/moe_baselines/launch.sh token --smoke 50 --local
 #   --submit  : 로그인 노드에서 본 런 제출. 자기 자신을 sbatch 로 PARTITION 에 NNODES 노드로 올린다(아래 srun 경로로 실행됨).
@@ -183,6 +184,9 @@ COMMON_TRAIN_ARGS=(
 )
 if [ "$SMOKE" != 0 ]; then
   RUN_ARGS=(--exit-interval "$SMOKE")   # 체크포인트 저장·로드 없음
+  # SMOKE_CKPT=1: 재개 시험용. 본 런과 같은 저장 인자로 <run>_smoke/checkpoints 에 저장·로드한다.
+  [ "${SMOKE_CKPT:-0}" = 1 ] && RUN_ARGS+=(--save "$CKPT_DIR" --load "$CKPT_DIR" --save-interval "$SAVE_INTERVAL"
+                                          --ckpt-format torch_dist --use-checkpoint-opt_param-scheduler)
 else
   RUN_ARGS=(--save "$CKPT_DIR" --load "$CKPT_DIR" --save-interval "$SAVE_INTERVAL" --ckpt-format torch_dist
             --use-checkpoint-opt_param-scheduler)
@@ -242,7 +246,7 @@ if [ "$LOCAL" = 0 ] && [ "${SKIP_ENSURE_SQSH:-0}" != 1 ]; then
     /groups/AI-LMM/users/taehwak.kwon/exp/engram-host-speed/ensure_sqsh.sh 2>&1 | tee -a "$LOG"
   [ "${PIPESTATUS[0]}" = 0 ] || { echo "[ERROR] ensure_sqsh 실패" | tee -a "$LOG"; exit 1; }
 fi
-[ "$SMOKE" = 0 ] && mkdir -p "$CKPT_DIR"
+{ [ "$SMOKE" = 0 ] || [ "${SMOKE_CKPT:-0}" = 1 ]; } && mkdir -p "$CKPT_DIR"
 printf '%s\n' "${CMD[@]}" > "$RUN_DIR/logs/${STAMP}.args.txt"
 cp "$PRESET_FILE" "$RUN_DIR/logs/${STAMP}.preset.sh"
 git -C "$REPO_ROOT" rev-parse HEAD > "$RUN_DIR/logs/${STAMP}.commit" 2>/dev/null || true

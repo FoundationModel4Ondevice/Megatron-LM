@@ -15,6 +15,7 @@
 #   DRY_RUN=1 bash examples/moe_baselines/runs/dense.sbatch                  # 제출 없이 최종 srun/torchrun 명령만 출력
 #
 #   이어 돌리기: 같은 스크립트를 다시 sbatch 하면 research/runs/dense/checkpoints 의 최신 체크포인트에서 이어간다(--load).
+#   재개는 같은 DP 크기(같은 노드 수)에서만: layer-wise torch_dist 체크포인트는 DP rank 마다 담당 행렬이 달라 2노드 -> 4노드 같은 변경은 안 된다.
 #   저장 주기 2000 step(SAVE_INTERVAL 로 바꿈). 런 이름은 RUN_NAME 으로 바꿀 수 있다(sbatch --export=ALL,RUN_NAME=...);
 #   이때 --output 경로는 바뀌지 않으므로 필요하면 sbatch -o 도 같이 준다.
 #   제출 전 조건: 본 sim 데이터(common.sh SIM_DATA_LIST 기본 exp/fwe-simbatch/full/out/sim.tsv)와 모든 .bin/.idx 가 있어야 한다.
