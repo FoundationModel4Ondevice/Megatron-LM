@@ -1,0 +1,65 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+import pytest
+import torch
+
+from megatron.core.transformer.moe.chunk_router import chunk_anchor_positions, pool_anchor_logits
+from tests.unit_tests.transformer.moe.chunk_router_reference import galvatron_chunk_ref as ref
+
+S, B, E = 64, 2, 8
+
+
+def _logits(seed=0):
+    g = torch.Generator().manual_seed(seed)
+    return torch.randn(S, B, E, generator=g)
+
+
+@pytest.mark.parametrize("C", [1, 16])
+@pytest.mark.parametrize("lead", [0, 2])
+@pytest.mark.parametrize("pooling", ["last", "mean"])
+def test_matches_galvatron(C, lead, pooling):
+    x = _logits()
+    anchor = chunk_anchor_positions(S, C, lead, torch.device("cpu"))
+    r_anchor = ref.chunk_anchor_positions(S, C, lead, torch.device("cpu"))
+    assert torch.equal(anchor, r_anchor)
+    pooled, shared_only = pool_anchor_logits(x, C, lead, pooling)
+    assert torch.equal(pooled, ref.pool_anchor_logits(x, r_anchor, C, pooling))
+    assert shared_only.shape == (S, B) and shared_only.dtype == torch.bool
+    assert torch.equal(shared_only[:, 0], r_anchor < 0)
+
+
+def test_anchor_values_and_shared_only():
+    a = chunk_anchor_positions(40, 16, 0, torch.device("cpu"))
+    assert a[0].item() == -1 and a[15].item() == -1 and a[16].item() == 15 and a[32].item() == 31
+    a1 = chunk_anchor_positions(5, 1, 0, torch.device("cpu"))
+    assert a1.tolist() == [-1, 0, 1, 2, 3]
+    _, so = pool_anchor_logits(_logits(), 1, 0, "last")
+    assert so[0].all() and not so[1:].any()  # Next MoE: only token 0 is shared-only
+    _, so = pool_anchor_logits(_logits(), 16, 0, "mean")
+    assert so[:16].all() and not so[16:].any()
+
+
+def test_mean_window_and_last():
+    x = _logits()
+    pooled, _ = pool_anchor_logits(x, 16, 0, "mean")
+    torch.testing.assert_close(pooled[16:32], x[0:16].mean(0, keepdim=True).expand(16, B, E))
+    torch.testing.assert_close(pooled[32:48], x[16:32].mean(0, keepdim=True).expand(16, B, E))
+    last, _ = pool_anchor_logits(x, 16, 0, "last")
+    assert torch.equal(last[16:32], x[15:16].expand(16, B, E))
+    # C=1: route_prev, token t uses token t-1
+    p1, _ = pool_anchor_logits(x, 1, 0, "mean")
+    assert torch.equal(p1[1:], x[:-1])
+
+
+@pytest.mark.parametrize("C,lead", [(1, 0), (16, 0), (16, 3), (4, 1)])
+@pytest.mark.parametrize("pooling", ["last", "mean"])
+def test_causality_no_future_leak(C, lead, pooling):
+    x = _logits(1)
+    base, shared = pool_anchor_logits(x, C, lead, pooling)
+    for t in range(S):
+        if shared[t, 0]:
+            continue  # shared-only rows read position 0 as a placeholder; the router masks them
+        start = (t // C) * C  # >= start of t's own chunk (== t for C=1)
+        y = x.clone()
+        y[start:] += torch.randn_like(y[start:]) * 10
+        out, _ = pool_anchor_logits(y, C, lead, pooling)
+        assert torch.equal(out[t], base[t]), f"leak at t={t} (C={C}, lead={lead}, {pooling})"
