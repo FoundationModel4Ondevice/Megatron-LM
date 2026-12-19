@@ -356,10 +356,14 @@ def test_gpt_model_hidden_markers(model_parallel, mode):
     nt2 = nt.clone()
     nt2[:, rows_real[c * n:]] = (nt2[:, rows_real[c * n:]] + 7) % 999
     out2 = marker_run(nt2)
-    torch.testing.assert_close(out2[:, rows_marker[c]], out[:, rows_marker[c]], rtol=1e-5, atol=1e-5)
+    # split: exact up to 1e-5. bias: TE's fp32 biased attention (TF32 GEMMs) is not row-invariant
+    # to other rows' inputs (up to 3e-4 seen), hence the same 2e-3 as above.
+    torch.testing.assert_close(out2[:, rows_marker[c]], out[:, rows_marker[c]], rtol=0, atol=atol)
     nt3 = nt.clone()
     nt3[:, rows_real[c * n - 1]] = (nt3[:, rows_real[c * n - 1]] + 7) % 999
-    assert (marker_run(nt3)[:, rows_marker[c]] - out[:, rows_marker[c]]).abs().max() > 1e-3
+    moved = (marker_run(nt3)[:, rows_marker[c]] - out[:, rows_marker[c]]).abs().max().item()
+    print(f"{mode}: marker logits move {moved:.2e} when an earlier real token changes")
+    assert moved > 1e-2
     # Visible markers (no hide) do change the real rows: the test is not vacuous.
     if mode == "split":
         cfg.rope_from_position_ids = True
