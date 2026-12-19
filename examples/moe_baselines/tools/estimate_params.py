@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""MoE baseline 파라미터 수 추정 — Galvatron launch_moe.sh 의 추정식(research/runs/tools/est_galvatron.py)을 옮긴 것.
+
+바뀐 점: vocab 64,512 → 128,256(Llama-3.2-1B, tied), 소형 파라미터(norm·QK-norm)는 상수로 둔다.
+  Galvatron 은 64k-vocab dense 로그(601,689,344)에서 역산했다. L24/h1280/q16/kv2 에서 그 값은 68,864
+  (= L*(2H + 2D) + H: 층마다 pre-attn·pre-MLP RMSNorm, q/k layernorm, 마지막 final norm)이다.
+
+Megatron 이 로그에 찍는 값은 "number of parameters on (tensor, gtp_remat, pipeline) model parallel rank"
+(megatron/training/models/dist_utils.py) — rank 로컬 합이라 routed expert 는 EP 샤드(routed/EP)만 들어간다.
+여기서 logged = non_expert + routed // EP 로 계산한다.
+
+사용:
+  python estimate_params.py                      # 프리셋별 값 출력
+  python estimate_params.py --write ../expected_params.json
+"""
+import argparse
+import json
+import sys
+
+V = 128256  # Llama-3.2-1B vocab (128 의 배수라 Megatron 의 vocab padding 없음, TP 1)
+D = 128     # head dim
+SMALL_L24H1280 = 68_864  # Galvatron dense 로그에서 역산한 소형 파라미터(이 구조 전용)
+
+
+def layer_pattern(freq, num_layers):
+    """Megatron --moe-layer-freq 해석: 리스트 식이면 그대로, 정수 N 이면 i % N == 0 인 층이 MoE."""
+    if isinstance(freq, str) and '[' in freq:
+        pattern = eval(freq, {'__builtins__': {}})  # 예: "[0]*1+[1]*23"
+    else:
+        pattern = [1 if i % int(freq) == 0 else 0 for i in range(num_layers)]
+    assert len(pattern) == num_layers, f"moe-layer-freq 패턴 길이 {len(pattern)} != layers {num_layers}"
+    return pattern
+
+
+def estimate(hidden=1280, layers=24, ffn=4096, heads=16, kv=2, num_experts=0, topk=0,
+             moe_ffn=0, shared_ffn=0, ep=1, moe_layer_freq=None, vocab=V):
+    H, L = hidden, layers
+    attn = L * (H * heads * D + 2 * H * kv * D + heads * D * H)
+    emb = vocab * H  # tied: 출력층이 임베딩을 공유
+    if (H, L, heads, kv) == (1280, 24, 16, 2):
+        small = SMALL_L24H1280
+    else:
+        small = L * (2 * H + 2 * D) + H
+    if num_experts == 0:
+        total = attn + emb + small + L * 3 * H * ffn
+        return {'total': total, 'active': total, 'logged_per_rank': total}
+    pattern = layer_pattern(moe_layer_freq, L)
+    Lm = sum(pattern)
+    Ld = L - Lm
+    dense_ffn = Ld * 3 * H * ffn
+    shared = Lm * 3 * H * shared_ffn
+    gates = Lm * num_experts * H
+    expert = 3 * H * moe_ffn
+    routed = Lm * num_experts * expert
+    non_expert = attn + emb + small + dense_ffn + shared + gates
+    assert routed % ep == 0
+    return {
+        'total': non_expert + routed,
+        'active': non_expert + Lm * topk * expert,
+        'logged_per_rank': non_expert + routed // ep,
+    }
+
+
+# 프리셋별 구조(presets/*.sh 와 같은 값). 새 프리셋을 만들면 여기에도 추가하고 --write 로 json 을 다시 만든다.
+PRESETS = {
+    'dense': dict(),
+    'token': dict(num_experts=64, topk=4, moe_ffn=768, shared_ffn=1024, ep=8, moe_layer_freq='[0]*1+[1]*23'),
+}
+
+
+def build_expected():
+    out = {}
+    for name, kw in PRESETS.items():
+        out[name] = {**estimate(**kw), 'ep': kw.get('ep', 1)}
+    return out
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--write', help='expected_params.json 경로')
+    args = ap.parse_args(argv)
+    exp = build_expected()
+    for name, v in exp.items():
+        print(f"{name:8s} total {v['total']:,}  active {v['active']:,}  logged(rank, EP {v['ep']}) {v['logged_per_rank']:,}")
+    if args.write:
+        with open(args.write, 'w') as f:
+            json.dump(exp, f, indent=2)
+            f.write('\n')
+        print(f'wrote {args.write}')
+
+
+if __name__ == '__main__':
+    sys.exit(main())

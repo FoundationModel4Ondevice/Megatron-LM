@@ -1,0 +1,14 @@
+{
+  "dense": {
+    "total": 683281664,
+    "active": 683281664,
+    "logged_per_rank": 683281664,
+    "ep": 1
+  },
+  "token": {
+    "total": 4754951424,
+    "active": 685165824,
+    "logged_per_rank": 956484864,
+    "ep": 8
+  }
+}
