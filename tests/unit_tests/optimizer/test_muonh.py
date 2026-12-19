@@ -154,3 +154,73 @@ def test_muonh_registered_with_adam_for_excluded_params():
     fn = key.predicate.fn
     assert fn(emb) and fn(norm) and fn(router_skip)
     assert not fn(_param(8, 4))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU (TE model + DDP)")
+@pytest.mark.parametrize("router_skip_muon", [False, True])
+def test_factory_routes_params(router_skip_muon):
+    """get_megatron_optimizer(optimizer='muonh') on a small MoE GPT: which parameter goes where."""
+    from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
+    from megatron.core.models.gpt import GPTModel
+    from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_block_spec
+    from megatron.core.optimizer import get_megatron_optimizer
+    from megatron.core.optimizer.muonh import TensorParallelMuonH
+    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+    from megatron.core.transformer import TransformerConfig
+    from tests.unit_tests.test_utilities import Utils
+
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        model_parallel_cuda_manual_seed(123)
+        tcfg = TransformerConfig(
+            num_layers=2, hidden_size=128, ffn_hidden_size=256, num_attention_heads=4,
+            num_query_groups=2, kv_channels=32, normalization="RMSNorm", qk_layernorm=True,
+            add_bias_linear=False, gated_linear_unit=True, bf16=True, params_dtype=torch.bfloat16,
+            num_moe_experts=4, moe_ffn_hidden_size=64, moe_shared_expert_intermediate_size=64,
+            moe_router_topk=2, moe_grouped_gemm=True, moe_layer_freq=[0, 1],
+            moe_token_dispatcher_type="alltoall", moe_router_dtype="fp32",
+            moe_router_skip_muon=router_skip_muon,
+        )
+        model = GPTModel(
+            config=tcfg,
+            transformer_layer_spec=get_gpt_decoder_block_spec(tcfg, use_transformer_engine=True),
+            vocab_size=512,
+            max_sequence_length=32,
+            share_embeddings_and_output_weights=True,
+        ).cuda()
+        model = DistributedDataParallel(tcfg, DistributedDataParallelConfig(), model)
+        opt = get_megatron_optimizer(
+            config=_recipe_config(bf16=True), model_chunks=[model], use_gloo_process_groups=True
+        )
+        muonh_params, other_params = set(), set()
+        for sub in getattr(opt, "chained_optimizers", [opt]):
+            inner = sub.optimizer
+            target = muonh_params if isinstance(inner, TensorParallelMuonH) else other_params
+            for g in inner.param_groups:
+                target.update(id(p) for p in g["params"])
+        # Float16 wrappers optimize fp32 main copies; map them back to model params.
+        names = {}
+        for sub in getattr(opt, "chained_optimizers", [opt]):
+            for model_group, main_group in zip(
+                getattr(sub, "float16_groups", []), getattr(sub, "fp32_from_float16_groups", [])
+            ):
+                for mp, fp in zip(model_group, main_group):
+                    names[id(fp)] = mp
+        where = {}
+        for name, p in model.module.named_parameters():
+            ids = {id(p)} | {k for k, v in names.items() if v is p}
+            where[name] = "muonh" if ids & muonh_params else ("other" if ids & other_params else "-")
+            if name.endswith("linear_qkv.weight"):
+                assert p.hyperball_head_split == (0, 32), name
+        params = dict(model.module.named_parameters())
+        for name, w in where.items():
+            p = params[name]
+            if "router.weight" in name:
+                assert w == ("other" if router_skip_muon else "muonh"), (name, w)
+            elif name.endswith("word_embeddings.weight") or p.dim() != 2:
+                assert w == "other", (name, w)  # embedding (tied output), norms -> Adam
+            else:
+                assert w == "muonh", (name, w)  # attention, MLP, shared and routed experts
+        assert any("experts" in n and w == "muonh" for n, w in where.items())
+    finally:
+        Utils.destroy_model_parallel()
