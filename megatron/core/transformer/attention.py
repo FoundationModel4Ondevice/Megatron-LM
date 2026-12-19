@@ -332,6 +332,21 @@ def resolve_absorbed_mla_decode_kernel(config: MLATransformerConfig) -> Tuple[Op
     return "flash_mla", ""
 
 
+def _remove_own_value_component(x: Tensor, v: Tensor) -> Tensor:
+    """Project ``x`` onto the orthogonal complement of ``v`` along the last dim.
+
+    Used by exclusive self-attention (ported from Galvatron-LM): a token's per-head attention
+    output loses the part that points along the token's own value vector. Computed in fp32 and
+    returned in the dtype of ``x``. ``x`` and ``v`` are [tokens, heads, head_dim]; a zero ``v``
+    leaves ``x`` unchanged.
+    """
+    x_dtype = x.dtype
+    x = x.float()
+    v_unit = torch.nn.functional.normalize(v.float(), dim=-1)
+    x = x - torch.sum(x * v_unit, dim=-1, keepdim=True) * v_unit
+    return x.to(x_dtype)
+
+
 class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
     """Attention layer abstract class.
 
@@ -1606,9 +1621,16 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                     and rotary_pos_emb[1] is not None
                 ),
                 not self.config.flash_decode,
+                # Exclusive self-attention needs the token's own value as a separate tensor.
+                not self.config.exclusive_self_attention,
                 (HAVE_FUSED_QKV_ROPE and not self._has_qk_norm()) or self._can_fuse_qk_norm_rope(),
             ]
         )
+        if self.config.exclusive_self_attention:
+            assert inference_context is None, (
+                "exclusive_self_attention does not support inference contexts yet (the token's "
+                "own value must be taken before the KV-cache update)."
+            )
         # Check if fused_single_qkv_rope is requested but either unavailable or not
         # supported for the current use case.
         if self.attention_type != "cross":
@@ -1635,11 +1657,15 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
             else:
                 query, key, value = qkv_output
             mixed_qkv = qkv_split_arg_list = None
+            # Exclusive self-attention needs each token's own value: take it now, before any
+            # inference-cache adjustment and before core attention consumes ``value``.
+            own_value = value if self.config.exclusive_self_attention else None
         else:
             assert (
                 not self.config.attention_output_gate
             ), "attention_output_gate is not supported for unsplit mixed_qkv tensor."
             mixed_qkv, qkv_split_arg_list = qkv_output
+            own_value = None
         nvtx_range_pop(suffix="qkv")
 
         # ===================================================
@@ -1913,6 +1939,16 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
             core_attn_out = core_attn_out.reshape(core_attn_out.size(0), 1, -1)
         nvtx_range_pop(suffix="core_attention")
 
+        if self.config.exclusive_self_attention:
+            if own_value is None:
+                raise RuntimeError(
+                    "exclusive_self_attention is on but the token's own value was not captured "
+                    "(fused/unsplit QKV path); XSA would be silently skipped."
+                )
+            nvtx_range_push(suffix="exclusive_self_attention")
+            core_attn_out = self._apply_exclusive_self_attention(core_attn_out, own_value)
+            nvtx_range_pop(suffix="exclusive_self_attention")
+
         # Output gate
         if gate is not None:
             nvtx_range_push(suffix="output_gate")
@@ -1920,6 +1956,28 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
             nvtx_range_pop(suffix="output_gate")
 
         return core_attn_out
+
+    def _apply_exclusive_self_attention(self, core_attn_out: Tensor, value: Tensor) -> Tensor:
+        """Remove each token's own-value component from its per-head attention output.
+
+        Args:
+            core_attn_out: Core attention output [sq, b, np * hn] ([t, 1, np * hn] when packed).
+            value: The same tokens' own value tensor [sq, b, ng, hn] ([t, ng, hn] when packed).
+        """
+        hn = self.hidden_size_per_attention_head
+        np = self.num_attention_heads_per_partition
+        ng = self.num_query_groups_per_partition
+        # [sq, b, np * hn] -> [sq * b, np, hn]; [sq, b, ng, hn] -> [sq * b, ng, hn]
+        x = core_attn_out.reshape(-1, np, hn)
+        v = value.reshape(-1, ng, hn)
+        assert x.size(0) == v.size(0), (
+            "exclusive_self_attention: token count mismatch between core attention output "
+            f"{tuple(core_attn_out.shape)} and value {tuple(value.shape)}"
+        )
+        if ng != np:
+            # Repeat each group's value for its query heads: [sq * b, ng, hn] -> [sq * b, np, hn]
+            v = v.repeat_interleave(np // ng, dim=1)
+        return _remove_own_value_component(x, v).reshape(core_attn_out.shape)
 
     def forward_post_core_attn(self, core_attn_out: Tensor) -> tuple[Tensor, Tensor | None]:
         """Apply the attention output projection to a core-attention result."""

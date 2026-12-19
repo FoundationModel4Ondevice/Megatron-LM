@@ -326,6 +326,13 @@ class TransformerConfig(ModelParallelConfig):
     qk_l2_norm: bool = False
     """Whether to apply llama 4-style qk L2 norm."""
 
+    exclusive_self_attention: bool = False
+    """Exclusive self-attention (ported from Galvatron-LM): after core attention, remove from every
+    token's per-head output its component along that token's own value vector,
+    x <- x - (x.v / v.v) v, computed in fp32 (v repeated across the query heads of a group under
+    GQA). The output then carries only information attended from other positions. Parameter-free.
+    Not supported with inference contexts yet."""
+
     qk_clip: bool = False
     """Whether to clip the query and key weights. Needed for Muon MLA Model training."""
 
