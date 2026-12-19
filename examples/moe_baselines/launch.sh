@@ -27,7 +27,8 @@
 #
 #   환경변수 손잡이: RUN_NAME, NNODES, GPUS_PER_NODE, MICRO_BATCH(기본 4), LR(기본 5e-3), OPTIMIZER(기본 muonh | adam), ROUTER_OPT(기본 muonh | adam), ARCH(기본 1: XSA·fan-in),
 #     SEED(기본 1), MASTER_PORT, SIM_DATA_LIST(common.sh), PARAM_WAIT, SRUN_EXTRA, CONTAINER_IMAGE,
-#     PARTITION, SBATCH_EXTRA(--submit 용 sbatch 추가 인자), SKIP_ENSURE_SQSH.
+#     PARTITION, SBATCH_EXTRA(--submit 용 sbatch 추가 인자), SKIP_ENSURE_SQSH,
+#     LOG_EXPERT_LOAD(기본 1), PRUNE_CKPT(기본 1; 최신 2개 + 10000 배수만 유지), PRUNE_EVERY(초, 기본 600).
 # =============================================================================================
 set -euo pipefail
 # sbatch 는 스크립트를 spool 로 복사해 실행하므로 --submit 이 MOE_BASELINES_DIR 로 원래 위치를 넘긴다.
@@ -193,6 +194,9 @@ else
 fi
 TRAIN_ARGS=("${COMMON_MODEL_ARGS[@]}" "${COMMON_DATA_ARGS[@]}" "${COMMON_TRAIN_ARGS[@]}" "${RUN_ARGS[@]}"
             "${MODEL_ARGS[@]}" "${MOE_ARGS[@]}" "${EXTRA_ARGS[@]}")
+# 첫 MoE 층(--moe-layer-freq 에서 유도: 1:23 → 2층, 6:18 → 7층)의 전역 expert 부하(max/평균, 0 토큰 expert 수)를 TensorBoard
+#   moe/first_layer_* 와 텍스트 로그에 낸다(결정 18: MuonH 라우터 붕괴 감시). MoE 프리셋에만 붙는다. LOG_EXPERT_LOAD=0 으로 끔.
+[ "${#MOE_ARGS[@]}" -gt 0 ] && [ "${LOG_EXPERT_LOAD:-1}" = 1 ] && TRAIN_ARGS+=(--moe-log-expert-load)
 
 # ---------------------------------------------------------------------------------------------
 # 4. 실행 명령
@@ -254,12 +258,23 @@ git -C "$REPO_ROOT" rev-parse HEAD > "$RUN_DIR/logs/${STAMP}.commit" 2>/dev/null
 "${CMD[@]}" > >(tee -a "$LOG") 2>&1 &
 TRAIN_PID=$!
 
+# 체크포인트 정리(PRUNE_CKPT=0 으로 끔): 저장 1회 ~45GB x 24회 x 8런이 /groups 를 채우지 않도록 최신 2개 + 10000 배수만 남긴다.
+#   launch.sh 는 잡당 배치 노드에서 한 번만 돌므로 정리 루프도 자연히 프로세스 1개다(학습 rank 와 무관).
+#   tools/prune_ckpt.py 는 latest_checkpointed_iteration.txt 보다 오래된 iter 만 지운다(트래커는 저장이 끝난 뒤 갱신되므로
+#   저장 중인 디렉터리는 항상 트래커보다 크다 -> 건드리지 않음). 트래커가 없으면 아무것도 안 지운다.
+PRUNE_PID=""
+if [ "${PRUNE_CKPT:-1}" = 1 ] && { [ "$SMOKE" = 0 ] || [ "${SMOKE_CKPT:-0}" = 1 ]; }; then
+  ( while sleep "${PRUNE_EVERY:-600}"; do python3 "$HERE/tools/prune_ckpt.py" "$CKPT_DIR" 2>&1 | tee -a "$LOG"; done ) &
+  PRUNE_PID=$!
+fi
+stop_prune() { [ -n "$PRUNE_PID" ] && kill "$PRUNE_PID" 2>/dev/null || true; }
+
 stop_training() {
   kill -TERM "$TRAIN_PID" 2>/dev/null || true
   for _ in $(seq 60); do kill -0 "$TRAIN_PID" 2>/dev/null || return 0; sleep 1; done
   kill -KILL "$TRAIN_PID" 2>/dev/null || true
 }
-trap 'stop_training; exit 130' INT TERM
+trap 'stop_prune; stop_training; exit 130' INT TERM
 
 set +e
 python3 "$HERE/tools/check_params.py" --preset "$PARAM_KEY" --log "$LOG" --wait "$PARAM_WAIT" --pid "$TRAIN_PID" \
@@ -267,6 +282,7 @@ python3 "$HERE/tools/check_params.py" --preset "$PARAM_KEY" --log "$LOG" --wait 
 CHECK_RC=${PIPESTATUS[0]}
 if [ "$CHECK_RC" = 1 ] || { [ "$CHECK_RC" = 2 ] && kill -0 "$TRAIN_PID" 2>/dev/null; }; then
   echo "[param-check] 파라미터 수 검사 실패(rc $CHECK_RC) — 학습을 중단한다" | tee -a "$LOG"
+  stop_prune
   stop_training
   wait "$TRAIN_PID" 2>/dev/null
   exit 3
@@ -274,5 +290,7 @@ fi
 wait "$TRAIN_PID"
 RC=$?
 set -e
+stop_prune
+[ -n "$PRUNE_PID" ] && python3 "$HERE/tools/prune_ckpt.py" "$CKPT_DIR" 2>&1 | tee -a "$LOG"   # 마지막 한 번 더
 echo "[launch] 학습 종료 rc=$RC" | tee -a "$LOG"
 exit "$RC"

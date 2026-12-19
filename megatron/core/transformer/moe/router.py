@@ -19,7 +19,10 @@ from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
 )
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.moe.fused_a2a import HAVE_HYBRIDEP_DENSE_ROUTING
-from megatron.core.transformer.moe.moe_logging import get_moe_metrics_tracker
+from megatron.core.transformer.moe.moe_logging import (
+    get_expert_load_tracker,
+    get_moe_metrics_tracker,
+)
 from megatron.core.transformer.moe.moe_utils import (
     COMPACT_ROUTE_PROBS_FLEX_BACKENDS,
     MoEAuxLossAutoScaler,
@@ -31,7 +34,9 @@ from megatron.core.transformer.moe.moe_utils import (
     compute_routing_scores_for_aux_loss,
     fused_topk_with_aux_loss_scores,
     fused_topk_with_score_function_supports_topk_indices,
+    first_moe_layer_number,
     get_tokens_per_expert_and_token_count,
+    routing_map_to_tokens_per_expert,
     qb_dual_update,
     router_gating_linear,
     sinkhorn,
@@ -179,6 +184,37 @@ class Router(ABC, MegatronModule):
         self.layer_number = layer_number
         if getattr(self, "router_replay", None) is not None:
             self.router_replay.layer_number = layer_number
+
+    def _watches_expert_load(self) -> bool:
+        """Whether this router is the first MoE layer and expert-load logging is on and active."""
+        return (
+            self.config.moe_log_expert_load
+            and self.training
+            and torch.is_grad_enabled()
+            and not self.is_mtp_layer
+            and self.layer_number is not None
+            and self.layer_number
+            == first_moe_layer_number(self.config.moe_layer_freq, self.config.num_layers)
+        )
+
+    def record_expert_load(
+        self,
+        routing_map: Optional[torch.Tensor] = None,
+        padding_mask: Optional[torch.Tensor] = None,
+        local_tokens_per_expert: Optional[torch.Tensor] = None,
+    ) -> None:
+        """Feed the routing result actually dispatched to the expert-load tracker.
+
+        Takes the final routing map (after token dropping) or already-counted ``local_tokens_per_expert``,
+        so any router that produces one (token, chunk, ...) can call it. No-op unless watched.
+        """
+        if not self._watches_expert_load():
+            return
+        if local_tokens_per_expert is None:
+            local_tokens_per_expert = routing_map_to_tokens_per_expert(
+                routing_map, self.config.num_moe_experts, padding_mask
+            )
+        get_expert_load_tracker().record(local_tokens_per_expert, self.tp_dp_cp_group)
 
 
 class TopKRouter(Router):
@@ -1282,6 +1318,7 @@ class TopKRouter(Router):
         probs = self._apply_global_aux_loss(
             probs, scores_for_aux_loss, None, local_tokens_per_expert=aux_tokens_per_expert
         )
+        self.record_expert_load(local_tokens_per_expert=aux_tokens_per_expert)
         return probs, top_indices
 
     def routing(
@@ -1401,6 +1438,8 @@ class TopKRouter(Router):
                 drop_policy=self.config.moe_token_drop_policy,
                 pad_to_capacity=self.config.moe_pad_expert_input_to_capacity,
             )
+
+        self.record_expert_load(routing_map, padding_mask)
 
         # Reuse the unbiased aux-loss routing calculation for due router diagnostics.
         # Hash assignments come from tid2eid, so learned-routing aux losses do not apply.

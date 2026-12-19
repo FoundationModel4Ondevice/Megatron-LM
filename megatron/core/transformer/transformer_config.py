@@ -1243,6 +1243,12 @@ class TransformerConfig(ModelParallelConfig):
     moe_per_layer_logging: bool = False
     """Enable per-layer logging for MoE, currently supports auxiliary loss and z loss."""
 
+    moe_log_expert_load: bool = False
+    """Log the global (all ranks, all micro-batches of the step) tokens-per-expert of the FIRST MoE
+    layer (derived from moe_layer_freq): max/mean load, number of experts with zero tokens, and routed
+    token total. TensorBoard tags moe/first_layer_{max_over_mean,zero_experts,routed_tokens}.
+    Needs pipeline_model_parallel_size == 1."""
+
     moe_expert_capacity_factor: Optional[float] = None
     """moe_expert_capacity_factor (float): The capacity factor for each expert, None means no token
     will be dropped. The default is None."""

@@ -127,7 +127,7 @@ from megatron.core.transformer.cuda_graphs import TECudaGraphHelper
 from megatron.core.transformer.experimental_attention_variant.dsa import DSAIndexerLossLoggingHelper
 from megatron.core.transformer.module import Float16Module
 from megatron.core.transformer.moe import upcycling_utils
-from megatron.core.transformer.moe.moe_logging import get_moe_metrics_tracker
+from megatron.core.transformer.moe.moe_logging import get_expert_load_tracker, get_moe_metrics_tracker
 from megatron.core.transformer.moe.paged_stash import PagedStashRunner
 from megatron.core.transformer.moe.router_trace import get_moe_router_tracer, init_moe_router_tracer
 from megatron.core.transformer.multi_token_prediction import MTPLossLoggingHelper
@@ -3953,6 +3953,10 @@ def training_log(
             total_loss_dict=total_loss_dict,
         )
 
+    # First-MoE-layer global expert load (--moe-log-expert-load); collective, so every rank calls it.
+    if cfg.model.transformer.moe_log_expert_load:
+        moe_log_string += get_expert_load_tracker().report(iteration, writer, wandb_writer)
+
     # Log MTP metrics.
     if cfg.model.transformer.mtp_num_layers is not None:
         mtp_loss_scale = 1 / (num_microbatches or get_num_microbatches())
@@ -5568,6 +5572,7 @@ def train(
             if cfg.logger.log_energy:
                 energy_monitor.resume()
             get_moe_metrics_tracker().clear()
+            get_expert_load_tracker().clear()
 
         # Miscellaneous post-training-step functions (e.g., FT heartbeats, GC).
         # Some of these only happen at specific iterations. Capture updated FLOPs accumulator

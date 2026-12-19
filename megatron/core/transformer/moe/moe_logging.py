@@ -407,3 +407,73 @@ class MoEMetricsTracker:
     def _format(scalars: Dict[str, Union[float, torch.Tensor]]) -> str:
         """Format aggregated metrics as a console log string."""
         return "".join(f" {k}: {v:.2f} |" for k, v in scalars.items())
+
+
+# ---------------------------------------------------------------------------
+# Expert-load tracker: global tokens-per-expert of one watched MoE layer.
+# ---------------------------------------------------------------------------
+class ExpertLoadTracker:
+    """Accumulates per-expert routed-token counts of one layer between two reports.
+
+    Unlike :class:`MoEMetricsTracker` it does not average scalars: ranks add their *local* int64 counts
+    over all micro-batches (no communication), and :meth:`report` does one SUM all-reduce over the
+    ranks that hold different tokens (tp x dp x cp), so max/mean and the zero-token expert count are
+    computed on the global counts. Pipeline parallelism > 1 is not supported (the layer's counts live on
+    one stage).
+    """
+
+    def __init__(self):
+        self._counts: Optional[torch.Tensor] = None
+        self._group = None
+
+    def record(self, tokens_per_expert: torch.Tensor, reduce_group=None) -> None:
+        """Add this rank's local counts [num_experts] (called from the router forward)."""
+        counts = tokens_per_expert.detach().to(torch.int64)
+        if self._counts is None:
+            self._counts = torch.zeros_like(counts)
+        self._counts += counts
+        self._group = reduce_group
+
+    def report(self, iteration: int, writer=None, wandb_writer=None) -> str:
+        """All-reduce, log (TensorBoard/W&B fixed tags) and clear. Returns a compact console string.
+
+        Every rank must call it (collective); returns "" when nothing was recorded.
+        """
+        from megatron.core.transformer.moe.moe_utils import expert_load_stats
+
+        if self._counts is None:
+            return ""
+        counts = self._counts
+        if self._group is not None and torch.distributed.is_initialized():
+            torch.distributed.all_reduce(counts, group=self._group)
+        max_over_mean, num_zero, total = expert_load_stats(counts)
+        self._counts = None
+        scalars = {
+            "moe/first_layer_max_over_mean": max_over_mean,
+            "moe/first_layer_zero_experts": num_zero,
+            "moe/first_layer_routed_tokens": total,
+        }
+        for name, value in scalars.items():
+            if writer is not None:
+                writer.add_scalar(name, value, iteration)
+            if wandb_writer is not None:
+                wandb_writer.log({name: value}, iteration)
+        return (
+            f" first-moe-layer max/mean: {max_over_mean:.3f} | zero-token experts: {num_zero} |"
+            f" routed: {total} |"
+        )
+
+    def clear(self) -> None:
+        """Drop accumulated counts."""
+        self._counts = None
+
+
+_EXPERT_LOAD_TRACKER: Optional[ExpertLoadTracker] = None
+
+
+def get_expert_load_tracker() -> ExpertLoadTracker:
+    """Return the global expert-load tracker, creating it lazily."""
+    global _EXPERT_LOAD_TRACKER
+    if _EXPERT_LOAD_TRACKER is None:
+        _EXPERT_LOAD_TRACKER = ExpertLoadTracker()
+    return _EXPERT_LOAD_TRACKER

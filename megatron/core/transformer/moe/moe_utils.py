@@ -308,6 +308,58 @@ def get_capacity(
     return capacity
 
 
+def first_moe_layer_number(moe_layer_freq, num_layers: int) -> Optional[int]:
+    """1-based number of the first MoE layer, derived from ``--moe-layer-freq``.
+
+    ``moe_layer_freq`` is None (every layer), an int N (layer i is MoE iff i % N == 0, 0-based) or a
+    0/1 list of length ``num_layers``. Returns None if no layer is MoE.
+    """
+    if moe_layer_freq is None:
+        return 1 if num_layers > 0 else None
+    if isinstance(moe_layer_freq, int):
+        return 1 if (num_layers > 0 and moe_layer_freq > 0) else None  # i = 0 is always MoE
+    for i, flag in enumerate(moe_layer_freq):
+        if flag:
+            return i + 1
+    return None
+
+
+def routing_map_to_tokens_per_expert(
+    routing_map: torch.Tensor, num_experts: int, padding_mask: Optional[torch.Tensor] = None
+) -> torch.Tensor:
+    """Per-expert routed-token counts [num_experts] (int64) of a router's output.
+
+    ``routing_map`` is either the bool/int mask ``[num_tokens, num_experts]`` or the dense top-k
+    indices ``[num_tokens, topk]`` of the flex dispatchers (-1 = invalid route). ``padding_mask``
+    (flattened ``[num_tokens]``, True = padding) removes padded rows. No host sync.
+    """
+    valid_rows = None if padding_mask is None else ~padding_mask.reshape(-1).bool()
+    if routing_map.dtype == torch.bool or routing_map.shape[-1] == num_experts:
+        mask = routing_map.bool()
+        if valid_rows is not None:
+            mask = mask & valid_rows.unsqueeze(-1)
+        return mask.sum(dim=0, dtype=torch.int64)
+    idx = routing_map.reshape(-1).to(torch.long)
+    weight = (idx >= 0).to(torch.int64)
+    if valid_rows is not None:
+        weight = weight * valid_rows.unsqueeze(-1).expand(-1, routing_map.shape[-1]).reshape(-1)
+    counts = torch.zeros(num_experts, dtype=torch.int64, device=routing_map.device)
+    return counts.scatter_add_(0, idx.clamp_min(0), weight)
+
+
+def expert_load_stats(tokens_per_expert: torch.Tensor):
+    """(max_over_mean, num_zero_experts, total_routed) of GLOBAL per-expert counts [num_experts].
+
+    max_over_mean = max_e n_e / (sum_e n_e / E); 1.0 is perfect balance. Returns floats/ints (one host sync).
+    """
+    counts = tokens_per_expert.reshape(-1).to(torch.int64)
+    total = int(counts.sum().item())
+    num_zero = int((counts == 0).sum().item())
+    mean = total / counts.numel()
+    max_over_mean = float(counts.max().item()) / mean if total > 0 else 0.0
+    return max_over_mean, num_zero, total
+
+
 def get_tokens_per_expert_and_token_count(
     routing_map: Optional[torch.Tensor],
     reduce_group: Union[torch.distributed.ProcessGroup, Tuple[torch.distributed.ProcessGroup, ...]],
