@@ -24,7 +24,7 @@
 #   파라미터 검사: 학습 로그의 "number of parameters on (...) model parallel rank (...): N" 을 expected_params.json 의
 #     logged_per_rank(EP 샤드 기준)와 비교해 0.1% 넘게 다르면 학습을 죽이고 exit 3. 줄이 PARAM_WAIT 초(기본 3600) 안에 안 나와도 죽인다.
 #
-#   환경변수 손잡이: RUN_NAME, NNODES, GPUS_PER_NODE, MICRO_BATCH(기본 4), LR(기본 5e-3), OPTIMIZER(기본 adam, A3 에서 muonh),
+#   환경변수 손잡이: RUN_NAME, NNODES, GPUS_PER_NODE, MICRO_BATCH(기본 4), LR(기본 5e-3), OPTIMIZER(기본 muonh | adam), ROUTER_OPT(기본 muonh | adam), ARCH(기본 1: XSA·fan-in),
 #     SEED(기본 1), MASTER_PORT, SIM_DATA_LIST(common.sh), PARAM_WAIT, SRUN_EXTRA, CONTAINER_IMAGE,
 #     PARTITION, SBATCH_EXTRA(--submit 용 sbatch 추가 인자), SKIP_ENSURE_SQSH.
 # =============================================================================================
@@ -73,7 +73,7 @@ WORLD=$(( NNODES * GPUS_PER_NODE ))
 MICRO_BATCH=${MICRO_BATCH:-4}
 TRAIN_ITERS=47684          # 100B 토큰 = 47,684 step x 256 x 8192 (스케줄은 전체 길이 기준, smoke 도 같음)
 WARMUP_ITERS=2000
-LR=${LR:-5e-3}             # 레시피(route_prev_01) 값. MuonH 기준이며 A3 에서 옵티마이저와 함께 확정된다.
+LR=${LR:-5e-3}             # 레시피(route_prev_01) 값: MuonH 상대 step(Adam 쪽은 같은 수를 절대 lr 로 받는다).
 MIN_LR=${MIN_LR:-$(python3 -c "print('%g' % (float('${LR}') / 10))")}
 SEED=${SEED:-1}
 SAVE_INTERVAL=${SAVE_INTERVAL:-2000}   # 2노드(16 GPU) 기준 약 2.6h 마다(4노드 ~31h 런 추정의 2배)
@@ -112,17 +112,31 @@ if [ "$SUBMIT" = 1 ]; then
 fi
 
 # ---------------------------------------------------------------------------------------------
-# 2. 옵티마이저 — [A3 HOOK] MuonH 는 Galvatron 에서 옮긴 뒤 여기에 case 를 추가한다.
-#    레시피: --optimizer muonh --lr 5e-3 --muon-coefficient-type simple --muon-num-ns-steps 8, adam-eps 1e-10(임베딩·norm),
-#    라우터 gate 는 Adam(--moe-router-skip-muon, MoE 프리셋만), layer-wise 분산 옵티마이저 + torch_dist.
+# 2. 옵티마이저 — route_prev_01 레시피(Galvatron 261010_chunk_moe/run1.sh + 261024_route_prev/common.sh):
+#    MuonH lr 5e-3, --muon-coefficient-type simple --muon-num-ns-steps 8, momentum 0.95 Nesterov(muonh 기본),
+#    linear_qkv 는 head 마다 hyperball. 임베딩·norm 은 같은 lr 의 Adam(eps 1e-10, beta2 0.95, wd 0.1; 1D 는 wd 0).
+#    MuonH 행렬엔 weight decay 가 적용되지 않는다(고정 반지름이 대신함).
+#    --use-distributed-optimizer = layer-wise 분산(행렬마다 담당 rank 가 NS·상태, 갱신 후 all-gather), 체크포인트 torch_dist.
+#    라우터 gate: route_prev_01 은 SKIP_MUON=0 → MuonH(결정 18 "라우터도 MuonH"). ROUTER_OPT=adam 이면
+#    --moe-router-skip-muon 으로 임베딩·norm 과 같은 Adam(결정 18 의 대체안: 부하 쏠림이 지속되면 모든 런을 같이 바꾼다).
+#    OPTIMIZER=adam 은 A2 비교용으로 남긴다(eps 1e-8).
 # ---------------------------------------------------------------------------------------------
-OPTIMIZER=${OPTIMIZER:-adam}
+OPTIMIZER=${OPTIMIZER:-muonh}
+ROUTER_OPT=${ROUTER_OPT:-muonh}
 case "$OPTIMIZER" in
-  adam) OPT_ARGS=(--optimizer adam --adam-eps 1e-8 --use-distributed-optimizer --overlap-param-gather) ;;
-  *) echo "[ERROR] OPTIMIZER=$OPTIMIZER 는 아직 없다(A3 에서 muonh 추가 예정)" >&2; exit 1 ;;
+  muonh) OPT_ARGS=(--optimizer muonh --muon-coefficient-type simple --muon-num-ns-steps 8 --adam-eps 1e-10
+                   --use-distributed-optimizer) ;;
+  adam)  OPT_ARGS=(--optimizer adam --adam-eps 1e-8 --use-distributed-optimizer --overlap-param-gather) ;;
+  *) echo "[ERROR] OPTIMIZER=$OPTIMIZER 지원 안 함(muonh|adam)" >&2; exit 1 ;;
 esac
-# [A3 HOOK] 구조 기능: --exclusive-self-attention(XSA), --init-method-fan-in 을 옮긴 뒤 여기에 넣는다.
-ARCH_HOOK_ARGS=()
+case "$ROUTER_OPT" in
+  muonh) ;;
+  adam) [ "${#MOE_ARGS[@]}" -gt 0 ] && OPT_ARGS+=(--moe-router-skip-muon) ;;
+  *) echo "[ERROR] ROUTER_OPT=$ROUTER_OPT 지원 안 함(muonh|adam)" >&2; exit 1 ;;
+esac
+# 구조 기능(route_prev_01): XSA, fan-in init(행렬 N(0,1/fan_in), 임베딩은 --init-method-std 0.02). ARCH=0 이면 끈다.
+#   XSA 는 backward 에서 재계산(값·grad 동일). 안 하면 fp32 중간값 ~12GB 로 dense micro 4 가 첫 step 에 OOM(12-19 smoke).
+if [ "${ARCH:-1}" = 1 ]; then ARCH_HOOK_ARGS=(--exclusive-self-attention --exclusive-self-attention-recompute --init-method-fan-in); else ARCH_HOOK_ARGS=(); fi
 
 # ---------------------------------------------------------------------------------------------
 # 3. Megatron 인자 (Galvatron 261010_chunk_moe/run1.sh + launch_moe.sh 와 같은 값, upstream 이름)
@@ -198,7 +212,7 @@ cat <<EOF
 ================================================================================
  run      : $RUN_NAME (preset $PRESET$([ "$SMOKE" != 0 ] && echo ", smoke $SMOKE step" || true))  mode $([ "$LOCAL" = 1 ] && echo local || echo srun)
  scale    : ${NNODES} node x ${GPUS_PER_NODE} GPU = DP ${WORLD}, micro ${MICRO_BATCH}, grad-acc ${GRAD_ACC}, global ${GBS} x ${SEQ}
- schedule : ${TRAIN_ITERS} iters, warmup ${WARMUP_ITERS}, cosine ${LR} -> ${MIN_LR}, optimizer ${OPTIMIZER}
+ schedule : ${TRAIN_ITERS} iters, warmup ${WARMUP_ITERS}, cosine ${LR} -> ${MIN_LR}, optimizer ${OPTIMIZER} (router ${ROUTER_OPT}), arch ${ARCH_HOOK_ARGS[*]:-off}
  data     : ${SIM_DATA_LIST}
  expected : $(python3 -c "import json;print(f\"{json.load(open('$HERE/expected_params.json'))['$PARAM_KEY']['logged_per_rank']:,}\")") params/rank (key $PARAM_KEY)
  log      : ${LOG}

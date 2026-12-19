@@ -20,7 +20,7 @@
 #   제출 전 조건: 본 sim 데이터(common.sh SIM_DATA_LIST 기본 exp/fwe-simbatch/full/out/sim.tsv)와 모든 .bin/.idx 가 있어야 한다.
 #     없으면 launch.sh 가 노드에서 바로 [ERROR] 로 끝낸다(--submit 은 제출 전에 막음).
 #   주의: Slurm 은 --output 폴더를 만들지 않는다 — research/runs/<run>/logs 가 있어야 한다(dense·token 은 만들어 둠).
-#   옵티마이저는 아직 adam 자리표시(A3 에서 MuonH 로 바뀜) — A3 전에는 본 런을 제출하지 말 것.
+#   옵티마이저·구조는 route_prev_01 레시피(MuonH lr 5e-3, XSA, fan-in init) — launch.sh 2절.
 # =============================================================================================
 set -euo pipefail
 REPO=/groups/AI-LMM/users/taehwak.kwon/research/Megatron-LM
