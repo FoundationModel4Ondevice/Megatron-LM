@@ -199,3 +199,50 @@ def test_cli_flags(monkeypatch):
     assert (args.chunk_marker_interval, args.chunk_marker_token_id) == (16, MARKER)
     args.params_dtype = torch.float32
     assert core_transformer_config_from_args(args).rope_from_position_ids is True
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU (TE model)")
+def test_gpt_model_rope_from_position_ids():
+    """GPTModel wiring: with position_ids = 0..L-1 the flag changes nothing; with the marker
+    positions it changes the output (both with fused and unfused RoPE)."""
+    from megatron.core.models.gpt import GPTModel
+    from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
+    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+    from megatron.core.transformer.transformer_config import TransformerConfig
+    from tests.unit_tests.test_utilities import Utils
+
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        b, s, n = 2, 64, 16
+        t, l, m, p = _batch(b=b, s=s)
+        t = t % 1000
+        nt, _, _, npos, _ = insert_regular_chunk_markers(t, l, m, p, n, 999)
+        length = nt.shape[1]
+        nt = nt.cuda()
+        model_parallel_cuda_manual_seed(123)
+        cfg = TransformerConfig(
+            num_layers=2, hidden_size=128, num_attention_heads=4, use_cpu_initialization=True,
+            bf16=False, params_dtype=torch.float32, hidden_dropout=0.0, attention_dropout=0.0,
+        )
+        model = GPTModel(
+            config=cfg, transformer_layer_spec=get_gpt_layer_with_transformer_engine_spec(),
+            vocab_size=1024, max_sequence_length=length, position_embedding_type="rope",
+        ).cuda().eval()
+        ar = torch.arange(length, device="cuda")[None]
+        outs = {}
+        with torch.no_grad():
+            for fusion in (True, False):
+                for flag in (False, True):
+                    # one model (same weights); the flags are read from its config at forward
+                    cfg.apply_rope_fusion, cfg.rope_from_position_ids = fusion, flag
+                    outs[fusion, flag, "arange"] = model(nt, ar, None)
+                    if flag:
+                        outs[fusion, flag, "marker"] = model(nt, npos[:1].cuda(), None)
+                base = outs[fusion, False, "arange"]
+                torch.testing.assert_close(outs[fusion, True, "arange"], base)
+                assert (outs[fusion, True, "marker"] - base).abs().max() > 1e-3
+        torch.testing.assert_close(
+            outs[True, True, "marker"], outs[False, True, "marker"], rtol=1e-4, atol=1e-4
+        )
+    finally:
+        Utils.destroy_model_parallel()
