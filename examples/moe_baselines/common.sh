@@ -8,10 +8,21 @@ TOKENIZER_DIR=${TOKENIZER_DIR:-/groups/AI-LMM/users/taehwak.kwon/data/tokenizers
 # --data-args-path: 파일 내용을 공백 기준으로 분리해 "가중치 경로 가중치 경로 ..." 로 읽는다(sim.tsv 형식과 일치).
 # --split 100,0,0: sim 은 .bin 하나가 문서 수 개(번들)뿐이라 문서 단위 분할이 불가능(1% = 0문서 → 인덱스 빌드 무한루프).
 #   그래서 전부 학습에 쓰고, 학습 프리셋은 --eval-iters 0 으로 검증을 끈다.
-DATA_ARGS="--data-args-path ${SIM_DATA_LIST} --split 100,0,0"
+# --data-cache-path: 데이터셋 인덱스 캐시(저장소 밖).
+DATA_CACHE=${DATA_CACHE:-/groups/AI-LMM/users/taehwak.kwon/research/runs/cache}
+DATA_ARGS="--data-args-path ${SIM_DATA_LIST} --split 100,0,0 --data-cache-path ${DATA_CACHE}"
 TOKENIZER_ARGS="--tokenizer-type HuggingFaceTokenizer --tokenizer-model ${TOKENIZER_DIR}"
+
+# 런타임 전제 두 가지:
+#  1) 컨테이너에 transformers 가 없어 research/runs/pylibs 에 따로 설치했다
+#     (pip install --no-deps --target pylibs transformers "huggingface-hub>=2.4,<3" "tokenizers>=0.23.1,<0.24" safetensors).
+#     그 경로를 PYTHONPATH 에 넣는다(PYLIBS 로 덮어쓸 수 있음).
+#  2) 학습/검사 전에 `make -C megatron/core/datasets` 로 helpers_cpp 를 한 번 빌드해야 한다(공유 FS, gitignore).
+REPO_ROOT=${REPO_ROOT:-/groups/AI-LMM/users/taehwak.kwon/research/Megatron-LM}
+PYLIBS=${PYLIBS:-/groups/AI-LMM/users/taehwak.kwon/research/runs/pylibs}
+PYTHONPATH=${REPO_ROOT}:${PYLIBS}${PYTHONPATH:+:${PYTHONPATH}}
 
 SEQ=8192
 GBS=256   # 256 x 8192 = 2M 토큰/step. MBS 는 프리셋에서 정한다.
 
-export DATA_ARGS TOKENIZER_ARGS SEQ GBS SIM_DATA_LIST TOKENIZER_DIR
+export PYTHONPATH REPO_ROOT PYLIBS DATA_CACHE DATA_ARGS TOKENIZER_ARGS SEQ GBS SIM_DATA_LIST TOKENIZER_DIR
