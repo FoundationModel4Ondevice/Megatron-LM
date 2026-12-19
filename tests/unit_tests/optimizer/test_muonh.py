@@ -224,3 +224,77 @@ def test_factory_routes_params(router_skip_muon):
         assert any("experts" in n and w == "muonh" for n, w in where.items())
     finally:
         Utils.destroy_model_parallel()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU (TE model + DDP)")
+def test_layer_wise_bf16_path_keeps_per_head_hyperball():
+    """On the path the runs use (bf16, --use-distributed-optimizer -> layer-wise), the tensor MuonH
+    actually steps for linear_qkv must still carry the per-head tag: one radius per head."""
+    from megatron.core.models.gpt import GPTModel
+    from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_block_spec
+    from megatron.core.distributed import DistributedDataParallelConfig
+    from megatron.core.optimizer import get_megatron_optimizer
+    from megatron.core.optimizer.muonh import TensorParallelMuonH
+    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+    from megatron.core.transformer import TransformerConfig
+    from megatron.training.training import wrap_model_chunks_with_ddp
+    from tests.unit_tests.test_utilities import Utils
+
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        model_parallel_cuda_manual_seed(123)
+        tcfg = TransformerConfig(
+            num_layers=2, hidden_size=128, ffn_hidden_size=256, num_attention_heads=4,
+            num_query_groups=2, kv_channels=32, normalization="RMSNorm", qk_layernorm=True,
+            add_bias_linear=False, gated_linear_unit=True, bf16=True, params_dtype=torch.bfloat16,
+            num_moe_experts=4, moe_ffn_hidden_size=64, moe_shared_expert_intermediate_size=64,
+            moe_router_topk=2, moe_grouped_gemm=True, moe_layer_freq=[0, 1],
+            moe_token_dispatcher_type="alltoall", moe_router_dtype="fp32",
+            exclusive_self_attention=True,
+        )
+        model = GPTModel(
+            config=tcfg,
+            transformer_layer_spec=get_gpt_decoder_block_spec(tcfg, use_transformer_engine=True),
+            vocab_size=512,
+            max_sequence_length=32,
+            share_embeddings_and_output_weights=True,
+        ).cuda()
+        (ddp_model,) = wrap_model_chunks_with_ddp(
+            [model], tcfg, DistributedDataParallelConfig(use_distributed_optimizer=True),
+            use_layer_wise_distributed_optimizer=True,
+        )
+        opt = get_megatron_optimizer(
+            config=_recipe_config(bf16=True, use_distributed_optimizer=True),
+            model_chunks=[ddp_model],
+            use_gloo_process_groups=True,
+        )
+        tokens = torch.randint(0, 512, (2, 32), device="cuda")
+        pos = torch.arange(32, device="cuda").unsqueeze(0).expand(2, -1)
+        out = ddp_model(tokens, pos, None, labels=tokens)
+        out.float().mean().backward()
+        ddp_model.finish_grad_sync()
+        opt.step()
+
+        def walk(o):
+            for sub in getattr(o, "chained_optimizers", None) or [o]:
+                inner = getattr(sub, "optimizer", sub)
+                if inner is sub:
+                    yield inner
+                else:
+                    yield from walk(inner)
+
+        muonhs = [o for o in walk(opt) if isinstance(o, TensorParallelMuonH)]
+        assert muonhs, [type(o).__name__ for o in walk(opt)]
+        qkv_rows = (4 + 2 * 2) * 32
+        found = 0
+        for m in muonhs:
+            for g in m.param_groups:
+                for t in g["params"]:
+                    if tuple(t.shape) == (qkv_rows, 128):
+                        found += 1
+                        assert getattr(t, "hyperball_head_split", None) == (0, 32)
+                        r = m.get_hyperball_radius(t)
+                        assert r is not None and r.numel() == qkv_rows // 32, r
+        assert found == 2, found  # both layers' linear_qkv
+    finally:
+        Utils.destroy_model_parallel()

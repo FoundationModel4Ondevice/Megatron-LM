@@ -65,6 +65,10 @@ _MODEL_PARALLEL_ATTRIBUTE_DEFAULTS = {
     "expert_tp": False,
     "is_qkv": False,
     "qkv_split_shapes": None,
+    # MuonH tags (see megatron/core/optimizer/muonh.py; ported from Galvatron-LM). Listed here so
+    # they survive the fp32 main-param copies the optimizer wrappers make
+    # (copy_tensor_model_parallel_attributes).
+    "hyperball_head_split": None,
     "tensor_model_parallel": False,
     "partition_dim": -1,
     "partition_stride": 1,
