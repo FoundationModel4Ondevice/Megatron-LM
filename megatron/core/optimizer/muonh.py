@@ -259,11 +259,16 @@ class TensorParallelMuonH(TensorParallelMuon):
             self._hyperball_radius[p] = radius
             if not self._logged_radius_init:
                 self._logged_radius_init = True
+                params = [q for g in self.param_groups for q in g["params"]]
+                n_heads = sum(self._head_split(q) is not None for q in params)
+                # WARNING, not INFO: training runs filter INFO, and this one line is the evidence
+                # in the log that MuonH (and its per-head split) is active.
                 log_single_rank(
                     logger,
-                    logging.INFO,
-                    "MuonH: hyperball radii initialized from the current weights "
-                    "(R = ||W||_F per matrix, per head for tagged attention weights).",
+                    logging.WARNING,
+                    f"MuonH active: hyperball radii initialized from the current weights "
+                    f"(R = ||W||_F per matrix, per head for tagged attention weights); this "
+                    f"optimizer holds {len(params)} matrices, {n_heads} split per head.",
                 )
         return radius
 
