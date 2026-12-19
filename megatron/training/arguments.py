@@ -1661,6 +1661,17 @@ def validate_args(args, defaults={}):
     if args.apply_query_key_layer_scaling:
         args.attention_softmax_in_fp32 = True
 
+    if getattr(args, 'init_method_fan_in', False):
+        assert not args.init_method_xavier_uniform, (
+            "--init-method-fan-in and --init-method-xavier-uniform are mutually exclusive."
+        )
+        if args.tensor_model_parallel_size > 1:
+            warn_rank_0(
+                "--init-method-fan-in with tensor-model-parallel-size > 1: row-parallel weights "
+                "(linear_proj, linear_fc2) are initialized shard by shard, so their std is "
+                "sqrt(TP) too large. Use TP=1 for an exact fan-in init."
+            )
+
     if args.optimizer not in ('sgd', 'adam'):
         assert not args.use_torch_fsdp2, "Emerging optimizer does not support Torch-FSDP2 for now."
         if args.use_megatron_fsdp:
@@ -2962,6 +2973,13 @@ def _add_initialization_args(parser):
 
     group.add_argument('--init-method-xavier-uniform', action='store_true',
                        help='Enable Xavier uniform parameter initialization')
+    group.add_argument('--init-method-fan-in', action='store_true',
+                       help='Initialize every attention/MLP weight matrix from N(0, 1/fan_in) '
+                       'with no depth scaling of the output projections (the standard '
+                       'parameterization used by Hyperball, arXiv:2606.16899; ported from '
+                       'Galvatron-LM). Embeddings keep N(0, --init-method-std) (or '
+                       '--embedding-init-method-std). With tensor parallelism > 1, row-parallel '
+                       'shards see only their slice of fan_in.')
 
     return parser
 

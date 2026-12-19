@@ -465,6 +465,17 @@ def core_transformer_config_from_args(args, config_class=None):
     if args.init_method_xavier_uniform:
         kw_args['init_method'] = torch.nn.init.xavier_uniform_
         kw_args['scaled_init_method'] = torch.nn.init.xavier_uniform_
+    if getattr(args, 'init_method_fan_in', False):
+        # Hyperball-style standard parameterization (ported from Galvatron-LM): every attention /
+        # MLP matrix ~ N(0, 1/fan_in), no depth scaling of the output projections. Embeddings (and
+        # a tied output layer) keep the normal init with the embedding std.
+        from megatron.core.utils import fan_in_init_method, init_method_normal
+
+        kw_args['init_method'] = fan_in_init_method()
+        kw_args['output_layer_init_method'] = fan_in_init_method()
+        kw_args['embedding_init_method'] = init_method_normal(
+            kw_args.get('embedding_init_method_std') or args.init_method_std
+        )
     if args.group_query_attention:
         kw_args['num_query_groups'] = args.num_query_groups
     else:

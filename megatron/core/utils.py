@@ -1036,6 +1036,33 @@ def init_method_normal(sigma):
     return functools.partial(torch.nn.init.normal_, mean=0.0, std=sigma)
 
 
+def fan_in_init_method(scale: float = 1.0):
+    """Init method based on N(0, scale / sqrt(fan_in)), fan_in = in_features of the weight.
+
+    Ported from Galvatron-LM. This is the "standard parameterization" init used by Hyperball (arXiv:2606.16899), which fixes
+    each matrix's Frobenius radius at its initial norm: fan-in init gives every matrix a radius
+    of about ``scale * sqrt(out_features)`` regardless of depth. Intended for the matrices of
+    attention and MLP blocks (no depth scaling); embeddings keep a normal init.
+
+    Note:
+        fan_in is read from the tensor being initialized. Megatron initializes tensor-parallel
+        weights shard by shard, so a row-parallel shard (``linear_proj``, ``linear_fc2``) sees
+        ``in_features / tp_size`` and gets a std too large by ``sqrt(tp_size)`` when TP > 1.
+    """
+
+    def init_(tensor: torch.Tensor) -> torch.Tensor:
+        if tensor.dim() < 2:
+            raise ValueError(
+                f"fan_in_init_method needs a tensor with >= 2 dims, got shape {tuple(tensor.shape)}"
+            )
+        fan_in = tensor.shape[1]
+        for size in tensor.shape[2:]:  # receptive field, if any
+            fan_in *= size
+        return torch.nn.init.normal_(tensor, mean=0.0, std=scale / math.sqrt(fan_in))
+
+    return init_
+
+
 def scaled_init_method_normal(sigma, num_layers, multiplier=2.0):
     """Init method based on N(0, sigma/sqrt(2*num_layers)."""
     std = sigma / math.sqrt(multiplier * num_layers)
