@@ -56,6 +56,13 @@ MODEL_ARGS=(); MOE_ARGS=(); EXTRA_ARGS=(); PARAM_KEY=""
 source "$PRESET_FILE"
 [ -n "$PARAM_KEY" ] || { echo "[ERROR] $PRESET_FILE 가 PARAM_KEY 를 정하지 않았다" >&2; exit 1; }
 
+# 데이터 사전 점검: 목록 파일과 모든 prefix 의 .bin/.idx 가 있어야 한다(없으면 노드를 잡기 전에 끝낸다).
+#   본 sim.tsv 는 후처리 잡이 끝나야 생긴다. --dry-run 은 경고만 한다.
+if ! python3 "$HERE/tools/check_data_list.py" "$SIM_DATA_LIST"; then
+  if [ "$DRY_RUN" = 1 ]; then echo "[WARN] 데이터 점검 실패(dry-run 이라 계속): $SIM_DATA_LIST" >&2
+  else echo "[ERROR] 데이터 점검 실패: SIM_DATA_LIST=$SIM_DATA_LIST" >&2; exit 1; fi
+fi
+
 # ---------------------------------------------------------------------------------------------
 # 1. 규모·길이 (Global Constraints)
 # ---------------------------------------------------------------------------------------------

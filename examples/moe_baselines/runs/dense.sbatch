@@ -18,6 +18,8 @@
 #   이어 돌리기: 같은 스크립트를 다시 sbatch 하면 research/runs/dense/checkpoints 의 최신 체크포인트에서 이어간다(--load).
 #   저장 주기 2000 step(SAVE_INTERVAL 로 바꿈). 런 이름은 RUN_NAME 으로 바꿀 수 있다(sbatch --export=ALL,RUN_NAME=...);
 #   이때 --output 경로는 바뀌지 않으므로 필요하면 sbatch -o 도 같이 준다.
+#   제출 전 조건: 본 sim 데이터(common.sh SIM_DATA_LIST 기본 exp/fwe-simbatch/full/out/sim.tsv)와 모든 .bin/.idx 가 있어야 한다.
+#     없으면 launch.sh 가 노드에서 바로 [ERROR] 로 끝낸다(--submit 은 제출 전에 막음).
 #   주의: Slurm 은 --output 폴더를 만들지 않는다 — research/runs/<run>/logs 가 있어야 한다(dense·token 은 만들어 둠).
 #   옵티마이저는 아직 adam 자리표시(A3 에서 MuonH 로 바뀜) — A3 전에는 본 런을 제출하지 말 것.
 # =============================================================================================
