@@ -68,6 +68,9 @@ PRESETS = {
     # chunk 라우팅(B2)은 라우터 파라미터를 더하지 않는다: token 과 같은 값
     'hidden_avg': dict(num_experts=64, topk=4, moe_ffn=768, shared_ffn=1024, ep=8, moe_layer_freq='[0]*1+[1]*23'),
     'next_moe': dict(num_experts=64, topk=4, moe_ffn=768, shared_ffn=1024, ep=8, moe_layer_freq='[0]*1+[1]*23'),
+    # Ours(C3): <chunk> 마커는 vocab 안의 id(128002)라 임베딩이 늘지 않고, 마커 라우팅은 라우터 파라미터를 더하지 않는다.
+    'ours_1x23': dict(num_experts=64, topk=4, moe_ffn=768, shared_ffn=1024, ep=8, moe_layer_freq='[0]*1+[1]*23'),
+    'ours_6x18': dict(num_experts=64, topk=4, moe_ffn=768, shared_ffn=1024, ep=8, moe_layer_freq='[0]*6+[1]*18'),
 }
 
 

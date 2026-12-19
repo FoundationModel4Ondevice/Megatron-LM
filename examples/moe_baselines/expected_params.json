@@ -22,5 +22,17 @@
     "active": 685165824,
     "logged_per_rank": 956484864,
     "ep": 8
+  },
+  "ours_1x23": {
+    "total": 4754951424,
+    "active": 685165824,
+    "logged_per_rank": 956484864,
+    "ep": 8
+  },
+  "ours_6x18": {
+    "total": 3869805824,
+    "active": 684756224,
+    "logged_per_rank": 897092864,
+    "ep": 8
   }
 }

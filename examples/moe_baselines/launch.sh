@@ -218,6 +218,7 @@ else
        --container-image "$CONTAINER_IMAGE" --container-mounts /groups:/groups,/users:/users --no-container-mount-home
        --container-workdir "$REPO_ROOT"
        env PYTHONPATH="$PYTHONPATH" CUDA_DEVICE_MAX_CONNECTIONS=1
+       ${PYTORCH_CUDA_ALLOC_CONF:+PYTORCH_CUDA_ALLOC_CONF=$PYTORCH_CUDA_ALLOC_CONF}
        torchrun --nnodes "$NNODES" --nproc-per-node "$GPUS_PER_NODE"
        --rdzv-backend c10d --rdzv-endpoint "$MASTER_ADDR:$MASTER_PORT" --rdzv-id "${SLURM_JOB_ID}_${STAMP}"
        "$REPO_ROOT/pretrain_gpt.py" "${TRAIN_ARGS[@]}")
@@ -230,6 +231,7 @@ cat <<EOF
  scale    : ${NNODES} node x ${GPUS_PER_NODE} GPU = DP ${WORLD}, micro ${MICRO_BATCH}, grad-acc ${GRAD_ACC}, global ${GBS} x ${SEQ}
  schedule : ${TRAIN_ITERS} iters, warmup ${WARMUP_ITERS}, cosine ${LR} -> ${MIN_LR}, optimizer ${OPTIMIZER} (router ${ROUTER_OPT}), arch ${ARCH_HOOK_ARGS[*]:-off}
  data     : ${SIM_DATA_LIST}
+ alloc    : PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-<unset>}
  expected : $(python3 -c "import json;print(f\"{json.load(open('$HERE/expected_params.json'))['$PARAM_KEY']['logged_per_rank']:,}\")") params/rank (key $PARAM_KEY)
  log      : ${LOG}
 ================================================================================
