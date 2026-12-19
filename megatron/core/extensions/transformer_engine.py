@@ -3076,6 +3076,14 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
         )
         assert not self.config.multi_latent_attention, f"{flag} does not support MLA"
         assert get_pg_size(self.cp_group) == 1, f"{flag} needs CP = 1"
+        # The marker queries run in SDPA (bf16, plain scale): FP8 attention or layer scaling would
+        # apply to the real rows only.
+        assert not getattr(self.config, "fp8_dot_product_attention", False), (
+            f"{flag} does not support FP8 dot product attention"
+        )
+        assert not self.config.apply_query_key_layer_scaling, (
+            f"{flag} does not support apply_query_key_layer_scaling"
+        )
 
     def _forward(
         self,

@@ -1578,6 +1578,20 @@ def validate_args(args, defaults={}):
                 "--chunk-marker-hide needs --transformer-impl transformer_engine"
             )
             assert args.attention_dropout == 0.0, "--chunk-marker-hide needs --attention-dropout 0"
+            # Only TEDotProductAttention reads the marker layout (split path) or the hide bias of
+            # the TE spec; another core attention would silently show the markers.
+            assert args.attention_backend != AttnBackend.local and not args.spec, (
+                "--chunk-marker-hide needs TE core attention: no --attention-backend local and no "
+                "--spec (MCoreDotProductAttention ignores the marker layout)"
+            )
+        if args.chunk_marker_split_attention:
+            # The marker queries run outside TE (SDPA): settings only TE applies would differ.
+            assert not getattr(args, 'fp8_dot_product_attention', False), (
+                "--chunk-marker-split-attention does not support FP8 dot product attention"
+            )
+            assert not args.apply_query_key_layer_scaling, (
+                "--chunk-marker-split-attention does not support --apply-query-key-layer-scaling"
+            )
     if getattr(args, 'rope_from_position_ids', False):
         assert getattr(args, 'chunk_marker_interval', 0), (
             "--rope-from-position-ids is only used with --chunk-marker-interval (the marker hook "
@@ -1588,6 +1602,28 @@ def validate_args(args, defaults={}):
         )
         assert args.context_parallel_size == 1 and args.sequence_packing_scheduler is None, (
             "--rope-from-position-ids needs CP = 1 and no packed sequences"
+        )
+
+    # Marker routing (route prev, --moe-chunk-external-anchors): the marker hook sets one anchor
+    # per row; the chunk size is the marker interval (C real tokens per chunk).
+    if getattr(args, 'moe_chunk_external_anchors', False):
+        assert getattr(args, 'moe_chunk_size', None) is not None, (
+            "--moe-chunk-external-anchors needs --moe-chunk-size (only the chunk router reads them)"
+        )
+        assert getattr(args, 'chunk_marker_interval', 0), (
+            "--moe-chunk-external-anchors needs --chunk-marker-interval (the anchors are the markers)"
+        )
+        assert args.moe_chunk_size == args.chunk_marker_interval, (
+            f"--moe-chunk-size {args.moe_chunk_size} must equal --chunk-marker-interval "
+            f"{args.chunk_marker_interval} with --moe-chunk-external-anchors"
+        )
+        assert args.moe_chunk_pooling == 'last' and args.moe_chunk_lead == -1, (
+            "--moe-chunk-external-anchors needs --moe-chunk-pooling last --moe-chunk-lead -1"
+        )
+    elif getattr(args, 'moe_chunk_size', None) is not None and getattr(args, 'chunk_marker_interval', 0):
+        assert False, (
+            "chunk routing with <chunk> markers needs --moe-chunk-external-anchors (the fixed chunk "
+            "grid does not know where the markers are)"
         )
 
     # Chunk routing (ChunkTopKRouter): the rest is checked in TransformerConfig.

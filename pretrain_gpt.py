@@ -262,6 +262,21 @@ def _insert_chunk_markers(
                 "markers stored last: real tokens before each marker != its RoPE position"
             )
     set_marker_layout(layout)
+    if getattr(args, 'moe_chunk_external_anchors', False):
+        # Marker routing (route prev): real token of chunk m -> marker m, marker m -> marker m - 1,
+        # marker 0 -> -1 (shared experts only). Same for every micro-batch of the layout: cached.
+        from megatron.core.transformer.moe.chunk_router import (
+            marker_route_prev_anchors,
+            set_external_chunk_anchors,
+        )
+
+        anchors = getattr(layout, "route_prev_anchors", None)
+        if anchors is None:
+            anchors = marker_route_prev_anchors(
+                layout.is_marker, layout.before, layout.num_real, layout.perm
+            )
+            layout.route_prev_anchors = anchors
+        set_external_chunk_anchors(anchors)
     extra_block_kwargs = None
     if args.chunk_marker_hide and not split:
         dtype = torch.bfloat16 if args.bf16 else (torch.float16 if args.fp16 else torch.float32)
@@ -277,7 +292,8 @@ def _insert_chunk_markers(
         print_rank_0(
             f"[chunk markers] id={marker_id} interval={args.chunk_marker_interval}: "
             f"model seq {tokens.shape[1]} ({int(is_marker[0].sum())} markers, {mode}, "
-            f"{'stored last' if args.chunk_marker_move_last else 'interleaved'}), "
+            f"{'stored last' if args.chunk_marker_move_last else 'interleaved'}"
+            f"{', MoE routed by markers (route prev)' if getattr(args, 'moe_chunk_external_anchors', False) else ''}), "
             f"real targets in this micro-batch {int(loss_mask.sum())}"
         )
     # Every sample has the same marker layout: one row of RoPE positions keeps the [s, 1, 1, d]

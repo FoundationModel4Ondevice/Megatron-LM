@@ -1273,6 +1273,13 @@ class TransformerConfig(ModelParallelConfig):
     """Chunk routing pooling: 'last' = gate logits at the anchor; 'mean' = mean of the logits of the
     C positions ending at the anchor (= logits of the mean hidden state; the gate is linear)."""
 
+    moe_chunk_external_anchors: bool = False
+    """Chunk routing by <chunk> markers (Galvatron ``moe_chunk_external_anchors``): the data path
+    sets the anchor of every row for each micro-batch (``chunk_router.set_external_chunk_anchors``,
+    ``[seq, batch]`` long, storage order) and each row is routed with the gate logits at its
+    anchor; anchor -1 = shared experts only (zero routed probs, out of the aux / z-loss / expert-load
+    statistics). Needs moe_chunk_pooling='last', moe_chunk_lead=-1 and PP = 1."""
+
     moe_expert_capacity_factor: Optional[float] = None
     """moe_expert_capacity_factor (float): The capacity factor for each expert, None means no token
     will be dropped. The default is None."""
@@ -2283,6 +2290,11 @@ class TransformerConfig(ModelParallelConfig):
     def _validate_moe_chunk_routing(self) -> None:
         """Raise ValueError if moe_chunk_size is set with a feature chunk routing does not support."""
         if self.moe_chunk_size is None:
+            if self.moe_chunk_external_anchors:
+                raise ValueError(
+                    "moe_chunk_external_anchors needs moe_chunk_size (only ChunkTopKRouter reads "
+                    "the anchors)"
+                )
             return
         chunk_size, lead = self.moe_chunk_size, self.moe_chunk_lead
         problems = []
@@ -2325,6 +2337,22 @@ class TransformerConfig(ModelParallelConfig):
             problems.append("moe_router_force_load_balancing is not supported")
         if self.mlp_chunks_for_training != 1:
             problems.append("mlp_chunks_for_training > 1 splits the sequence (anchors break)")
+        if self.moe_chunk_external_anchors:
+            if self.moe_chunk_pooling != 'last' or lead != -1:
+                problems.append(
+                    "moe_chunk_external_anchors requires moe_chunk_pooling='last' and "
+                    "moe_chunk_lead=-1"
+                )
+            if (
+                self.pipeline_model_parallel_size > 1
+                or self.virtual_pipeline_model_parallel_size is not None
+            ):
+                # The anchors are set once per micro-batch; with pipelining several micro-batches
+                # are in flight and a stage would read another micro-batch's anchors.
+                problems.append(
+                    "moe_chunk_external_anchors requires pipeline_model_parallel_size=1 and no "
+                    "virtual pipeline"
+                )
         if problems:
             raise ValueError("Chunk routing (moe_chunk_size) config error: " + "; ".join(problems))
 

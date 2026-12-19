@@ -5,6 +5,11 @@
 Token ``t`` of chunk ``c = t // C`` is routed with the gate logits pooled at the chunk's anchor
 ``C * c - 1 - lead`` (strictly before the chunk starts, hence causal). Ported from Galvatron-LM
 ``chunk_router.py`` (commit a44ac0367); values are identical to its ``prefix_sum`` implementation.
+
+External anchors (``moe_chunk_external_anchors``, the <chunk> marker routing of route_prev_01):
+the data path sets one anchor per row for each micro-batch (``set_external_chunk_anchors``; for the
+regular hidden markers ``marker_route_prev_anchors`` builds them from the marker layout) and each
+row is routed with the gate logits at its anchor. Anchor -1 = shared experts only.
 """
 
 from typing import Optional, Tuple
@@ -66,6 +71,83 @@ def pool_routing_logits(
     return pooled.masked_fill(shared_only.unsqueeze(-1), 0.0), shared_only
 
 
+# Anchors [seq, batch] (long, storage order) of the micro-batch being run, set by the data path
+# (pretrain_gpt._insert_chunk_markers) before the forward; every MoE layer of that forward reads it.
+# Module-level like the marker layout (marker_attention.get_marker_layout): PP = 1, no CUDA graphs,
+# and the regular placement gives the same tensor every micro-batch, so activation recompute in a
+# later backward reads the same anchors.
+_EXTERNAL_ANCHORS: Optional[torch.Tensor] = None
+
+
+def set_external_chunk_anchors(anchors: Optional[torch.Tensor]) -> None:
+    """Set (or clear with ``None``) the anchors ``[seq, batch]`` (long) of the next forward.
+
+    Row ``r`` (storage order, as the router input) is routed with the gate logits at row
+    ``anchors[r]`` of the same sample; ``-1`` = shared experts only."""
+    global _EXTERNAL_ANCHORS
+    if anchors is not None:
+        assert anchors.dim() == 2 and anchors.dtype == torch.long, (
+            f"external anchors must be [seq, batch] long, got {anchors.dtype} {tuple(anchors.shape)}"
+        )
+    _EXTERNAL_ANCHORS = anchors
+
+
+def get_external_chunk_anchors() -> Optional[torch.Tensor]:
+    return _EXTERNAL_ANCHORS
+
+
+def marker_route_prev_anchors(
+    is_marker: torch.Tensor,
+    before: torch.Tensor,
+    num_real: int,
+    perm: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Route-prev anchors ``[L, b]`` (long, storage order) of a hidden-marker layout
+    (``marker_attention.MarkerLayout``: ``is_marker [b, L]``, ``before [b, M]`` = real tokens before
+    marker ``m``, ``num_real`` = ``R``, ``perm`` = ``None`` when the markers are stored last, else
+    ``[L]`` / ``[L, b]`` storage rows of ``[real | markers]`` in position order).
+
+    * a real token of chunk ``m`` (``before[m] <= j < before[m + 1]``) -> the row of marker ``m``
+      (the chunk's own marker: hidden from real tokens, it sees only chunks ``< m``);
+    * marker ``m >= 1`` -> the row of marker ``m - 1`` (route prev);
+    * marker 0 -> ``-1`` (shared experts only); a real token before the first marker, if any -> -1.
+
+    Equals Galvatron ``router_anchors(marker_anchors(is_marker, 'prev'), 'shared_only')``
+    (interleaved) and ``router_anchors(insert_variable_chunk_markers_last(route='prev') anchors,
+    'shared_only', first_row=S)`` (stored last), transposed to ``[L, b]``.
+    """
+    b, length = is_marker.shape
+    num_markers = length - num_real
+    dev = is_marker.device
+    before = before.to(device=dev, dtype=torch.long).expand(b, num_markers).contiguous()
+    if perm is None:
+        real_rows = torch.arange(num_real, device=dev).expand(b, -1)
+        marker_rows = torch.arange(num_real, length, device=dev).expand(b, -1)
+    else:
+        p = perm if perm.dim() == 2 else perm[:, None].expand(length, b)
+        p = p.t()
+        real_rows, marker_rows = p[:, :num_real], p[:, num_real:]
+    j = torch.arange(num_real, device=dev).expand(b, -1).contiguous()
+    chunk = torch.searchsorted(before, j, right=True) - 1  # [b, R] marker m with before[m] <= j
+    none = torch.full_like(chunk, -1)
+    real_anchor = torch.where(chunk >= 0, marker_rows.gather(1, chunk.clamp(min=0)), none)
+    prev = torch.cat([torch.full_like(marker_rows[:, :1], -1), marker_rows[:, :-1]], dim=1)
+    anchors = torch.empty(b, length, dtype=torch.long, device=dev)
+    anchors.scatter_(1, real_rows, real_anchor)
+    anchors.scatter_(1, marker_rows, prev)
+    return anchors.t().contiguous()
+
+
+def gather_anchor_logits(logits: torch.Tensor, anchors: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Gate logits ``[S, B, E]`` at per-row anchors ``[S, B]`` (Galvatron ``gather_anchor_logits``).
+
+    Rows with anchor -1 (``shared_only``, returned ``[S, B]`` bool) are 0 and pass no gradient
+    (the gather would read row 0 for them; ``masked_fill`` cuts that, as ``pool_routing_logits``)."""
+    shared_only = anchors < 0
+    pooled = logits.gather(0, anchors.clamp(min=0).unsqueeze(-1).expand_as(logits))
+    return pooled.masked_fill(shared_only.unsqueeze(-1), 0.0), shared_only
+
+
 def round_robin_routing_map(
     num_rows: int, num_experts: int, topk: int, device: torch.device
 ) -> torch.Tensor:
@@ -89,8 +171,14 @@ class ChunkTopKRouter(TopKRouter):
     gives them zero probs and a round-robin set of ``k`` experts. The balance statistics count per
     token row, so each routed chunk counts ``C`` times (Galvatron convention).
 
+    With ``moe_chunk_external_anchors`` the pooling is replaced by a gather at per-row anchors set
+    by the data path (``set_external_chunk_anchors``): every row whose anchor is >= 0 (real tokens
+    and markers 1.. of the marker routing) counts in the statistics, rows with anchor -1 (the first
+    marker of each sample) are shared-only as above (Galvatron ``--chunk-marker-first
+    shared_only``).
+
     Ported from Galvatron-LM ``ChunkTopKRouter`` without two-stage routing, token weights, loop
-    reuse, external anchors or document starts.
+    reuse or document starts.
     """
 
     def __init__(self, config, pg_collection=None, is_mtp_layer: bool = False,
@@ -108,12 +196,27 @@ class ChunkTopKRouter(TopKRouter):
         self.chunk_size = self.config.moe_chunk_size
         self.chunk_lead = self.config.moe_chunk_lead
         self.chunk_pooling = self.config.moe_chunk_pooling
+        self.external_anchors = self.config.moe_chunk_external_anchors
+
+    @staticmethod
+    def _external_anchors(shape) -> torch.Tensor:
+        """The anchors set for this micro-batch, checked against the router input ``[S, B]``."""
+        anchors = _EXTERNAL_ANCHORS
+        if anchors is None or tuple(anchors.shape) != tuple(shape):
+            raise RuntimeError(
+                f"external chunk anchors {None if anchors is None else tuple(anchors.shape)} do "
+                f"not match the router input {tuple(shape)} (set_external_chunk_anchors)"
+            )
+        return anchors
 
     def gating(self, input: torch.Tensor):
         """Gate logits ``[S, B, E]`` pooled at each token's anchor; shared-only rows are 0 with no
         gradient."""
         assert input.dim() == 3, f"chunk routing needs [S, B, H] input, got {tuple(input.shape)}"
         logits = super().gating(input)
+        if self.external_anchors:
+            pooled, _ = gather_anchor_logits(logits, self._external_anchors(logits.shape[:2]))
+            return pooled
         pooled, _ = pool_routing_logits(logits, self.chunk_size, self.chunk_lead, self.chunk_pooling)
         return pooled
 
@@ -150,12 +253,20 @@ class ChunkTopKRouter(TopKRouter):
                 "from the start of the router input and would cross sample boundaries."
             )
         seq_length, bsz = input.shape[:2]
-        if seq_length % self.chunk_size != 0:
-            raise ValueError(
-                f"sequence length {seq_length} is not a multiple of moe_chunk_size {self.chunk_size}"
+        if self.external_anchors:
+            # Marker routing: the rows are [real | markers] or interleaved; the anchors say which
+            # row routes each one (no fixed chunk grid, so no divisibility check).
+            shared_only = self._external_anchors((seq_length, bsz)) < 0
+        else:
+            if seq_length % self.chunk_size != 0:
+                raise ValueError(
+                    f"sequence length {seq_length} is not a multiple of moe_chunk_size "
+                    f"{self.chunk_size}"
+                )
+            anchor = chunk_anchor_positions(
+                seq_length, self.chunk_size, self.chunk_lead, input.device
             )
-        anchor = chunk_anchor_positions(seq_length, self.chunk_size, self.chunk_lead, input.device)
-        shared_only = (anchor < 0)[:, None].expand(seq_length, bsz)
+            shared_only = (anchor < 0)[:, None].expand(seq_length, bsz)
         stats_mask = shared_only if padding_mask is None else (padding_mask.bool() | shared_only)
         probs, routing_map = super().forward(
             input, padding_mask=stats_mask, input_ids=input_ids, packed_seq_params=packed_seq_params
