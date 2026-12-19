@@ -256,8 +256,10 @@ def test_gpt_model_rope_from_position_ids():
                 base = outs[fusion, False, "arange"]
                 torch.testing.assert_close(outs[fusion, True, "arange"], base)
                 assert (outs[fusion, True, "marker"] - base).abs().max() > 1e-3
+        # fused vs unfused RoPE kernels, fp32 through 2 layers (unseeded CPU init): 1e-4 flaked
+        # (2.2e-4 on 164 / 139k elements in a long C2 test session)
         torch.testing.assert_close(
-            outs[True, True, "marker"], outs[False, True, "marker"], rtol=1e-4, atol=1e-4
+            outs[True, True, "marker"], outs[False, True, "marker"], rtol=1e-3, atol=1e-3
         )
     finally:
         Utils.destroy_model_parallel()

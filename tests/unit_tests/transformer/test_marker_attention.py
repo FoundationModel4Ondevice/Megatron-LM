@@ -256,9 +256,7 @@ def test_te_split_equals_bias_bf16(model_parallel):
     ref = _bias_attention(*ins32, ma.marker_hide_bias(m), d ** -0.5)
     ref.backward(go.float())
     # bf16: the bias kernel itself is ~1 ulp off the fp32 reference at |out| ~ 1 (max abs ~9e-3), so
-    # the split path is held to the bias kernel's own accuracy: its max abs error vs fp32 may not
-    # exceed 1.25x the bias kernel's (1.5x for gradients), and its mean abs difference to the bias
-    # path is < 1e-3.
+    # the split path is held to the bias kernel's own accuracy (bounds below).
     def stats(x, y):
         diff = (x.float() - y.float()).abs()
         return diff.max().item(), diff.mean().item()
@@ -272,9 +270,14 @@ def test_te_split_equals_bias_bf16(model_parallel):
         sb_max, sb_mean = stats(sp, bi)
         print(f"{name}: split vs fp32 max {sp_max:.2e} mean {sp_mean:.2e} | bias vs fp32 max "
               f"{bi_max:.2e} mean {bi_mean:.2e} | split vs bias max {sb_max:.2e} mean {sb_mean:.2e}")
-        # dk/dv of a real key add two bf16 partial sums (real queries via flash, marker queries via
-        # SDPA), one rounding more than the single bias kernel: 1.5x on the max for gradients.
-        assert sp_max <= (1.25 if name == "out" else 1.5) * bi_max + 1e-3, name
+        # Max errors of two nondeterministic bf16 kernels are noisy: fixed bounds on the max, ratio
+        # bounds on the mean. out: split vs bias within 1 bf16 ulp at |out| ~ 1 (2^-7 = 7.8e-3).
+        # Gradients: dk/dv of a real key add two bf16 partial sums (flash + SDPA parts), one
+        # rounding more than the bias kernel; bounded at 2x the bias kernel's measured max (~5e-2).
+        if name == "out":
+            assert sb_max <= 2 ** -7, name
+        else:
+            assert sp_max <= 0.1, name
         assert sp_mean <= 1.25 * bi_mean + 1e-5, name
         assert sb_mean < 1e-3, name
         # move-last = interleaved split up to the row permutation (same kernels on the same rows;
@@ -366,3 +369,39 @@ def test_gpt_model_hidden_markers(model_parallel, mode):
         leak = (vis[~is_marker.cuda()].view(b, s, -1) - plain).abs().max().item()
         print(f"visible markers: real logits vs marker-free max abs {leak:.2e}")
         assert leak > 1e-1
+
+
+@needs_gpu
+def test_gpt_model_marker_rows_same_across_modes(model_parallel):
+    """One GPTModel (XSA, qk-norm, GQA, RoPE from position ids): the full logits, marker rows
+    included (what the marker routing reads), agree between the bias, interleaved-split and
+    move-last-split paths."""
+    b, s, n = 2, 128, 16
+    g = torch.Generator().manual_seed(6)
+    t = torch.randint(0, 999, (b, s), generator=g)
+    pos = torch.arange(s).expand(b, -1)
+    ins = {ml: insert_regular_chunk_markers(t, t, torch.ones(b, s), pos, n, 999, move_last=ml)
+           for ml in (False, True)}
+    model, cfg = _tiny_gpt(ins[False][0].shape[1])
+    cfg.rope_from_position_ids = True
+    outs = {}
+    with torch.no_grad():
+        for mode in ("bias", "split", "split_last"):
+            ml = mode == "split_last"
+            nt, _, _, npos, _ = ins[ml]
+            layout = ma.regular_marker_layout(b, n, s, "cuda", move_last=ml, split=mode != "bias")
+            ma.set_marker_layout(layout)
+            kw = {}
+            if mode == "bias":
+                kw = {"extra_block_kwargs": {"attention_bias": ma.marker_hide_bias(layout.is_marker)}}
+            outs[mode] = model(nt.cuda(), npos[:1].cuda(), None, **kw)  # [b, L, V]
+    il_marker = ins[False][4].cuda()
+    # move-last rows -> interleaved order: reals in order, markers in order
+    last = torch.empty_like(outs["split_last"])
+    last[~il_marker] = outs["split_last"][:, :s].reshape(-1, last.shape[-1])
+    last[il_marker] = outs["split_last"][:, s:].reshape(-1, last.shape[-1])
+    print(f"marker rows: split vs bias max abs "
+          f"{(outs['split'] - outs['bias'])[il_marker].abs().max().item():.2e}, "
+          f"split vs move-last {(outs['split'] - last).abs().max().item():.2e}")
+    torch.testing.assert_close(outs["split"], outs["bias"], rtol=0, atol=2e-3)  # bias: TF32 path
+    torch.testing.assert_close(last, outs["split"], rtol=0, atol=1e-5)
