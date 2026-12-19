@@ -1,7 +1,8 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Ours (C3): <chunk> marker routing (route prev) on one GPU.
 
-    GPUS=1 research/runs/tools/gtest.sh python -m pytest tests/unit_tests/transformer/moe/test_ours_causal.py -q
+    GPUS=1 research/runs/tools/gtest.sh python -m pytest \
+        tests/unit_tests/transformer/moe/test_ours_causal.py -q
 
 * ``ChunkTopKRouter`` with external anchors: the first marker of each sample (anchor -1) is
   shared-only (zero probs, round-robin experts, out of aux / z-loss / expert-load statistics);
@@ -172,11 +173,13 @@ def test_ours_causal(model_parallel, move_last):
     def perturb_after(tokens, t_pos):
         out = tokens.clone()
         cols = rows_real[t_pos + 1:]
-        out[:, cols] = (out[:, cols] + 1 + torch.randint(0, 900, out[:, cols].shape, generator=g)) % 999
+        noise = torch.randint(0, 900, out[:, cols].shape, generator=g)
+        out[:, cols] = (out[:, cols] + 1 + noise) % 999
         return out
 
     leaks = {}
-    for name, anc in (("route_prev", anchors), ("next_marker", _shift_to_next_marker(anchors, layout))):
+    shifted = _shift_to_next_marker(anchors, layout)
+    for name, anc in (("route_prev", anchors), ("next_marker", shifted)):
         base = run(nt, anc)
         worst_before, moved_after = 0.0, float("inf")
         for t_pos in (n - 1, 2 * n - 1, 2 * n + 5, 3 * n + 1, 5 * n + 10):  # boundaries + mid-chunk

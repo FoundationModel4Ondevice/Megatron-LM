@@ -87,7 +87,8 @@ def set_external_chunk_anchors(anchors: Optional[torch.Tensor]) -> None:
     global _EXTERNAL_ANCHORS
     if anchors is not None:
         assert anchors.dim() == 2 and anchors.dtype == torch.long, (
-            f"external anchors must be [seq, batch] long, got {anchors.dtype} {tuple(anchors.shape)}"
+            "external anchors must be [seq, batch] long, got "
+            f"{anchors.dtype} {tuple(anchors.shape)}"
         )
     _EXTERNAL_ANCHORS = anchors
 
@@ -138,11 +139,14 @@ def marker_route_prev_anchors(
     return anchors.t().contiguous()
 
 
-def gather_anchor_logits(logits: torch.Tensor, anchors: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+def gather_anchor_logits(
+    logits: torch.Tensor, anchors: torch.Tensor
+) -> Tuple[torch.Tensor, torch.Tensor]:
     """Gate logits ``[S, B, E]`` at per-row anchors ``[S, B]`` (Galvatron ``gather_anchor_logits``).
 
     Rows with anchor -1 (``shared_only``, returned ``[S, B]`` bool) are 0 and pass no gradient
-    (the gather would read row 0 for them; ``masked_fill`` cuts that, as ``pool_routing_logits``)."""
+    (the gather would read row 0 for them; ``masked_fill`` cuts that, as
+    ``pool_routing_logits``)."""
     shared_only = anchors < 0
     pooled = logits.gather(0, anchors.clamp(min=0).unsqueeze(-1).expand_as(logits))
     return pooled.masked_fill(shared_only.unsqueeze(-1), 0.0), shared_only

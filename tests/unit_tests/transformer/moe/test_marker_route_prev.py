@@ -35,11 +35,13 @@ def _galvatron(b, s, n, move_last, inserts=None):
     tokens = torch.randint(0, 1000, (b, s))
     inserts = inserts or [gref.regular_positions(s, n, s // n)] * b
     slots = max(len(i) for i in inserts)
-    insert = gref.insert_variable_chunk_markers_last if move_last else gref.insert_variable_chunk_markers
+    insert = (gref.insert_variable_chunk_markers_last if move_last
+              else gref.insert_variable_chunk_markers)
     out = insert(tokens, tokens, torch.ones(b, s), inserts, marker_id=MARKER, pad_id=0, slots=slots,
                  route='prev')
     anchors, is_marker = out[4], out[5]
-    ra = gprev.router_anchors(anchors.t().contiguous(), 'shared_only', first_row=s if move_last else 0)
+    ra = gprev.router_anchors(anchors.t().contiguous(), 'shared_only',
+                              first_row=s if move_last else 0)
     return ra, is_marker
 
 
@@ -47,7 +49,8 @@ def _galvatron(b, s, n, move_last, inserts=None):
 @pytest.mark.parametrize("b,s,n", [(2, 64, 16), (3, 8192, 16), (1, 48, 1), (2, 64, 64)])
 def test_marker_route_prev(move_last, b, s, n):
     """Our anchors == Galvatron's (route prev, first marker shared-only) for both layouts, and the
-    routed chunk boundaries (Galvatron ``external_chunk_boundaries``) are the same: M - 1 per sample."""
+    routed chunk boundaries (Galvatron ``external_chunk_boundaries``) are the same: M - 1 per
+    sample."""
     layout = ma.regular_marker_layout(b, n, s, "cpu", move_last=move_last)
     ours = _ours(layout)
     ref, is_marker = _galvatron(b, s, n, move_last)

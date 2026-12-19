@@ -287,13 +287,15 @@ def _insert_chunk_markers(
         extra_block_kwargs = {"attention_bias": _HIDE_BIAS_CACHE[key]}
     if first:
         _insert_chunk_markers.logged = True
+        routed_by = (", MoE routed by markers (route prev)"
+                     if getattr(args, 'moe_chunk_external_anchors', False) else "")
         mode = "visible" if not args.chunk_marker_hide else (
             "hidden, split attention" if split else "hidden, attention bias")
         print_rank_0(
             f"[chunk markers] id={marker_id} interval={args.chunk_marker_interval}: "
             f"model seq {tokens.shape[1]} ({int(is_marker[0].sum())} markers, {mode}, "
             f"{'stored last' if args.chunk_marker_move_last else 'interleaved'}"
-            f"{', MoE routed by markers (route prev)' if getattr(args, 'moe_chunk_external_anchors', False) else ''}), "
+            f"{routed_by}), "
             f"real targets in this micro-batch {int(loss_mask.sum())}"
         )
     # Every sample has the same marker layout: one row of RoPE positions keeps the [s, 1, 1, d]

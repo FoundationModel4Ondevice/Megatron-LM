@@ -1611,7 +1611,8 @@ def validate_args(args, defaults={}):
             "--moe-chunk-external-anchors needs --moe-chunk-size (only the chunk router reads them)"
         )
         assert getattr(args, 'chunk_marker_interval', 0), (
-            "--moe-chunk-external-anchors needs --chunk-marker-interval (the anchors are the markers)"
+            "--moe-chunk-external-anchors needs --chunk-marker-interval (the anchors are the "
+            "markers)"
         )
         assert args.moe_chunk_size == args.chunk_marker_interval, (
             f"--moe-chunk-size {args.moe_chunk_size} must equal --chunk-marker-interval "
@@ -1620,10 +1621,11 @@ def validate_args(args, defaults={}):
         assert args.moe_chunk_pooling == 'last' and args.moe_chunk_lead == -1, (
             "--moe-chunk-external-anchors needs --moe-chunk-pooling last --moe-chunk-lead -1"
         )
-    elif getattr(args, 'moe_chunk_size', None) is not None and getattr(args, 'chunk_marker_interval', 0):
+    elif getattr(args, 'moe_chunk_size', None) is not None \
+            and getattr(args, 'chunk_marker_interval', 0):
         assert False, (
-            "chunk routing with <chunk> markers needs --moe-chunk-external-anchors (the fixed chunk "
-            "grid does not know where the markers are)"
+            "chunk routing with <chunk> markers needs --moe-chunk-external-anchors (the fixed "
+            "chunk grid does not know where the markers are)"
         )
 
     # Chunk routing (ChunkTopKRouter): the rest is checked in TransformerConfig.

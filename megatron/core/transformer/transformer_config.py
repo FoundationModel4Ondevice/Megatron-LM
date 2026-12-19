@@ -1277,8 +1277,8 @@ class TransformerConfig(ModelParallelConfig):
     """Chunk routing by <chunk> markers (Galvatron ``moe_chunk_external_anchors``): the data path
     sets the anchor of every row for each micro-batch (``chunk_router.set_external_chunk_anchors``,
     ``[seq, batch]`` long, storage order) and each row is routed with the gate logits at its
-    anchor; anchor -1 = shared experts only (zero routed probs, out of the aux / z-loss / expert-load
-    statistics). Needs moe_chunk_pooling='last', moe_chunk_lead=-1 and PP = 1."""
+    anchor; anchor -1 = shared experts only (zero routed probs, out of the aux / z-loss /
+    expert-load statistics). Needs moe_chunk_pooling='last', moe_chunk_lead=-1 and PP = 1."""
 
     moe_expert_capacity_factor: Optional[float] = None
     """moe_expert_capacity_factor (float): The capacity factor for each expert, None means no token
