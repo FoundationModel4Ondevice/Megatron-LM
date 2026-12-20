@@ -255,15 +255,14 @@ def test_stepped_qb_bias_moves_selection_not_gradient():
 
 
 def test_stepped_qb_select_histogram_only_when_given():
-    """Indices are int64 without grad; without a histogram nothing is accumulated anywhere (the
-    eval / no-grad gate is SteppedRouter._qb_select, pinned on GPU in
-    test_stepped_router_histogram_gate); with one, every row adds one margin per expert."""
+    """Indices are int64 without grad; a given histogram gets one margin per row and expert and does
+    not change the selection. The eval / no-grad gate (no histogram passed) lives in
+    SteppedRouter._qb_select and is pinned on GPU by test_stepped_router_histogram_gate."""
     _, r = _routing()
     ls = r.logits[:, :, 0].reshape(-1, E)
     hist = torch.zeros(E, BINS, dtype=torch.int32)
     idx = stepped_qb_select(ls, K, _bias())
     assert idx.dtype == torch.int64 and not idx.requires_grad and idx.shape == (ls.shape[0], K)
-    assert int(hist.sum()) == 0
     idx2 = stepped_qb_select(ls, K, _bias(), hist, BOUNDS)
     assert torch.equal(idx, idx2)  # the histogram never changes the selection
     assert int(hist.sum()) == ls.shape[0] * E
