@@ -72,6 +72,15 @@ PRESET_SPEED=off
 # shellcheck source=presets/dense.sh
 source "$PRESET_FILE"
 [ -n "$PARAM_KEY" ] || { echo "[ERROR] $PRESET_FILE 가 PARAM_KEY 를 정하지 않았다" >&2; exit 1; }
+# stepped·Lory 는 속도 설정 off 만(2b절): 노드를 잡기 전(--submit 포함)에 거부한다.
+_speed_req=${MOE_SPEED:-$PRESET_SPEED}
+if [ "$_speed_req" != off ]; then
+  for a in "${MOE_ARGS[@]}"; do
+    case "$a" in --moe-stepped|--moe-lory)
+      echo "[ERROR] MOE_SPEED/PRESET_SPEED=$_speed_req: $a 프리셋($PRESET)은 off 만 허용(launch.sh 2b절)" >&2; exit 1 ;;
+    esac
+  done
+fi
 
 # 데이터 사전 점검: 목록 파일과 모든 prefix 의 .bin/.idx 가 있어야 한다(없으면 노드를 잡기 전에 끝낸다).
 #   STAGE_DATA=1(본 런 기본)이면 NVMe 사본은 잡 안에서 만들므로 여기서는 S3 원본 목록을 aws 로 본다(stage_sim.sh --check:
@@ -207,13 +216,6 @@ if [ -n "${MOE_EP:-}" ]; then
   if [ "$MOE_EP" != 8 ]; then MOE_ARGS[_ep_i]=$MOE_EP; PARAM_KEY=${PARAM_KEY}_ep${MOE_EP}; fi
 fi
 SPEED=${MOE_SPEED:-$PRESET_SPEED}
-if [ "$SPEED" != off ]; then
-  for a in "${MOE_ARGS[@]}"; do
-    case "$a" in --moe-stepped|--moe-lory)
-      echo "[ERROR] MOE_SPEED/PRESET_SPEED=$SPEED: $a 프리셋($PRESET)은 off 만 허용(launch.sh 2b절)" >&2; exit 1 ;;
-    esac
-  done
-fi
 CDMC=1; SPEED_ENV=()
 case "$SPEED" in
   off) ;;

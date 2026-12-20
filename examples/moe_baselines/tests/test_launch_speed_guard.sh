@@ -1,5 +1,5 @@
 #!/bin/bash
-# F4 fix 1: stepped·Lory 프리셋은 speed off 만 허용 — 다른 MOE_SPEED 는 --dry-run 에서도 [ERROR]·rc 1, off 는 통과.
+# F4 fix 1: stepped·Lory 프리셋은 speed off 만 허용 — 다른 MOE_SPEED 는 --dry-run(srun·--local·--submit 경로)에서도 [ERROR]·rc 1, off 는 통과.
 #   bash examples/moe_baselines/tests/test_launch_speed_guard.sh      (컨테이너·GPU 불필요)
 set -u
 L=$(cd "$(dirname "$0")/.." && pwd)/launch.sh
@@ -8,11 +8,11 @@ export RUNS_ROOT=$D SIM_DATA_LIST=${SIM_DATA_LIST:-/groups/AI-LMM/users/taehwak.
 fail=0
 for p in stepped lory_warmup lory; do
   for m in a2a a2a_nocg full graph; do
-    for extra in "" "--smoke 25 --local"; do
+    for extra in "" "--smoke 25 --local" "--submit"; do
       # shellcheck disable=SC2086
       out=$(MOE_SPEED=$m bash "$L" $p $extra --dry-run 2>&1); rc=$?
       if [ $rc = 1 ] && grep -q "^\[ERROR\] MOE_SPEED/PRESET_SPEED=$m: --moe-\(stepped\|lory\) 프리셋($p)은 off 만 허용" <<< "$out" \
-         && ! grep -q "^ run " <<< "$out"; then echo "ok   $p MOE_SPEED=$m ${extra:-(srun)} rejected"
+         && ! grep -q "^ run \|^sbatch " <<< "$out"; then echo "ok   $p MOE_SPEED=$m ${extra:-(srun)} rejected"
       else echo "FAIL $p MOE_SPEED=$m ${extra:-(srun)} rc=$rc: $(grep ERROR <<< "$out" | head -1)"; fail=1; fi
     done
   done
