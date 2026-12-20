@@ -218,3 +218,34 @@ def test_aws_missing_never_deletes(env, tmp_path, monkeypatch):
 def test_rejects_non_s3_prefix(env):
     with pytest.raises(SystemExit):
         ckpt_offload.main([str(env / "checkpoints"), "/tmp/x"])
+
+
+def test_max_seconds_bounds_the_whole_pass(env, tmp_path, monkeypatch):
+    """Final-pass deadline: aws calls get at most the remaining time, and no new iter starts after it."""
+    ck = env / "checkpoints"
+    make(ck, [2000, 4000, 6000], 6000)
+    monkeypatch.setenv("FAKE_AWS_MODE", "hang")
+    t = time.time()
+    assert run(ck, "--max-seconds", "2") == 1          # upload/list timeouts stay at their large defaults
+    assert time.time() - t < 10
+    assert len(local(ck)) == 3
+
+
+def test_status_after_consecutive_failures_and_cleared_on_success(env, tmp_path, monkeypatch, capsys):
+    ck = env / "checkpoints"
+    make(ck, [2000, 4000, 6000], 6000)
+    status = env / "s3_offload" / "STATUS"
+    monkeypatch.setenv("FAKE_AWS_MODE", "fail_cp")
+    for n in (1, 2, 3, 4):
+        assert run(ck) == 1
+        out = capsys.readouterr().out
+        assert "[OFFLOAD-FAILING]" in out and f"{n} consecutive" in out
+        assert status.exists() == (n >= 3)
+    assert "4 consecutive" in status.read_text() and "iter_0002000" in status.read_text()
+    monkeypatch.setenv("FAKE_AWS_MODE", "")
+    assert run(ck) == 0
+    assert not status.exists() and "[OFFLOAD-FAILING]" not in capsys.readouterr().out
+    monkeypatch.setenv("FAKE_AWS_MODE", "fail_cp")
+    make(ck, [8000], 8000)
+    run(ck)
+    assert "1 consecutive" in capsys.readouterr().out        # the counter restarted

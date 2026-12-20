@@ -29,8 +29,9 @@
 #     SEED(기본 1), MASTER_PORT, SIM_DATA_LIST(common.sh), PARAM_WAIT, SRUN_EXTRA, CONTAINER_IMAGE,
 #     PARTITION, SBATCH_EXTRA(--submit 용 sbatch 추가 인자), SKIP_ENSURE_SQSH,
 #     LOG_EXPERT_LOAD(기본 1), MOE_EP(EP 8 프리셋의 EP 를 바꿈: 4|2|1, 기본은 프리셋 값 8 — 비교 smoke 용), MOE_SPEED(full | graph | off; 비우면 프리셋의 PRESET_SPEED — 아래 2b절),
-#     OFFLOAD_CKPT(본 런 기본 1, smoke 기본 0 — 아래 5절), OFFLOAD_EVERY(초, 기본 600),
+#     OFFLOAD_CKPT(본 런 기본 1, smoke 기본 0 — 아래 5절), OFFLOAD_EVERY(초, 기본 600), OFFLOAD_FINAL_TIMEOUT(초, 기본 1800),
 #     OFFLOAD_S3_ROOT(기본 s3://sr-gpu-data-bucket/AI-LMM/moe-baselines/checkpoints; 시험은 .../moe-baselines/_test/...).
+#   CUDA_DEVICE_MAX_CONNECTIONS 는 MOE_SPEED/PRESET_SPEED 가 정한다(off·graph 1, full 32). 환경변수로 준 값은 무시한다.
 #   체크포인트는 자동으로 지우지 않는다(예전 PRUNE_CKPT 제거): S3 이관·검증이 끝난 것만, 최신 2개를 빼고 로컬에서 지운다.
 # =============================================================================================
 set -euo pipefail
@@ -332,7 +333,10 @@ OFFLOAD_PID=""
 OFFLOAD_S3="${OFFLOAD_S3_ROOT:-s3://sr-gpu-data-bucket/AI-LMM/moe-baselines/checkpoints}/$RUN_NAME"
 export AWS_CONFIG_FILE=${AWS_CONFIG_FILE:-/groups/AI-LMM/users/taehwak.kwon/data/fineweb-edu-prep/aws_s3.cfg}
 # 이관 실패(aws·권한·python3 없음 등)는 학습 종료코드 RC 를 가리면 안 되므로 항상 || true.
-run_offload() { python3 "${OFFLOAD_SCRIPT:-$HERE/tools/ckpt_offload.py}" "$CKPT_DIR" "$OFFLOAD_S3" 2>&1 | tee -a "$LOG" || true; }
+#   OFFLOAD_ARGS: 도구에 덧붙일 인자(마지막 pass 의 --max-seconds). 연속 3번 실패하면 <run>/s3_offload/STATUS 가 생기고
+#   실패한 pass 마다 로그에 [OFFLOAD-FAILING] 이 찍힌다(성공하면 STATUS 삭제).
+# shellcheck disable=SC2086
+run_offload() { python3 "${OFFLOAD_SCRIPT:-$HERE/tools/ckpt_offload.py}" "$CKPT_DIR" "$OFFLOAD_S3" ${OFFLOAD_ARGS:-} 2>&1 | tee -a "$LOG" || true; }
 OFFLOAD_CKPT=${OFFLOAD_CKPT:-$([ "$SMOKE" = 0 ] && echo 1 || echo 0)}
 if [ "$OFFLOAD_CKPT" = 1 ] && { [ "$SMOKE" = 0 ] || [ "${SMOKE_CKPT:-0}" = 1 ]; }; then
   # 루프는 자기 프로세스 그룹(setsid)에서 돌려 stop_offload 가 sleep·python·aws 자식까지 같이 죽인다.
@@ -371,6 +375,22 @@ wait "$TRAIN_PID"
 RC=$?
 set -e
 stop_offload
-[ -z "$OFFLOAD_PID" ] || run_offload   # 마지막 한 번 더: 마지막 체크포인트까지 올린다(실패해도 RC 는 그대로)
+# 마지막 pass 한 번 더(마지막 체크포인트까지 올림). 2노드를 붙잡지 않게 OFFLOAD_FINAL_TIMEOUT 초(기본 1800)로 묶는다:
+#   도구가 --max-seconds 로 스스로 멈추고(aws 호출마다 남은 시간만), 그래도 안 끝나면 OFFLOAD_FINAL_GRACE 초(기본 120) 뒤
+#   프로세스 그룹째 죽인다. 못 올린 것은 로컬에 남아(마커 없음 = 안 지움) 다음 잡의 루프가 올린다.
+#   이 동안 TERM/INT(시간 제한·scancel)가 와도 종료코드는 학습 RC 다: 백그라운드 + wait 라서 trap 이 바로 돈다.
+if [ -n "$OFFLOAD_PID" ]; then
+  FINAL_T=${OFFLOAD_FINAL_TIMEOUT:-1800}
+  OFFLOAD_ARGS="--max-seconds $FINAL_T" setsid bash -c run_offload &
+  FINAL_PID=$!
+  setsid bash -c "sleep $(( FINAL_T + ${OFFLOAD_FINAL_GRACE:-120} )); kill -TERM -- -$FINAL_PID 2>/dev/null" &
+  WATCH_PID=$!
+  stop_watch() { kill -TERM -- "-$WATCH_PID" 2>/dev/null || true; wait "$WATCH_PID" 2>/dev/null || true; }
+  stop_final() { kill -TERM -- "-$FINAL_PID" 2>/dev/null || true; stop_watch; }
+  trap 'stop_final; echo "[launch] 마지막 이관 중 신호 — 학습 rc=$RC 로 끝냄" | tee -a "$LOG"; exit "$RC"' INT TERM
+  wait "$FINAL_PID" || true
+  stop_watch
+  trap 'exit "$RC"' INT TERM
+fi
 echo "[launch] 학습 종료 rc=$RC" | tee -a "$LOG"
 exit "$RC"
