@@ -34,7 +34,8 @@
 #   속도 설정: Lory·warmup 은 off 만 된다(launch.sh 2b절). MOE_SPEED 를 off 가 아닌 값으로 주면 노드에서 아무것도 하기 전에 끝낸다.
 #   재개는 같은 DP 크기(같은 노드 수)에서만(token.sbatch 참고). 저장 주기 2000 step(SAVE_INTERVAL).
 #   런 이름: RUN_NAME(기본 lory), WARM_RUN_NAME(기본 lory_warmup). --output 경로는 바뀌지 않으므로 필요하면 sbatch -o 도 같이.
-#   제출: 다른 본 런처럼 고정 worktree 에서(아래 REPO 줄을 그 worktree 로 바꾼 사본을 sbatch). 이 파일의 나머지 경로는 모두 REPO 에서 나온다.
+#   제출: 다른 본 런처럼 고정 worktree 에서(아래 REPO 줄을 그 worktree 로 바꾼 사본을 sbatch). 이 파일의 나머지 경로(launch.sh,
+#     upcycle, REPO_ROOT = 학습 코드)는 모두 REPO 에서 나온다.
 #   제출 전 조건: research/runs/lory/logs 폴더(Slurm 은 --output 폴더를 안 만든다). 데이터 점검은 launch.sh 가 한다.
 #   시험: tests/test_lory_pipeline.sh(가짜 런처로 단계 판단), tests/lory_smoke_gpu.sh(1노드 GPU: 전환 loss·옵티마이저 상태·Lory 재개).
 #     2노드(DP 16) 전체 파이프라인은 아직 실제로 돌려 보지 않았다.
@@ -42,6 +43,7 @@
 set -euo pipefail
 REPO=/groups/AI-LMM/users/taehwak.kwon/research/Megatron-LM
 HERE=${LORY_SBATCH_TEST_DIR:-$REPO/examples/moe_baselines}   # (tests/test_lory_pipeline.sh 만 가짜 런처로 바꾼다)
+export REPO_ROOT=$REPO   # common.sh 의 학습 코드 경로(pretrain_gpt.py·PYTHONPATH)도 같은 worktree 로: 환경에 다른 값이 있어도
 RUNS_ROOT=${RUNS_ROOT:-/groups/AI-LMM/users/taehwak.kwon/research/runs}
 if [ "${MOE_SPEED:-off}" != off ]; then
   echo "[ERROR] MOE_SPEED=$MOE_SPEED: Lory·warmup 은 off 만(launch.sh 2b절)" >&2; exit 1
