@@ -5,8 +5,9 @@
 #   체크포인트에서 이어간다(REQUIRE_CKPT=1: 체크포인트가 없으면 launch.sh 가 거부). 전체 파이프라인: runs/lory.sbatch.
 #   기대 파라미터: total 4,753,538,304 / active 683,752,704 / 로그(rank, EP 1) = total (expected_params.json "lory").
 # shellcheck source=lory_warmup.sh
-# micro 2: 4.75B 파라미터가 rank 마다 통째로 있다(bf16 param + fp32 grad ~28GB). E1: micro 1 peak 32.6GiB(옵티마이저 제외).
-_LORY_MB=${MICRO_BATCH:-2}
+# micro 1: 4.75B 파라미터가 rank 마다 통째로 있다(bf16 param + fp32 grad ~28GB, 1노드 smoke 에서 학습 전 47GB).
+#   micro 2 는 1노드 smoke(E2, 12-20)에서 첫 step grad-norm all-reduce 에서 OOM.
+_LORY_MB=${MICRO_BATCH:-1}
 _LORY_EXPERTS=16
 source "$(dirname "${BASH_SOURCE[0]}")/lory_warmup.sh"
 PARAM_KEY=lory
