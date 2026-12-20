@@ -190,10 +190,11 @@ else ARCH_HOOK_ARGS=(); fi
 #   a2a  : full 에서 flex 만 뺀 것 — alltoall dispatcher 그대로 + --moe-router-fusion + --overlap-moe-expert-parallel-comm
 #          + attn CUDA graph + CUDA_DEVICE_MAX_CONNECTIONS=32 + NCCL_GRAPH_REGISTER=0. flex 를 거부하는 chunk 라우팅 프리셋용
 #          (token 1노드 5.99 vs full 5.87 s/step, runs/speed/REPORT.md Phase 2 #3; 프리셋별 smoke: runs/speed/REPORT_F4.md).
-#   a2a_nocg: a2a 에서 attn CUDA graph(와 NCCL_GRAPH_REGISTER=0)를 뺀 것. CUDA graph 를 거부하는 프리셋용
-#          (ours_*: --chunk-marker-interval 이 거부, stepped: _validate_moe_stepped 가 거부).
+#   a2a_nocg: a2a 에서 attn CUDA graph(와 NCCL_GRAPH_REGISTER=0)를 뺀 것. CUDA graph 를 거부하는 ours_* 용
+#          (--chunk-marker-interval 이 거부). stepped 에는 못 쓴다(EP overlap 이 생성기를 건너뜀 — 아래 off 줄).
 #   graph: attn CUDA graph 만(+ NCCL_GRAPH_REGISTER=0). Lory 용으로 만들었으나 _validate_moe_lory 가 CUDA graph 를 거부해 못 쓴다(F4).
-#   off: 아무것도 안 바꿈. stepped 도 off(F4: flex·CUDA graph 는 config 가 거부, EP overlap 은 생성기를 건너뛰어 틀린 라우팅 후 assert).
+#   off: 아무것도 안 바꿈. stepped·Lory 는 off 만 허용(아래 검사가 다른 값을 거부; F4: stepped 는 flex·CUDA graph 를 config 가 거부하고
+#        EP overlap 은 생성기를 건너뛰어 틀린 라우팅 후 assert, Lory 는 CUDA graph 를 config 가 거부하고 dispatcher 가 없다).
 #   NCCL_GRAPH_REGISTER=0: expandable_segments 와 CUDA graph 를 같이 쓰려면 필요(arguments.py assert).
 # ---------------------------------------------------------------------------------------------
 # MOE_EP: --expert-model-parallel-size 8 인 프리셋의 EP 를 바꾼다(PARAM_KEY -> <key>_ep<k>, expected_params.json).
@@ -206,6 +207,13 @@ if [ -n "${MOE_EP:-}" ]; then
   if [ "$MOE_EP" != 8 ]; then MOE_ARGS[_ep_i]=$MOE_EP; PARAM_KEY=${PARAM_KEY}_ep${MOE_EP}; fi
 fi
 SPEED=${MOE_SPEED:-$PRESET_SPEED}
+if [ "$SPEED" != off ]; then
+  for a in "${MOE_ARGS[@]}"; do
+    case "$a" in --moe-stepped|--moe-lory)
+      echo "[ERROR] MOE_SPEED/PRESET_SPEED=$SPEED: $a 프리셋($PRESET)은 off 만 허용(launch.sh 2b절)" >&2; exit 1 ;;
+    esac
+  done
+fi
 CDMC=1; SPEED_ENV=()
 case "$SPEED" in
   off) ;;

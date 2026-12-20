@@ -206,6 +206,12 @@ def test_config_validation():
             _cfg(**bad)
 
 
+def test_config_rejects_ep_overlap():
+    """F4: the EP-overlap schedule skips the generator (TransformerBlock.forward)."""
+    with pytest.raises(ValueError, match="overlap_moe_expert_parallel_comm is not supported"):
+        _cfg(overlap_moe_expert_parallel_comm=True)
+
+
 # ---------------------------------------------------------------------------------------------
 # D2 fix round 1: per-layer MuonH blocks, routed scale
 # ---------------------------------------------------------------------------------------------

@@ -2457,6 +2457,10 @@ class TransformerConfig(ModelParallelConfig):
             problems.append("activation recompute of the block / MoE layers is not supported")
         if self.cuda_graph_impl != 'none':
             problems.append("CUDA graphs are not supported")
+        if self.overlap_moe_expert_parallel_comm:
+            # The overlapped (combined-1F1B) schedule runs the layers without TransformerBlock.forward,
+            # where the mask generator runs: stale masks, no generator grad (F4 smoke).
+            problems.append("overlap_moe_expert_parallel_comm is not supported")
         if problems:
             raise ValueError("Stepped MoE (moe_stepped) config error: " + "; ".join(problems))
 
