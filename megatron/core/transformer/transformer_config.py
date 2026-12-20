@@ -1293,6 +1293,11 @@ class TransformerConfig(ModelParallelConfig):
     """Stepped MoE segment length: segment s = tokens [seg*s, seg*s + seg - 1], routed by the
     hidden state of token seg*s (causal)."""
 
+    moe_stepped_routed_scale: float = 1.0
+    """Stepped MoE: constant multiplier on the routed (non-shared) expert sum. 1.0 = paper (sum of
+    the k selected experts without routing weights); 1/k gives the routed branch the scale of a
+    normalized top-k mixture."""
+
     stepped_eps_rel: float = 0.1
     """Stepped MoE SoftTopK temperature: ε = stepped_eps_rel * std(generator logits) (detached,
     over all segments / layers / experts of the call, floored at 1e-4). Replaces the paper's fixed
@@ -2394,6 +2399,8 @@ class TransformerConfig(ModelParallelConfig):
             problems.append("moe_stepped_segment_size must be >= 1")
         if self.stepped_eps_rel <= 0:
             problems.append("stepped_eps_rel must be > 0")
+        if self.moe_stepped_routed_scale <= 0:
+            problems.append("moe_stepped_routed_scale must be > 0")
         if self.moe_chunk_size is not None:
             problems.append("moe_chunk_size (chunk routing) cannot be combined with moe_stepped")
         if self.tensor_model_parallel_size > 1 or self.sequence_parallel:

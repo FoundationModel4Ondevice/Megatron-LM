@@ -155,6 +155,12 @@ class SteppedMaskGenerator(torch.nn.Module):
         setattr(self.weight, 'sequence_parallel', False)
         if skip_muon:
             setattr(self.weight, 'use_muon', False)
+        else:
+            # Same MuonH treatment as the per-layer routers: Newton-Schulz and hyperball radius per
+            # [num_experts, hidden] block (one block = one MoE layer's gate), not on the whole
+            # [L_moe * E, hidden] matrix (that would couple the layers' updates and let the norm
+            # migrate between them).
+            setattr(self.weight, 'hyperball_head_split', (0, num_experts))
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """``hidden_states [S, B, H]`` -> fp32 logits ``[S/seg, B, L_moe, E]`` from rows
@@ -220,8 +226,13 @@ def _expand_segments(x: torch.Tensor, segment_size: int) -> torch.Tensor:
     return x.unsqueeze(1).expand(ns, segment_size, b, *rest).reshape(ns * segment_size * b, *rest)
 
 
-def stepped_layer_route(routing: SteppedRouting, layer: int, num_experts: int):
+def stepped_layer_route(
+    routing: SteppedRouting, layer: int, num_experts: int, routed_scale: float = 1.0
+):
     """Token-level routing of MoE layer ``layer`` (0-based among the MoE layers).
+
+    ``routed_scale`` (``moe_stepped_routed_scale``) is a constant multiplier on the routed expert
+    sum: probs are ``routed_scale`` (forward) on the selected experts. 1.0 = paper.
 
     Returns ``(probs [N, E] fp32, routing_map [N, E] bool, lam_tok [N, E], logits_seg [Ns*B, E])``
     with ``N = S * B``. ``routing_map`` comes from the top-k indices of λ only. ``probs`` is
@@ -233,6 +244,8 @@ def stepped_layer_route(routing: SteppedRouting, layer: int, num_experts: int):
     idx = routing.idx[:, :, layer]  # [Ns, B, k]
     hard = torch.zeros(lam.shape, dtype=torch.bool, device=lam.device).scatter_(-1, idx, True)
     probs_seg = hard.to(lam.dtype) + (lam - lam.detach())
+    if routed_scale != 1.0:
+        probs_seg = probs_seg * routed_scale
     probs = _expand_segments(probs_seg, seg)
     routing_map = _expand_segments(hard, seg)
     lam_tok = _expand_segments(lam, seg)
@@ -409,7 +422,7 @@ class SteppedRouter(TopKRouter):
         layer = self.layer_number - self.first_moe_layer
         assert 0 <= layer < routing.lam.shape[2], (self.layer_number, self.first_moe_layer)
         probs, routing_map, lam_tok, logits_seg = stepped_layer_route(
-            routing, layer, self.config.num_moe_experts
+            routing, layer, self.config.num_moe_experts, self.config.moe_stepped_routed_scale
         )
 
         pad = None if padding_mask is None else padding_mask.reshape(-1).bool()

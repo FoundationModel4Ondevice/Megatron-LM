@@ -35,12 +35,13 @@ def model_parallel():
     Utils.destroy_model_parallel()
 
 
-def _config(num_layers=3, n_dense=1, aux=1e-2, z=1e-3, lb="global_aux_loss", **kw):
+def _config(num_layers=3, n_dense=1, aux=1e-2, z=1e-3, lb="global_aux_loss",
+            params_dtype=torch.float32, **kw):
     from megatron.core.transformer.transformer_config import TransformerConfig
 
     return TransformerConfig(
         num_layers=num_layers, hidden_size=H, num_attention_heads=4, num_query_groups=2,
-        kv_channels=16, use_cpu_initialization=True, params_dtype=torch.float32,
+        kv_channels=16, use_cpu_initialization=True, params_dtype=params_dtype,
         hidden_dropout=0.0, attention_dropout=0.0, add_bias_linear=False,
         num_moe_experts=E, moe_ffn_hidden_size=32, moe_router_topk=K,
         moe_shared_expert_intermediate_size=48,
@@ -143,10 +144,12 @@ def _te_grouped_moe_layer(cfg, layer_number):
     return MoELayer(cfg, sub, layer_number=layer_number).cuda().train()
 
 
-def test_moe_output_is_unweighted_sum_grouped_permute_fusion(model_parallel, monkeypatch):
+@pytest.mark.parametrize("scale", [1.0, 0.25])
+def test_moe_output_is_unweighted_sum_grouped_permute_fusion(model_parallel, monkeypatch, scale):
     """Preset path (TEGroupedMLP + permute fusion): the experts receive permuted probs that are
-    exactly 1.0, and the output is shared + the plain sum of the selected experts' outputs
-    (expert outputs f_e recovered from pair runs of the same layer: o(a,b) = f_a + f_b)."""
+    exactly ``moe_stepped_routed_scale`` (1.0 = paper), and the output is shared + scale x the
+    plain sum of the selected experts' outputs (expert outputs f_e recovered at scale 1.0 from
+    pair runs of the same layer: o(a,b) = shared + f_a + f_b)."""
     cfg = _config(moe_grouped_gemm=True, moe_permute_fusion=True)
     layer = _te_grouped_moe_layer(cfg, 2)
     assert type(layer.experts).__name__ == "TEGroupedMLP"
@@ -183,16 +186,18 @@ def test_moe_output_is_unweighted_sum_grouped_permute_fusion(model_parallel, mon
     g = torch.Generator(device="cuda").manual_seed(5)
     idx = torch.rand(ns, B, 2, E, device="cuda", generator=g).topk(K, -1).indices
     seen.clear()
+    monkeypatch.setattr(cfg, "moe_stepped_routed_scale", scale)
     got = run(idx)
     assert len(seen) == 1 and seen[0].numel() > 0
-    assert torch.equal(seen[0], torch.ones_like(seen[0]))  # dispatcher multiplies by exactly 1
+    # the dispatcher multiplies by exactly the routed scale (1.0 = no routing weights)
+    assert torch.equal(seen[0], torch.full_like(seen[0], scale))
     sel = torch.zeros(ns, B, 2, E, dtype=torch.bool, device="cuda").scatter_(-1, idx, True)
     rmap = st._expand_segments(sel[:, :, 0], SEG)
-    ref = shared + sum(rmap[:, e : e + 1].float() * f[e] for e in range(E))
-    scale = (got - shared).abs().max().item()
+    ref = shared + scale * sum(rmap[:, e : e + 1].float() * f[e] for e in range(E))
+    mag = (got - shared).abs().max().item()
     err = (got - ref).abs().max().item()
-    print(f"grouped unweighted sum: max err {err:.2e} (routed output scale {scale:.2e})")
-    assert scale > 1e-3 and err <= 1e-3 * scale
+    print(f"grouped unweighted sum x{scale}: max err {err:.2e} (routed output {mag:.2e})")
+    assert mag > 1e-3 and err <= 1e-6
 
 
 def test_router_rejects_missing_or_stale_routing(model_parallel):
@@ -331,3 +336,90 @@ def test_generator_gets_grad(model_parallel, which):
     assert tr._count == 1
     std, eps, frozen = (tr._sums / tr._count).tolist()
     assert std > 0 and eps == pytest.approx(max(0.1 * std, 1e-4), rel=1e-4) and 0 <= frozen <= 1
+
+
+# ---------------------------------------------------------------------------------------------
+# Optimizer: MuonH treats the generator per MoE layer (one [E, H] block each), like the routers
+# ---------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("split", [True, False], ids=["per_layer", "neg_control_whole_matrix"])
+def test_muonh_generator_per_layer_blocks(split, monkeypatch):
+    """Run path (bf16, layer-wise distributed MuonH): the generator tensor MuonH steps carries
+    hyperball_head_split = (0, E), gets one radius per MoE layer, and after steps every [E, H]
+    block keeps its own norm. Negative control: without the tag (whole-matrix hyperball) the
+    block norms drift."""
+    from megatron.core.distributed import DistributedDataParallelConfig
+    from megatron.core.optimizer import get_megatron_optimizer
+    from megatron.core.optimizer.muonh import TensorParallelMuonH
+    from megatron.training.training import wrap_model_chunks_with_ddp
+    from tests.unit_tests.optimizer.test_muonh import _recipe_config
+
+    import megatron.core.transformer.moe.moe_logging as moe_logging
+
+    # The global MoE metrics tracker keeps entries sized by the first model's num_layers (3 in
+    # earlier tests); this model has 4 layers, so start from a fresh tracker.
+    monkeypatch.setattr(moe_logging, "_MOE_METRICS_TRACKER", None)
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        cfg = _config(num_layers=4, n_dense=1, bf16=True, params_dtype=torch.bfloat16,
+                      moe_grouped_gemm=True)
+        seq = 2 * SEG
+        model = _tiny_gpt(cfg, seq)
+        if not split:
+            del model.decoder.stepped_generator.weight.hyperball_head_split
+        (ddp_model,) = wrap_model_chunks_with_ddp(
+            [model], cfg, DistributedDataParallelConfig(use_distributed_optimizer=True),
+            use_layer_wise_distributed_optimizer=True,
+        )
+        opt = get_megatron_optimizer(
+            config=_recipe_config(bf16=True, use_distributed_optimizer=True),
+            model_chunks=[ddp_model], use_gloo_process_groups=True,
+        )
+
+        def walk(o):
+            for sub in getattr(o, "chained_optimizers", None) or [o]:
+                inner = getattr(sub, "optimizer", sub)
+                if inner is sub:
+                    yield inner
+                else:
+                    yield from walk(inner)
+
+        n_moe = 3
+        shape = (n_moe * E, H)
+
+        def gen_tensors():
+            out = []
+            for m in walk(opt):
+                if isinstance(m, TensorParallelMuonH):
+                    for g in m.param_groups:
+                        out += [(m, t) for t in g["params"] if tuple(t.shape) == shape]
+            return out
+
+        found = gen_tensors()
+        assert len(found) == 1, [tuple(t.shape) for _, t in found]
+        m, t = found[0]
+        assert getattr(t, "hyperball_head_split", None) == ((0, E) if split else None)
+        before = t.detach().float().view(n_moe, E, H).norm(dim=(1, 2)).clone()
+        for step in range(3):
+            tokens = torch.randint(0, 500, (2, seq), device="cuda")
+            pos = torch.arange(seq, device="cuda").unsqueeze(0).expand(2, -1)
+            ddp_model.zero_grad_buffer()
+            opt.zero_grad()
+            out = ddp_model(tokens, pos, None, labels=tokens)
+            out.float().mean().backward()
+            ddp_model.finish_grad_sync()
+            ok, _, _ = opt.step()
+            assert ok
+        r = m.get_hyperball_radius(t)
+        after = t.detach().float().view(n_moe, E, H).norm(dim=(1, 2))
+        drift = ((after - before).abs() / before).max().item()
+        print(f"split={split} block norms before {before.tolist()} after {after.tolist()} "
+              f"max rel drift {drift:.2e}")
+        if split:
+            assert r is not None and r.numel() == n_moe, r
+            torch.testing.assert_close(r.float(), before, rtol=1e-5, atol=0)
+            assert drift <= 1e-6
+        else:
+            assert r is not None and r.numel() == 1, r
+            assert drift > 1e-5  # ~1e-4 after 3 steps at lr 5e-3 vs ~1e-7 split
+    finally:
+        Utils.destroy_model_parallel()

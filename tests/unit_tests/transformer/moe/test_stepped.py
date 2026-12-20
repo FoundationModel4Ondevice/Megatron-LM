@@ -204,3 +204,31 @@ def test_config_validation():
     ):
         with pytest.raises(ValueError, match=match):
             _cfg(**bad)
+
+
+# ---------------------------------------------------------------------------------------------
+# D2 fix round 1: per-layer MuonH blocks, routed scale
+# ---------------------------------------------------------------------------------------------
+def test_generator_muonh_split_per_moe_layer():
+    """MuonH sees the generator as L_moe blocks of [E, H] (like the per-layer router gates);
+    with skip-muon it is excluded from Muon and carries no split tag."""
+    gen = SteppedMaskGenerator(HID, L_MOE, NE, segment_size=SEG)
+    assert gen.weight.hyperball_head_split == (0, NE)
+    assert getattr(gen.weight, "use_muon", True) is True
+    gen2 = SteppedMaskGenerator(HID, L_MOE, NE, segment_size=SEG, skip_muon=True)
+    assert gen2.weight.use_muon is False and not hasattr(gen2.weight, "hyperball_head_split")
+
+
+@pytest.mark.parametrize("scale", [1.0, 0.25])
+def test_layer_route_routed_scale(scale):
+    """probs forward = routed_scale exactly on the selected experts (0 elsewhere); backward =
+    routed_scale x grad of λ."""
+    torch.manual_seed(3)
+    logits = (torch.randn(4, 2, L_MOE, NE) * 2).requires_grad_()
+    r = compute_stepped_routing(logits, KK, 0.1, SEG)
+    probs, rmap, lam_tok, _ = stepped_layer_route(r, 0, NE, routed_scale=scale)
+    assert torch.equal(probs.detach(), rmap.float() * scale)
+    w = torch.randn_like(probs)
+    g1 = torch.autograd.grad((w * probs).sum(), logits, retain_graph=True)[0]
+    g2 = torch.autograd.grad((w * lam_tok).sum(), logits)[0]
+    torch.testing.assert_close(g1, scale * g2)
