@@ -20,7 +20,10 @@ from megatron.core.transformer.moe import chunk_router as cr
 from megatron.core.transformer import marker_attention as ma
 from megatron.core.transformer.moe import stepped as st
 from megatron.core.transformer.moe.moe_layer import MoELayer, MoESubmodules
-from megatron.core.transformer.moe.moe_logging import get_expert_load_tracker
+from megatron.core.transformer.moe.moe_logging import (
+    destroy_moe_metrics_tracker,
+    get_expert_load_tracker,
+)
 from megatron.core.transformer.moe.moe_utils import (
     MoEAuxLossAutoScaler,
     fused_topk_with_score_function_supports_qb,
@@ -54,6 +57,7 @@ def model_parallel():
     st.set_stepped_routing(None)
     st.get_stepped_stats_tracker().clear()
     get_expert_load_tracker().clear()
+    destroy_moe_metrics_tracker()
     MoEAuxLossAutoScaler.main_loss_backward_scale = None
     Utils.destroy_model_parallel()
 
@@ -157,6 +161,80 @@ def test_chunk_router_qb_external_anchors(model_parallel):
     ref = _ref_hist(gathered[~shared], router.expert_bias, router.qb_bin_bounds)
     assert torch.equal(router.qb_histogram, ref)
     assert torch.equal(probs[shared], torch.zeros_like(probs[shared]))
+
+
+def _spy_topk(monkeypatch):
+    import megatron.core.transformer.moe.router as router_mod
+
+    seen = []
+    orig = router_mod.topk_routing_with_score_function
+
+    def spy(*a, **k):
+        seen.append((k.get("fused", False), k.get("qb_count_mask") is not None,
+                     k.get("qb_histogram") is not None))
+        return orig(*a, **k)
+
+    monkeypatch.setattr(router_mod, "topk_routing_with_score_function", spy)
+    return seen
+
+
+def test_qb_fusion_path_selection(model_parallel, monkeypatch):
+    """Pins when global-batch QB runs the fused TE router (F6 review M3):
+    * token router (no padding mask), router fusion, training: fused, histogram, no count mask;
+    * chunk router (shared-only rows masked), router fusion, training: UNFUSED with the count mask;
+    * chunk router, eval / no grad: fused, no histogram."""
+    if not fused_topk_with_score_function_supports_qb:
+        pytest.skip("TE without fused QB")
+    seen = _spy_topk(monkeypatch)
+    x = torch.randn(S, 2, H, device="cuda")
+    tok_cfg = TransformerConfig(
+        num_layers=1, hidden_size=H, num_attention_heads=4, num_moe_experts=E,
+        moe_ffn_hidden_size=16, moe_shared_expert_intermediate_size=16,
+        use_cpu_initialization=True, moe_router_topk=K, moe_router_dtype="fp32",
+        moe_token_dispatcher_type="alltoall", add_bias_linear=False, moe_router_fusion=True, **QB,
+    )
+    sub = get_submodules(get_gpt_layer_local_submodules(num_experts=E).mlp)
+    tok = MoELayer(tok_cfg, sub, layer_number=1).cuda().train().router
+    assert type(tok).__name__ == "TopKRouter"
+    tok(x)
+    assert seen == [(True, False, True)]
+    seen.clear()
+    chunk = _router(_chunk_cfg(16, "mean", moe_router_fusion=True))
+    chunk(x)
+    assert seen == [(False, True, True)]
+    seen.clear()
+    chunk.eval()
+    with torch.no_grad():
+        chunk(x)
+    assert seen == [(True, False, False)]
+
+
+def test_stepped_router_histogram_gate(model_parallel):
+    """SteppedRouter._qb_select accumulates the K3 histogram only in a training forward with grad
+    (F6 review M4): eval and no-grad leave it untouched; padding segments are not counted."""
+    cfg = _stepped_cfg()
+    sub = get_submodules(get_gpt_layer_local_submodules(num_experts=E).mlp)
+    layer = MoELayer(cfg, sub, layer_number=2).cuda()
+    router = layer.router
+    assert isinstance(router, st.SteppedRouter)
+    ns, b = 4, 2
+    logits = torch.randn(ns, b, 2, E, device="cuda")
+    st.set_stepped_routing(st.compute_stepped_routing(logits, K, 0.1, SEG))
+    x = torch.randn(ns * SEG, b, 64, device="cuda")
+    router.eval()
+    router(x)
+    assert int(router.qb_histogram.sum()) == 0
+    router.train()
+    with torch.no_grad():
+        router(x)
+    assert int(router.qb_histogram.sum()) == 0
+    router(x)
+    assert int(router.qb_histogram.sum()) == ns * b * E
+    pad = torch.zeros(ns * SEG, b, dtype=torch.bool, device="cuda")
+    pad[:SEG, 0] = True  # the first segment of sample 0 is padding
+    router.qb_histogram.zero_()
+    router(x, padding_mask=pad)
+    assert int(router.qb_histogram.sum()) == (ns * b - 1) * E
 
 
 def test_chunk_router_qb_bias_update_balances(model_parallel):

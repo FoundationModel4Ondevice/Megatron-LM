@@ -14,7 +14,10 @@ from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_submodu
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.transformer.moe.chunk_router import ChunkTopKRouter, pool_anchor_logits
 from megatron.core.transformer.moe.moe_layer import MoELayer, MoESubmodules
-from megatron.core.transformer.moe.moe_logging import get_expert_load_tracker
+from megatron.core.transformer.moe.moe_logging import (
+    destroy_moe_metrics_tracker,
+    get_expert_load_tracker,
+)
 from megatron.core.transformer.moe.moe_utils import MoEAuxLossAutoScaler
 from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.spec_utils import get_submodules
@@ -96,6 +99,9 @@ class TestChunkTopKRouter:
 
     def teardown_method(self, method):
         MoEAuxLossAutoScaler.main_loss_backward_scale = None
+        # The metrics tracker sizes its per-layer values at the first record (num_layers=1 here);
+        # a later test file with more layers would index past it (F6 review M5).
+        destroy_moe_metrics_tracker()
         Utils.destroy_model_parallel()
 
     def test_moe_layer_picks_chunk_router(self):
