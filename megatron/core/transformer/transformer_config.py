@@ -1303,6 +1303,16 @@ class TransformerConfig(ModelParallelConfig):
     over all segments / layers / experts of the call, floored at 1e-4). Replaces the paper's fixed
     ε = 0.03, which with the exact SoftTopK solve freezes the router as the logit scale grows."""
 
+    moe_lory: bool = False
+    """Lory (arXiv 2405.03133 §3.1, Algorithm 1): the MoE layers of moe_layer_freq become LoryMLP
+    (megatron/core/transformer/moe/lory.py): num_moe_experts SwiGLU experts of width
+    moe_ffn_hidden_size soft-merged per segment of moe_lory_segment_size tokens with
+    softmax(router(mean of the previous segment's MLP input)) (segment 0: its own mean,
+    stop-gradient), plus the shared expert. No aux / z-loss, no token dispatch, EP = TP = CP = 1."""
+
+    moe_lory_segment_size: int = 256
+    """Lory segment length T (paper 256). Must divide the sequence length."""
+
     moe_expert_capacity_factor: Optional[float] = None
     """moe_expert_capacity_factor (float): The capacity factor for each expert, None means no token
     will be dropped. The default is None."""
@@ -2449,6 +2459,52 @@ class TransformerConfig(ModelParallelConfig):
             problems.append("CUDA graphs are not supported")
         if problems:
             raise ValueError("Stepped MoE (moe_stepped) config error: " + "; ".join(problems))
+
+    def _validate_moe_lory(self) -> None:
+        """Raise ValueError if moe_lory is set with a feature Lory does not support."""
+        if not self.moe_lory:
+            return
+        problems = []
+        if self.num_moe_experts is None or self.moe_ffn_hidden_size is None:
+            problems.append("needs num_moe_experts and moe_ffn_hidden_size")
+        if self.moe_lory_segment_size < 1:
+            problems.append("moe_lory_segment_size must be >= 1")
+        if not self.gated_linear_unit or self.activation_func is not F.silu:
+            problems.append("needs SwiGLU (gated_linear_unit with silu)")
+        if self.add_bias_linear:
+            problems.append("linear biases are not supported")
+        if self.moe_stepped or self.moe_chunk_size is not None:
+            problems.append("cannot be combined with moe_stepped / chunk routing")
+        if self.expert_model_parallel_size > 1 or self.expert_tensor_parallel_size not in (
+            None,
+            1,
+        ):
+            problems.append("expert parallelism is not supported (EP = ETP = 1)")
+        if self.tensor_model_parallel_size > 1 or self.sequence_parallel:
+            problems.append("tensor / sequence parallelism is not supported")
+        if self.context_parallel_size > 1:
+            problems.append("context parallelism is not supported (segments need the sequence)")
+        lb_types = self.moe_router_load_balancing_type
+        lb_types = [lb_types] if isinstance(lb_types, str) else list(lb_types)
+        aux = self.moe_aux_loss_coeff
+        aux = [aux] if not isinstance(aux, (list, tuple)) else list(aux)
+        if any(t != 'none' for t in lb_types) or any(c for c in aux):
+            problems.append(
+                "no load-balancing loss (paper): set moe_router_load_balancing_type='none' "
+                "and moe_aux_loss_coeff=0"
+            )
+        if self.moe_z_loss_coeff is not None:
+            problems.append("no z-loss (paper): leave moe_z_loss_coeff unset")
+        if self.moe_log_expert_load:
+            problems.append("moe_log_expert_load has no meaning for Lory (no token routing)")
+        if self.mlp_chunks_for_training != 1:
+            problems.append("mlp_chunks_for_training > 1 would cut segments")
+        if self.mtp_num_layers:
+            problems.append("multi-token prediction is not supported")
+        if self.cuda_graph_impl != 'none':
+            problems.append("CUDA graphs are not supported")
+        if problems:
+            raise ValueError("Lory (moe_lory) config error: " + "; ".join(problems))
 
     def __post_init__(self):
         """Python dataclass method that is used to modify attributes after initialization.
@@ -3758,6 +3814,7 @@ class TransformerConfig(ModelParallelConfig):
 
         self._validate_moe_chunk_routing()
         self._validate_moe_stepped()
+        self._validate_moe_lory()
 
         if self.moe_expert_capacity_factor is not None:
             if self.moe_expert_capacity_factor < 0:

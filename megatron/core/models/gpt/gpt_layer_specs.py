@@ -1,4 +1,5 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+import copy
 import warnings
 from functools import partial
 from typing import Optional, Union
@@ -632,6 +633,21 @@ def get_gpt_decoder_layer_specs(
             use_kitchen_attention=config.use_kitchen_attention,
             kitchen_attention_backend=config.kitchen_attention_backend,
         )
+
+    if getattr(config, "moe_lory", False):
+        # Lory: the MoE layers keep their spec (separate pre-MLP norm, attention) and only swap
+        # the MLP for LoryMLP (segment-merged experts + shared expert).
+        from megatron.core.models.gpt.moe_module_specs import get_lory_module_spec_for_backend
+
+        assert use_transformer_engine or config.transformer_impl != "inference_optimized", (
+            "moe_lory is not supported with transformer_impl='inference_optimized'"
+        )
+        lory_backend = get_backend_from_config(
+            config, transformer_impl=_base_backend_name(config, use_transformer_engine)
+        )
+        moe_layer_spec = copy.copy(moe_layer_spec)
+        moe_layer_spec.submodules = copy.copy(moe_layer_spec.submodules)
+        moe_layer_spec.submodules.mlp = get_lory_module_spec_for_backend(lory_backend)
 
     # Parse config.moe_layer_freq to determine the pattern of expert/dense layers.
     # 0 stands for dense layers, 1 stands for expert layers.

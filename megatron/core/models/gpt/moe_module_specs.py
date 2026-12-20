@@ -90,6 +90,26 @@ def get_moe_module_spec_for_backend(
     )
 
 
+def get_lory_module_spec_for_backend(backend: BackendSpecProvider) -> MlpBuilder:
+    """Lory MoE layer (``moe_lory``): segment-merged SwiGLU experts + the shared expert.
+
+    The shared expert is built exactly as for :class:`MoELayer` (same builder, same submodules).
+    """
+    from megatron.core.transformer.moe.lory import LoryMLP, LoryMLPSubmodules
+
+    mlp = MLPSubmodules(
+        linear_fc1=backend.column_parallel_linear(),
+        linear_fc2=backend.row_parallel_linear(),
+        activation_func=backend.activation_func(),
+    )
+    return partial(
+        LoryMLP,
+        submodules=LoryMLPSubmodules(
+            shared_experts=partial(_build_shared_experts, submodules=mlp)
+        ),
+    )
+
+
 def get_inference_optimized_moe_spec() -> MlpBuilder:
     """MoE module spec for inference-optimized transformer impl.
 

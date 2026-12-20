@@ -1667,6 +1667,22 @@ def validate_args(args, defaults={}):
             "--moe-stepped does not support packed sequences: segments must not cross samples"
         )
 
+    # Lory (segment-merged experts): the rest is checked in TransformerConfig._validate_moe_lory.
+    if getattr(args, 'moe_lory', False):
+        seg = args.moe_lory_segment_size
+        assert args.num_experts is not None, "--moe-lory needs --num-experts"
+        assert seg >= 1 and args.seq_length % seg == 0, (
+            f"--moe-lory-segment-size {seg} must divide --seq-length {args.seq_length}"
+        )
+        assert args.moe_shared_expert_intermediate_size is not None, (
+            "--moe-lory needs the shared expert (--moe-shared-expert-intermediate-size)"
+        )
+        assert args.expert_model_parallel_size == 1, "--moe-lory has no expert parallelism (EP 1)"
+        assert args.sequence_packing_scheduler is None and not args.use_varlen_dataset \
+            and not args.sft, (
+            "--moe-lory does not support packed sequences: segments must not cross samples"
+        )
+
     # Expert parallelism check
     if args.expert_model_parallel_size  > 1:
         assert args.num_experts is not None, "num_experts must be non None to use expert model parallelism"
