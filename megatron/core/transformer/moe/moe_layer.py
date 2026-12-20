@@ -321,7 +321,17 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
 
         # Initialize router. moe_chunk_size swaps the stock TopKRouter for chunk routing.
         router_cls = self.submodules.router
-        if self.config.moe_chunk_size is not None:
+        if self.config.moe_stepped:
+            # Stepped MoE: the masks come from the block's mask generator (no gate weights).
+            from megatron.core.transformer.moe.stepped import SteppedRouter
+
+            if router_cls is not TopKRouter and router_cls is not SteppedRouter:
+                raise ValueError(
+                    "moe_stepped needs the TopKRouter spec, got "
+                    f"{getattr(router_cls, '__name__', router_cls)}"
+                )
+            router_cls = SteppedRouter
+        elif self.config.moe_chunk_size is not None:
             from megatron.core.transformer.moe.chunk_router import ChunkTopKRouter
 
             if router_cls is not TopKRouter and router_cls is not ChunkTopKRouter:

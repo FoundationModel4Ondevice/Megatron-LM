@@ -3956,6 +3956,11 @@ def training_log(
     # First-MoE-layer global expert load (--moe-log-expert-load); collective, so every rank calls it.
     if cfg.model.transformer.moe_log_expert_load:
         moe_log_string += get_expert_load_tracker().report(iteration, writer, wandb_writer)
+    # Stepped MoE generator statistics (stepped/logit_std, eps, frozen_frac); collective.
+    if getattr(cfg.model.transformer, 'moe_stepped', False):
+        from megatron.core.transformer.moe.stepped import get_stepped_stats_tracker
+
+        moe_log_string += get_stepped_stats_tracker().report(iteration, writer, wandb_writer)
 
     # Log MTP metrics.
     if cfg.model.transformer.mtp_num_layers is not None:
@@ -5573,6 +5578,9 @@ def train(
                 energy_monitor.resume()
             get_moe_metrics_tracker().clear()
             get_expert_load_tracker().clear()
+            from megatron.core.transformer.moe.stepped import get_stepped_stats_tracker
+
+            get_stepped_stats_tracker().clear()
 
         # Miscellaneous post-training-step functions (e.g., FT heartbeats, GC).
         # Some of these only happen at specific iterations. Capture updated FLOPs accumulator

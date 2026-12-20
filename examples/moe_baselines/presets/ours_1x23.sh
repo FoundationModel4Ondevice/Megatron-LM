@@ -22,6 +22,4 @@ EXTRA_ARGS+=(
   --chunk-marker-split-attention
   --chunk-marker-move-last
 )
-# split attention 은 할당자 단편화로 OOM 이 날 수 있다(C2: dense micro 4 가 8.3GiB logits 할당에서 실패) → expandable segments.
-#   launch.sh 가 이 값을 srun/torchrun 환경으로 넘긴다.
-export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
+# (split attention 의 할당자 단편화 OOM 대책 expandable_segments 는 launch.sh 가 모든 프리셋에 켠다.)

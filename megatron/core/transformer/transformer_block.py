@@ -332,6 +332,53 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
         )
         self._build_layers()
         self.num_layers_per_pipeline_rank = len(self.layers)
+        self._build_stepped_generator()
+
+    def _build_stepped_generator(self):
+        """Stepped MoE (``moe_stepped``): the mask generator, run after the last dense layer."""
+        self.stepped_generator = None
+        self.stepped_after_layer = None
+        if not getattr(self.config, 'moe_stepped', False):
+            return
+        from megatron.core.transformer.moe.stepped import SteppedMaskGenerator
+
+        freq = self.config.moe_layer_freq
+        n_dense = next(i for i, f in enumerate(freq) if f)
+        assert len(self.layers) == self.config.num_layers, "moe_stepped needs PP = 1"
+        self.stepped_after_layer = n_dense  # 1-based number of the last dense layer
+        self.stepped_generator = SteppedMaskGenerator(
+            hidden=self.config.hidden_size,
+            num_moe_layers=len(freq) - n_dense,
+            num_experts=self.config.num_moe_experts,
+            segment_size=self.config.moe_stepped_segment_size,
+            init_method=self.config.init_method if self.config.perform_initialization else None,
+            params_dtype=self.config.params_dtype,
+            skip_muon=self.config.moe_router_skip_muon,
+        )
+
+    def _run_stepped_generator(self, hidden_states: Tensor) -> None:
+        """Masks of all MoE layers from the output of the last dense layer (stashed for them)."""
+        from megatron.core.transformer.moe.stepped import (
+            compute_stepped_routing,
+            get_stepped_stats_tracker,
+            set_stepped_routing,
+            stepped_frozen_frac,
+        )
+
+        logits = self.stepped_generator(hidden_states)
+        routing = compute_stepped_routing(
+            logits,
+            self.config.moe_router_topk,
+            self.config.stepped_eps_rel,
+            self.config.moe_stepped_segment_size,
+        )
+        set_stepped_routing(routing)
+        if self.training and torch.is_grad_enabled():
+            get_stepped_stats_tracker().record(
+                logits.detach().std(),
+                routing.eps,
+                stepped_frozen_frac(routing.lam, self.config.moe_router_topk),
+            )
 
     def _build_layers(self):
         # Transformer layers.
@@ -687,6 +734,11 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
             else [None] * len(self.layers)
         )
 
+        if getattr(self, 'stepped_generator', None) is not None:
+            from megatron.core.transformer.moe.stepped import set_stepped_routing
+
+            set_stepped_routing(None)  # set again after the last dense layer of this forward
+
         with rng_context, outer_quantization_context:
             # Forward pass.
             if self.config.recompute_granularity == 'full' and self.training:
@@ -755,6 +807,11 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                             **extra_layer_kwargs,
                         )
                     observe_layer_residuals(layer, residual_accumulator, hidden_states)
+                    if (
+                        getattr(self, 'stepped_generator', None) is not None
+                        and layer.layer_number == self.stepped_after_layer
+                    ):
+                        self._run_stepped_generator(hidden_states)
                     if mhc_context is not None:
                         mhc_context.finalize(hidden_states)
 

@@ -53,6 +53,9 @@ PRESET_FILE=$HERE/presets/${PRESET}.sh
 
 # shellcheck source=common.sh
 source "$HERE/common.sh"     # DATA_ARGS, TOKENIZER_ARGS, SEQ, GBS, PYTHONPATH, REPO_ROOT
+# 할당자: 모든 프리셋에 같은 설정(런 간 공정성). split attention(ours)은 이게 없으면 단편화로 OOM 이 난다(C2).
+#   srun/torchrun 환경으로 넘긴다(아래 CMD). 바깥에서 PYTORCH_CUDA_ALLOC_CONF 를 주면 그 값을 쓴다.
+export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
 MODEL_ARGS=(); MOE_ARGS=(); EXTRA_ARGS=(); PARAM_KEY=""
 # shellcheck source=presets/dense.sh
 source "$PRESET_FILE"

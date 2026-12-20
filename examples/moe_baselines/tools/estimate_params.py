@@ -71,6 +71,9 @@ PRESETS = {
     # Ours(C3): <chunk> 마커는 vocab 안의 id(128002)라 임베딩이 늘지 않고, 마커 라우팅은 라우터 파라미터를 더하지 않는다.
     'ours_1x23': dict(num_experts=64, topk=4, moe_ffn=768, shared_ffn=1024, ep=8, moe_layer_freq='[0]*1+[1]*23'),
     'ours_6x18': dict(num_experts=64, topk=4, moe_ffn=768, shared_ffn=1024, ep=8, moe_layer_freq='[0]*6+[1]*18'),
+    # Stepped(D2): 층별 gate(18 x 64 x 1280)가 없고 마스크 생성기 Linear(1280 -> 18 x 64)가 있다. 수가 같아서
+    #   gates 항이 그대로 생성기 크기다(18 x 64 x 1280 = 1,474,560): ours_6x18 과 같은 값.
+    'stepped': dict(num_experts=64, topk=4, moe_ffn=768, shared_ffn=1024, ep=8, moe_layer_freq='[0]*6+[1]*18'),
 }
 
 

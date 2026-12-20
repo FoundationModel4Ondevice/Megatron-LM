@@ -1280,6 +1280,24 @@ class TransformerConfig(ModelParallelConfig):
     anchor; anchor -1 = shared experts only (zero routed probs, out of the aux / z-loss /
     expert-load statistics). Needs moe_chunk_pooling='last', moe_chunk_lead=-1 and PP = 1."""
 
+    moe_stepped: bool = False
+    """Stepped MoE (arXiv 2610.07348 §2.3-2.4): a mask generator (one linear layer,
+    hidden -> num_moe_layers x num_experts, in TransformerBlock) reads the output of the last
+    dense layer at the first token of every segment of moe_stepped_segment_size tokens and decides
+    the expert masks of ALL MoE layers at once (SoftTopK, top-k of λ, routed experts summed without
+    routing weights + shared experts). The MoE layers use SteppedRouter (no gate weights). Needs
+    moe_layer_freq = dense layers first, then only MoE layers; PP = TP = CP = 1; dropless; no
+    recompute of the MoE layers; no CUDA graphs."""
+
+    moe_stepped_segment_size: int = 16
+    """Stepped MoE segment length: segment s = tokens [seg*s, seg*s + seg - 1], routed by the
+    hidden state of token seg*s (causal)."""
+
+    stepped_eps_rel: float = 0.1
+    """Stepped MoE SoftTopK temperature: ε = stepped_eps_rel * std(generator logits) (detached,
+    over all segments / layers / experts of the call, floored at 1e-4). Replaces the paper's fixed
+    ε = 0.03, which with the exact SoftTopK solve freezes the router as the logit scale grows."""
+
     moe_expert_capacity_factor: Optional[float] = None
     """moe_expert_capacity_factor (float): The capacity factor for each expert, None means no token
     will be dropped. The default is None."""
@@ -2355,6 +2373,75 @@ class TransformerConfig(ModelParallelConfig):
                 )
         if problems:
             raise ValueError("Chunk routing (moe_chunk_size) config error: " + "; ".join(problems))
+
+    def _validate_moe_stepped(self) -> None:
+        """Raise ValueError if moe_stepped is set with a feature Stepped MoE does not support."""
+        if not self.moe_stepped:
+            return
+        problems = []
+        if self.num_moe_experts is None:
+            problems.append("needs num_moe_experts")
+        freq = self.moe_layer_freq
+        if not isinstance(freq, list) or len(freq) != self.num_layers:
+            problems.append("needs a list moe_layer_freq (dense layers first, e.g. [0]*6+[1]*18)")
+        else:
+            n_dense = next((i for i, f in enumerate(freq) if f), len(freq))
+            if n_dense < 1 or not all(freq[n_dense:]) or n_dense == len(freq):
+                problems.append(
+                    "moe_layer_freq must be >= 1 dense layers followed by only MoE layers"
+                )
+        if self.moe_stepped_segment_size < 1:
+            problems.append("moe_stepped_segment_size must be >= 1")
+        if self.stepped_eps_rel <= 0:
+            problems.append("stepped_eps_rel must be > 0")
+        if self.moe_chunk_size is not None:
+            problems.append("moe_chunk_size (chunk routing) cannot be combined with moe_stepped")
+        if self.tensor_model_parallel_size > 1 or self.sequence_parallel:
+            problems.append("tensor / sequence parallelism is not supported")
+        if self.context_parallel_size > 1:
+            problems.append("context parallelism is not supported")
+        if (
+            self.pipeline_model_parallel_size > 1
+            or self.virtual_pipeline_model_parallel_size is not None
+        ):
+            problems.append("needs pipeline_model_parallel_size=1 (the generator feeds all layers)")
+        lb_types = self.moe_router_load_balancing_type
+        lb_types = [lb_types] if isinstance(lb_types, str) else list(lb_types)
+        bad_lb = [t for t in lb_types if t not in ('global_aux_loss', 'none')]
+        if bad_lb:
+            problems.append(f"moe_router_load_balancing_type {bad_lb} is not supported")
+        if self.moe_router_enable_expert_bias:
+            problems.append("expert bias is not supported")
+        if self.moe_expert_capacity_factor is not None or self.moe_pad_expert_input_to_capacity:
+            problems.append("token dropping / capacity padding is not supported (dropless only)")
+        if self.moe_token_dispatcher_type == 'flex':
+            problems.append("the flex dispatcher is not supported")
+        if self.moe_apply_probs_on_input:
+            problems.append("moe_apply_probs_on_input is not supported")
+        if self.moe_input_jitter_eps is not None:
+            problems.append("moe_input_jitter_eps is not supported")
+        if self.moe_num_hash_layers > 0:
+            problems.append("hash routing layers are not supported")
+        if self.moe_enable_routing_replay:
+            problems.append("routing replay is not supported")
+        if self.moe_router_force_load_balancing or self.moe_router_force_biased is not None:
+            problems.append("forced router load balancing / bias is not supported")
+        if self.mlp_chunks_for_training != 1:
+            problems.append("mlp_chunks_for_training > 1 is not supported")
+        if self.mtp_num_layers:
+            problems.append("multi-token prediction is not supported")
+        if self.calculate_per_token_loss:
+            problems.append("calculate_per_token_loss is not supported")
+        if self.recompute_granularity == 'full' or (
+            self.recompute_granularity == 'selective'
+            and 'moe' in (self.recompute_modules or [])
+        ):
+            # A recompute would re-read the module-level routing outside the checkpoint inputs.
+            problems.append("activation recompute of the block / MoE layers is not supported")
+        if self.cuda_graph_impl != 'none':
+            problems.append("CUDA graphs are not supported")
+        if problems:
+            raise ValueError("Stepped MoE (moe_stepped) config error: " + "; ".join(problems))
 
     def __post_init__(self):
         """Python dataclass method that is used to modify attributes after initialization.
@@ -3663,6 +3750,7 @@ class TransformerConfig(ModelParallelConfig):
                     raise ValueError("moe_router_qb_num_bins must be greater than one.")
 
         self._validate_moe_chunk_routing()
+        self._validate_moe_stepped()
 
         if self.moe_expert_capacity_factor is not None:
             if self.moe_expert_capacity_factor < 0:

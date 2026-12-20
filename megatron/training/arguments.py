@@ -1647,6 +1647,26 @@ def validate_args(args, defaults={}):
             "SFT): chunk anchors must not cross sample boundaries"
         )
 
+    # Stepped MoE (mask generator after the dense layers): the rest is checked in TransformerConfig.
+    if getattr(args, 'moe_stepped', False):
+        seg = args.moe_stepped_segment_size
+        assert args.num_experts is not None, "--moe-stepped needs --num-experts"
+        assert seg >= 1 and args.seq_length % seg == 0, (
+            f"--moe-stepped-segment-size {seg} must divide --seq-length {args.seq_length}"
+        )
+        assert args.moe_shared_expert_intermediate_size is not None, (
+            "--moe-stepped needs shared experts (--moe-shared-expert-intermediate-size)"
+        )
+        assert getattr(args, 'moe_chunk_size', None) is None and not getattr(
+            args, 'chunk_marker_interval', 0
+        ), "--moe-stepped does not combine with chunk routing or <chunk> markers"
+        assert args.pipeline_model_parallel_size == 1, "--moe-stepped needs PP = 1"
+        assert args.moe_expert_capacity_factor is None, "--moe-stepped is dropless only"
+        assert args.sequence_packing_scheduler is None and not args.use_varlen_dataset \
+            and not args.sft, (
+            "--moe-stepped does not support packed sequences: segments must not cross samples"
+        )
+
     # Expert parallelism check
     if args.expert_model_parallel_size  > 1:
         assert args.num_experts is not None, "num_experts must be non None to use expert model parallelism"
