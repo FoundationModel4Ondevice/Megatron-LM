@@ -5130,6 +5130,46 @@ def train(
             cfg.train.train_samples and train_state.consumed_train_samples >= cfg.train.train_samples
         )
 
+    # Paloma validation (megatron/training/paloma_eval.py, --paloma-interval): outside the training
+    # step and its timers, like the eval block below. Forward pre-hooks are toggled only when they
+    # are on (they are off before the first iteration, where param_sync_func is also None).
+    paloma_interval = getattr(args, 'paloma_interval', 0) or 0
+
+    def _paloma_eval_point(iteration):
+        nonlocal pre_hook_enabled
+        from megatron.training.paloma_eval import evaluate_paloma
+
+        if cfg.logger.log_energy:
+            energy_monitor.pause()
+        timers('interval-time').stop()
+        hooks_were_enabled = pre_hook_enabled
+        if hooks_were_enabled:
+            disable_forward_pre_hook(model, optimizer=optimizer)
+            pre_hook_enabled = False
+        if cfg.train.manual_gc and cfg.train.manual_gc_eval:
+            gc.collect()
+        evaluate_paloma(
+            forward_step_func, model, config, iteration,
+            _get_forward_backward_func(pg_collection, config),
+            pg_collection=pg_collection, p2p_communicator=p2p_communicator,
+        )
+        if cfg.train.manual_gc and cfg.train.manual_gc_eval:
+            gc.collect(generation=0)
+        if hooks_were_enabled:
+            enable_forward_pre_hook(model)
+            pre_hook_enabled = True
+        timers('interval-time', log_level=0).start(barrier=True)
+        if cfg.logger.log_energy:
+            energy_monitor.resume()
+        get_moe_metrics_tracker().clear()
+        get_expert_load_tracker().clear()
+        from megatron.core.transformer.moe.stepped import get_stepped_stats_tracker
+
+        get_stepped_stats_tracker().clear()
+
+    if paloma_interval and iteration == 0 and args.paloma_at_start:
+        _paloma_eval_point(iteration)
+
     callback_manager.trigger("on_train_start")
 
     # Run training iterations till done.
@@ -5581,6 +5621,9 @@ def train(
             from megatron.core.transformer.moe.stepped import get_stepped_stats_tracker
 
             get_stepped_stats_tracker().clear()
+
+        if paloma_interval and iteration % paloma_interval == 0:
+            _paloma_eval_point(iteration)
 
         # Miscellaneous post-training-step functions (e.g., FT heartbeats, GC).
         # Some of these only happen at specific iterations. Capture updated FLOPs accumulator

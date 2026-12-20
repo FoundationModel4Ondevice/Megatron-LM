@@ -1523,6 +1523,18 @@ def validate_args(args, defaults={}):
         args.moe_ffn_hidden_size = args.ffn_hidden_size
         warn_rank_0("moe_ffn_hidden_size is not set, using ffn_hidden_size for MoE instead.")
 
+    if getattr(args, 'paloma_interval', 0):
+        assert args.paloma_interval > 0, f"--paloma-interval must be >= 0, got {args.paloma_interval}"
+        assert args.paloma_manifest and os.path.isfile(args.paloma_manifest), (
+            f"--paloma-interval needs --paloma-manifest (a file), got {args.paloma_manifest}"
+        )
+        assert args.pipeline_model_parallel_size == 1 and args.context_parallel_size == 1, (
+            "Paloma validation supports PP = CP = 1"
+        )
+        assert getattr(args, 'sequence_packing_scheduler', None) is None, (
+            "Paloma validation does not support sequence packing"
+        )
+
     # <chunk> markers (megatron/training/chunk_markers.py): the dataset keeps rows of --seq-length
     # real tokens; forward_step inserts a marker before every --chunk-marker-interval of them, so
     # the model runs on seq_length + seq_length / interval positions. Token accounting, the
@@ -3422,6 +3434,19 @@ def _add_validation_args(parser):
 
     val_factory = ArgumentGroupFactory(ValidationConfig)
     group = val_factory.build_group(parser, "validation")
+    # Paloma validation (megatron/training/paloma_eval.py): independent of --eval-iters /
+    # --eval-interval; every token of every subset is scored exactly once.
+    group.add_argument('--paloma-manifest', type=str, default=None,
+                       help='manifest.json of the Paloma subsets '
+                       '(examples/moe_baselines/tools/build_paloma.py).')
+    group.add_argument('--paloma-interval', type=int, default=0,
+                       help='Evaluate every Paloma subset in full every N iterations (0 = off).')
+    group.add_argument('--no-paloma-at-start', action='store_false', dest='paloma_at_start',
+                       help='Skip the Paloma evaluation at iteration 0 of a fresh run.')
+    group.add_argument('--paloma-micro-batch-size', type=int, default=None,
+                       help='Rows per Paloma forward (default: --micro-batch-size).')
+    group.add_argument('--paloma-subsets', type=str, default=None,
+                       help='Comma-separated subset names to evaluate (default: all; for tests).')
 
     return parser
 

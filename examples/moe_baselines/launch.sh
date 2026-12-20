@@ -30,7 +30,8 @@
 #     PARTITION, SBATCH_EXTRA(--submit 용 sbatch 추가 인자), SKIP_ENSURE_SQSH,
 #     LOG_EXPERT_LOAD(기본 1), MOE_EP(EP 8 프리셋의 EP 를 바꿈: 4|2|1, 기본은 프리셋 값 8 — 비교 smoke 용), MOE_SPEED(full | graph | off; 비우면 프리셋의 PRESET_SPEED — 아래 2b절),
 #     OFFLOAD_CKPT(본 런 기본 1, smoke 기본 0 — 아래 5절), OFFLOAD_EVERY(초, 기본 600), OFFLOAD_FINAL_TIMEOUT(초, 기본 1800),
-#     OFFLOAD_S3_ROOT(기본 s3://sr-gpu-data-bucket/AI-LMM/moe-baselines/checkpoints; 시험은 .../moe-baselines/_test/...).
+#     OFFLOAD_S3_ROOT(기본 s3://sr-gpu-data-bucket/AI-LMM/moe-baselines/checkpoints; 시험은 .../moe-baselines/_test/...),
+#     PALOMA_VAL(기본 1)·PALOMA_INTERVAL(기본 500)·PALOMA_AT_START·PALOMA_MANIFEST·PALOMA_SUBSETS·PALOMA_MICRO_BATCH(paloma.sh — Paloma 검증).
 #   CUDA_DEVICE_MAX_CONNECTIONS 는 MOE_SPEED/PRESET_SPEED 가 정한다(off·graph 1, full 32). 환경변수로 준 값은 무시한다.
 #   체크포인트는 자동으로 지우지 않는다(예전 PRUNE_CKPT 제거): S3 이관·검증이 끝난 것만, 최신 2개를 빼고 로컬에서 지운다.
 # =============================================================================================
@@ -57,6 +58,8 @@ PRESET_FILE=$HERE/presets/${PRESET}.sh
 
 # shellcheck source=common.sh
 source "$HERE/common.sh"     # DATA_ARGS, TOKENIZER_ARGS, SEQ, GBS, PYTHONPATH, REPO_ROOT
+# shellcheck source=paloma.sh
+source "$HERE/paloma.sh"     # PALOMA_ARGS(Paloma 검증, 기본 켬; PALOMA_VAL=0 이면 끔)
 # 할당자: 모든 프리셋에 같은 설정(런 간 공정성). split attention(ours)은 이게 없으면 단편화로 OOM 이 난다(C2).
 #   srun/torchrun 환경으로 넘긴다(아래 CMD). 바깥에서 PYTORCH_CUDA_ALLOC_CONF 를 주면 그 값을 쓴다.
 export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
@@ -75,6 +78,10 @@ source "$PRESET_FILE"
 if ! python3 "$HERE/tools/check_data_list.py" "$SIM_DATA_LIST"; then
   if [ "$DRY_RUN" = 1 ]; then echo "[WARN] 데이터 점검 실패(dry-run 이라 계속): $SIM_DATA_LIST" >&2
   else echo "[ERROR] 데이터 점검 실패: SIM_DATA_LIST=$SIM_DATA_LIST" >&2; exit 1; fi
+fi
+if [ "$PALOMA_VAL" = 1 ] && [ ! -f "$PALOMA_MANIFEST" ]; then
+  if [ "$DRY_RUN" = 1 ]; then echo "[WARN] Paloma manifest 없음(dry-run 이라 계속): $PALOMA_MANIFEST" >&2
+  else echo "[ERROR] Paloma manifest 없음: $PALOMA_MANIFEST (tools/build_paloma.py 로 만들거나 PALOMA_VAL=0)" >&2; exit 1; fi
 fi
 
 # ---------------------------------------------------------------------------------------------
@@ -215,7 +222,7 @@ COMMON_MODEL_ARGS=(
 )
 # 문서 경계: Galvatron 과 같이 attention 은 8192 전체 causal(문서 경계를 넘음), 위치 0..8191 연속, EOD 입력 위치 loss 제외.
 #   (Galvatron 의 --reset-position-ids/--reset-attention-mask 는 그쪽에서도 효과가 없어서 뺐다.)
-# 검증: sim 은 분할 불가(--split 100,0,0) → --eval-iters 0.
+# 검증: sim 은 분할 불가(--split 100,0,0) → Megatron 기본 검증은 --eval-iters 0 으로 끄고, Paloma 검증(paloma.sh)을 따로 붙인다.
 # shellcheck disable=SC2206
 COMMON_DATA_ARGS=($DATA_ARGS $TOKENIZER_ARGS --no-create-attention-mask-in-dataloader --eod-mask-loss --num-workers 4)
 COMMON_TRAIN_ARGS=(
@@ -251,7 +258,7 @@ if [ "$REQUIRE_CKPT" = 1 ] && { [ "$SMOKE" = 0 ] || [ "${SMOKE_CKPT:-0}" = 1 ]; 
   else echo "[ERROR] 프리셋 $PRESET 은 체크포인트에서만 시작한다(REQUIRE_CKPT): $CKPT_DIR 에 없음" >&2; exit 1; fi
 fi
 TRAIN_ARGS=("${COMMON_MODEL_ARGS[@]}" "${COMMON_DATA_ARGS[@]}" "${COMMON_TRAIN_ARGS[@]}" "${RUN_ARGS[@]}"
-            "${MODEL_ARGS[@]}" "${MOE_ARGS[@]}" "${EXTRA_ARGS[@]}")
+            "${MODEL_ARGS[@]}" "${MOE_ARGS[@]}" "${EXTRA_ARGS[@]}" "${PALOMA_ARGS[@]}")
 # (routed_tokens 는 활성화 재계산이나 SP 없는 TP>1 에서 배수로 늘어난다. max/mean·0토큰 수는 영향 없음.)
 # 첫 MoE 층(--moe-layer-freq 에서 유도: 1:23 → 2층, 6:18 → 7층)의 전역 expert 부하(max/평균, 0 토큰 expert 수)를 TensorBoard
 #   moe/first_layer_* 와 텍스트 로그에 낸다(결정 18: MuonH 라우터 붕괴 감시). MoE 프리셋에만 붙는다. LOG_EXPERT_LOAD=0 으로 끔.
@@ -292,6 +299,7 @@ cat <<EOF
  data     : ${SIM_DATA_LIST}
  alloc    : PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-<unset>}
  speed    : ${SPEED} (CUDA_DEVICE_MAX_CONNECTIONS=${CDMC}${SPEED_ENV[*]:+ ${SPEED_ENV[*]}})
+ paloma   : $([ "$PALOMA_VAL" = 1 ] && echo "every ${PALOMA_INTERVAL} iters$([ "$PALOMA_AT_START" = 1 ] && echo " + iteration 0")${PALOMA_SUBSETS:+, subsets ${PALOMA_SUBSETS}} ($PALOMA_MANIFEST)" || echo off)
  expected : $(python3 -c "import json;print(f\"{json.load(open('$HERE/expected_params.json'))['$PARAM_KEY']['logged_per_rank']:,}\")") params/rank (key $PARAM_KEY)
  log      : ${LOG}
 ================================================================================
