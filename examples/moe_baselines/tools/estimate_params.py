@@ -82,10 +82,18 @@ PRESETS = {
 }
 
 
+ALT_EP = (4, 2, 1)
+
+
 def build_expected():
     out = {}
     for name, kw in PRESETS.items():
         out[name] = {**estimate(**kw), 'ep': kw.get('ep', 1)}
+    # EP 8 프리셋의 다른 EP(launch.sh MOE_EP; 키 <name>_ep<k>). 기본 EP 는 8 그대로 — EP 비교 smoke 용(F1).
+    for name, kw in PRESETS.items():
+        if kw.get('ep') == 8:
+            for k in ALT_EP:
+                out[f'{name}_ep{k}'] = {**estimate(**{**kw, 'ep': k}), 'ep': k}
     return out
 
 

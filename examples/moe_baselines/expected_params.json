@@ -52,5 +52,113 @@
     "active": 683752704,
     "logged_per_rank": 4753538304,
     "ep": 1
+  },
+  "token_ep4": {
+    "total": 4754951424,
+    "active": 685165824,
+    "logged_per_rank": 1499122944,
+    "ep": 4
+  },
+  "token_ep2": {
+    "total": 4754951424,
+    "active": 685165824,
+    "logged_per_rank": 2584399104,
+    "ep": 2
+  },
+  "token_ep1": {
+    "total": 4754951424,
+    "active": 685165824,
+    "logged_per_rank": 4754951424,
+    "ep": 1
+  },
+  "hidden_avg_ep4": {
+    "total": 4754951424,
+    "active": 685165824,
+    "logged_per_rank": 1499122944,
+    "ep": 4
+  },
+  "hidden_avg_ep2": {
+    "total": 4754951424,
+    "active": 685165824,
+    "logged_per_rank": 2584399104,
+    "ep": 2
+  },
+  "hidden_avg_ep1": {
+    "total": 4754951424,
+    "active": 685165824,
+    "logged_per_rank": 4754951424,
+    "ep": 1
+  },
+  "next_moe_ep4": {
+    "total": 4754951424,
+    "active": 685165824,
+    "logged_per_rank": 1499122944,
+    "ep": 4
+  },
+  "next_moe_ep2": {
+    "total": 4754951424,
+    "active": 685165824,
+    "logged_per_rank": 2584399104,
+    "ep": 2
+  },
+  "next_moe_ep1": {
+    "total": 4754951424,
+    "active": 685165824,
+    "logged_per_rank": 4754951424,
+    "ep": 1
+  },
+  "ours_1x23_ep4": {
+    "total": 4754951424,
+    "active": 685165824,
+    "logged_per_rank": 1499122944,
+    "ep": 4
+  },
+  "ours_1x23_ep2": {
+    "total": 4754951424,
+    "active": 685165824,
+    "logged_per_rank": 2584399104,
+    "ep": 2
+  },
+  "ours_1x23_ep1": {
+    "total": 4754951424,
+    "active": 685165824,
+    "logged_per_rank": 4754951424,
+    "ep": 1
+  },
+  "ours_6x18_ep4": {
+    "total": 3869805824,
+    "active": 684756224,
+    "logged_per_rank": 1321766144,
+    "ep": 4
+  },
+  "ours_6x18_ep2": {
+    "total": 3869805824,
+    "active": 684756224,
+    "logged_per_rank": 2171112704,
+    "ep": 2
+  },
+  "ours_6x18_ep1": {
+    "total": 3869805824,
+    "active": 684756224,
+    "logged_per_rank": 3869805824,
+    "ep": 1
+  },
+  "stepped_ep4": {
+    "total": 3869805824,
+    "active": 684756224,
+    "logged_per_rank": 1321766144,
+    "ep": 4
+  },
+  "stepped_ep2": {
+    "total": 3869805824,
+    "active": 684756224,
+    "logged_per_rank": 2171112704,
+    "ep": 2
+  },
+  "stepped_ep1": {
+    "total": 3869805824,
+    "active": 684756224,
+    "logged_per_rank": 3869805824,
+    "ep": 1
   }
 }

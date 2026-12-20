@@ -28,7 +28,7 @@
 #   환경변수 손잡이: RUN_NAME, NNODES, GPUS_PER_NODE, MICRO_BATCH(기본 4), LR(기본 5e-3), OPTIMIZER(기본 muonh | adam), ROUTER_OPT(기본 muonh | adam), ARCH(기본 1: XSA·fan-in),
 #     SEED(기본 1), MASTER_PORT, SIM_DATA_LIST(common.sh), PARAM_WAIT, SRUN_EXTRA, CONTAINER_IMAGE,
 #     PARTITION, SBATCH_EXTRA(--submit 용 sbatch 추가 인자), SKIP_ENSURE_SQSH,
-#     LOG_EXPERT_LOAD(기본 1), MOE_SPEED(full | graph | off; 비우면 프리셋의 PRESET_SPEED — 아래 2b절),
+#     LOG_EXPERT_LOAD(기본 1), MOE_EP(EP 8 프리셋의 EP 를 바꿈: 4|2|1, 기본은 프리셋 값 8 — 비교 smoke 용), MOE_SPEED(full | graph | off; 비우면 프리셋의 PRESET_SPEED — 아래 2b절),
 #     OFFLOAD_CKPT(본 런 기본 1, smoke 기본 0 — 아래 5절), OFFLOAD_EVERY(초, 기본 600),
 #     OFFLOAD_S3_ROOT(기본 s3://sr-gpu-data-bucket/AI-LMM/moe-baselines/checkpoints; 시험은 .../moe-baselines/_test/...).
 #   체크포인트는 자동으로 지우지 않는다(예전 PRUNE_CKPT 제거): S3 이관·검증이 끝난 것만, 최신 2개를 빼고 로컬에서 지운다.
@@ -167,6 +167,15 @@ else ARCH_HOOK_ARGS=(); fi
 #   graph: attn CUDA graph 만(+ NCCL_GRAPH_REGISTER=0; dispatcher 가 없는 Lory 용).   off: 아무것도 안 바꿈.
 #   NCCL_GRAPH_REGISTER=0: expandable_segments 와 CUDA graph 를 같이 쓰려면 필요(arguments.py assert).
 # ---------------------------------------------------------------------------------------------
+# MOE_EP: --expert-model-parallel-size 8 인 프리셋의 EP 를 바꾼다(PARAM_KEY -> <key>_ep<k>, expected_params.json).
+#   expert init RNG 가 EP rank 에 걸려 iter 1 loss 부터 달라진다: 모든 MoE 런은 같은 EP 여야 한다(기본 8 유지).
+if [ -n "${MOE_EP:-}" ]; then
+  _ep_i=-1
+  for i in "${!MOE_ARGS[@]}"; do [ "${MOE_ARGS[$i]}" = --expert-model-parallel-size ] && _ep_i=$((i + 1)); done
+  { [ "$_ep_i" -ge 0 ] && [ "${MOE_ARGS[$_ep_i]}" = 8 ]; } \
+    || { echo "[ERROR] MOE_EP 는 --expert-model-parallel-size 8 프리셋에만(프리셋 $PRESET)" >&2; exit 1; }
+  if [ "$MOE_EP" != 8 ]; then MOE_ARGS[_ep_i]=$MOE_EP; PARAM_KEY=${PARAM_KEY}_ep${MOE_EP}; fi
+fi
 SPEED=${MOE_SPEED:-$PRESET_SPEED}
 CDMC=1; SPEED_ENV=()
 case "$SPEED" in
