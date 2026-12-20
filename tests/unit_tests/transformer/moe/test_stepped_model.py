@@ -129,6 +129,72 @@ def test_moe_output_is_unweighted_sum(model_parallel, layer_number):
                        rmap.view(S // SEG, SEG, B, E))
 
 
+def _te_grouped_moe_layer(cfg, layer_number):
+    """The preset expert path: TE spec, TEGroupedMLP (grouped GEMM) + permute fusion."""
+    from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
+    from megatron.core.transformer.moe.moe_layer import MoELayer
+    from megatron.core.transformer.spec_utils import get_submodules
+
+    sub = get_submodules(
+        get_gpt_layer_with_transformer_engine_spec(
+            num_experts=E, moe_grouped_gemm=True
+        ).submodules.mlp
+    )
+    return MoELayer(cfg, sub, layer_number=layer_number).cuda().train()
+
+
+def test_moe_output_is_unweighted_sum_grouped_permute_fusion(model_parallel, monkeypatch):
+    """Preset path (TEGroupedMLP + permute fusion): the experts receive permuted probs that are
+    exactly 1.0, and the output is shared + the plain sum of the selected experts' outputs
+    (expert outputs f_e recovered from pair runs of the same layer: o(a,b) = f_a + f_b)."""
+    cfg = _config(moe_grouped_gemm=True, moe_permute_fusion=True)
+    layer = _te_grouped_moe_layer(cfg, 2)
+    assert type(layer.experts).__name__ == "TEGroupedMLP"
+    S, B = 2 * SEG, 2
+    x = torch.randn(S, B, H, device="cuda")
+    seen = []
+    orig = layer.experts.forward
+
+    def spy(dispatched, tokens_per_expert, permuted_probs, *a, **kw):
+        seen.append(permuted_probs.detach().clone())
+        return orig(dispatched, tokens_per_expert, permuted_probs, *a, **kw)
+
+    monkeypatch.setattr(layer.experts, "forward", spy)
+    ns = S // SEG
+
+    def run(idx):
+        lam = torch.rand(ns, B, 2, E, device="cuda").requires_grad_()
+        st.set_stepped_routing(st.SteppedRouting(
+            logits=lam.detach(), lam=lam, idx=idx, eps=torch.tensor(0.1), segment_size=SEG))
+        with torch.no_grad():
+            out, _ = layer(x)
+        return out.reshape(-1, H)
+
+    def pair(a, b):
+        idx = torch.tensor([a, b], device="cuda").expand(ns, B, 2, K).contiguous()
+        return run(idx)
+
+    with torch.no_grad():
+        shared = layer.shared_experts(x).reshape(-1, H)
+    f = []
+    for e in range(E):
+        a, b = (e + 1) % E, (e + 2) % E
+        f.append((pair(e, a) + pair(e, b) - pair(a, b) - shared) / 2)  # o(x,y) = sh + f_x + f_y
+    g = torch.Generator(device="cuda").manual_seed(5)
+    idx = torch.rand(ns, B, 2, E, device="cuda", generator=g).topk(K, -1).indices
+    seen.clear()
+    got = run(idx)
+    assert len(seen) == 1 and seen[0].numel() > 0
+    assert torch.equal(seen[0], torch.ones_like(seen[0]))  # dispatcher multiplies by exactly 1
+    sel = torch.zeros(ns, B, 2, E, dtype=torch.bool, device="cuda").scatter_(-1, idx, True)
+    rmap = st._expand_segments(sel[:, :, 0], SEG)
+    ref = shared + sum(rmap[:, e : e + 1].float() * f[e] for e in range(E))
+    scale = (got - shared).abs().max().item()
+    err = (got - ref).abs().max().item()
+    print(f"grouped unweighted sum: max err {err:.2e} (routed output scale {scale:.2e})")
+    assert scale > 1e-3 and err <= 1e-3 * scale
+
+
 def test_router_rejects_missing_or_stale_routing(model_parallel):
     layer = _moe_layer(_config(), 2)
     x = torch.randn(2 * SEG, 2, H, device="cuda")
@@ -229,20 +295,31 @@ def test_stepped_causal(model_parallel, monkeypatch, leak):
         assert idx_same and worst <= 1e-5
 
 
-@pytest.mark.parametrize("which", ["lm_only", "aux_only", "z_only"])
+@pytest.mark.parametrize(
+    "which", ["lm_only", "aux_only", "z_only", "lm_only_grouped_permute_fusion"]
+)
 def test_generator_gets_grad(model_parallel, which):
     """LM loss alone (aux = z = 0) sends gradient into the generator (straight-through path);
-    so do the aux loss alone and the z-loss alone (with the LM loss zeroed)."""
-    aux, z = {"lm_only": (0.0, None), "aux_only": (1e-2, None), "z_only": (0.0, 1e-3)}[which]
+    so do the aux loss alone and the z-loss alone (with the LM loss zeroed). The last case runs
+    the preset flags (grouped GEMM + permute fusion); all cases use the TE block spec, whose
+    experts are TEGroupedMLP as in the presets."""
+    key = which.replace("_grouped_permute_fusion", "")
+    aux, z = {"lm_only": (0.0, None), "aux_only": (1e-2, None), "z_only": (0.0, 1e-3)}[key]
     lb = "global_aux_loss" if aux > 0 else "none"
-    cfg = _config(num_layers=3, n_dense=1, aux=aux, z=z, lb=lb)
+    kw = dict(moe_grouped_gemm=True, moe_permute_fusion=True) if key != which else {}
+    cfg = _config(num_layers=3, n_dense=1, aux=aux, z=z, lb=lb, **kw)
     b, s = 2, 4 * SEG
     model = _tiny_gpt(cfg, s).train()
+    from megatron.core.transformer.moe.moe_layer import MoELayer
+
+    expert_cls = {type(m.experts).__name__ for m in model.modules() if isinstance(m, MoELayer)}
+    print(which, "experts", expert_cls)
+    assert expert_cls == {"TEGroupedMLP"}  # the TE block spec (as the presets) is always grouped
     tokens, pos, _ = _batch(b, s, 3)
     labels = torch.roll(tokens, -1, 1)
     loss = model(tokens.cuda(), pos.cuda(), None, labels=labels.cuda())
     loss = loss.float().mean()
-    if which != "lm_only":
+    if key != "lm_only":
         loss = loss * 0.0
     loss.backward()
     g = model.decoder.stepped_generator.weight.grad
