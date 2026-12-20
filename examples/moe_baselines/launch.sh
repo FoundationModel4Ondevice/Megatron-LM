@@ -26,7 +26,7 @@
 #     logged_per_rank(EP 샤드 기준)와 비교해 0.1% 넘게 다르면 학습을 죽이고 exit 3. 줄이 PARAM_WAIT 초(기본 3600) 안에 안 나와도 죽인다.
 #
 #   환경변수 손잡이: RUN_NAME, NNODES, GPUS_PER_NODE, MICRO_BATCH(기본 4), LR(기본 5e-3), OPTIMIZER(기본 muonh | adam), ROUTER_OPT(기본 muonh | adam), ARCH(기본 1: XSA·fan-in),
-#     SEED(기본 1), MASTER_PORT, SIM_DATA_LIST(common.sh), PARAM_WAIT, SRUN_EXTRA, CONTAINER_IMAGE,
+#     SEED(기본 1), MASTER_PORT, SIM_DATA_LIST·STAGE_DATA·SIM_S3_LIST·SIM_NVME_DIR(common.sh — 본 런은 S3 -> 노드 NVMe 복사 후 학습), PARAM_WAIT, SRUN_EXTRA, CONTAINER_IMAGE,
 #     PARTITION, SBATCH_EXTRA(--submit 용 sbatch 추가 인자), SKIP_ENSURE_SQSH,
 #     LOG_EXPERT_LOAD(기본 1), MOE_EP(EP 8 프리셋의 EP 를 바꿈: 4|2|1, 기본은 프리셋 값 8 — 비교 smoke 용), MOE_SPEED(full | graph | off; 비우면 프리셋의 PRESET_SPEED — 아래 2b절),
 #     OFFLOAD_CKPT(본 런 기본 1, smoke 기본 0 — 아래 5절), OFFLOAD_EVERY(초, 기본 600), OFFLOAD_FINAL_TIMEOUT(초, 기본 1800),
@@ -74,11 +74,27 @@ source "$PRESET_FILE"
 [ -n "$PARAM_KEY" ] || { echo "[ERROR] $PRESET_FILE 가 PARAM_KEY 를 정하지 않았다" >&2; exit 1; }
 
 # 데이터 사전 점검: 목록 파일과 모든 prefix 의 .bin/.idx 가 있어야 한다(없으면 노드를 잡기 전에 끝낸다).
-#   본 sim.tsv 는 후처리 잡이 끝나야 생긴다. --dry-run 은 경고만 한다.
-if ! python3 "$HERE/tools/check_data_list.py" "$SIM_DATA_LIST"; then
-  if [ "$DRY_RUN" = 1 ]; then echo "[WARN] 데이터 점검 실패(dry-run 이라 계속): $SIM_DATA_LIST" >&2
-  else echo "[ERROR] 데이터 점검 실패: SIM_DATA_LIST=$SIM_DATA_LIST" >&2; exit 1; fi
+#   STAGE_DATA=1(본 런 기본)이면 NVMe 사본은 잡 안에서 만들므로 여기서는 S3 원본 목록을 본다: /s3 FUSE 를 읽을 수 있으면
+#   (로그인 노드·gpu-dit) check_data_list.py, 아니면(aisystem 노드는 FUSE 권한 거부) aws 로(stage_sim.sh --check). --dry-run 은 경고만 한다.
+#   --local 은 컨테이너 안이라 복사하지 않는다: NVMe 사본이 이미 있고 컨테이너에 보이거나, SIM_DATA_LIST 를 따로 줘야 한다.
+if [ "$STAGE_DATA" = 1 ] && [ "$LOCAL" = 0 ]; then
+  PRECHECK_LIST=$SIM_S3_LIST
+  if [ -r "$SIM_S3_LIST" ]; then PRECHECK=(python3 "$HERE/tools/check_data_list.py" "$SIM_S3_LIST")
+  else PRECHECK=(bash "$HERE/tools/stage_sim.sh" --check "$SIM_S3_LIST"); fi
+else
+  PRECHECK_LIST=$SIM_DATA_LIST; PRECHECK=(python3 "$HERE/tools/check_data_list.py" "$SIM_DATA_LIST")
 fi
+if ! "${PRECHECK[@]}"; then
+  if [ "$DRY_RUN" = 1 ]; then echo "[WARN] 데이터 점검 실패(dry-run 이라 계속): $PRECHECK_LIST" >&2
+  else
+    echo "[ERROR] 데이터 점검 실패: $PRECHECK_LIST" >&2
+    [ "$LOCAL" = 1 ] && [ "$STAGE_DATA" = 1 ] && echo "[ERROR] --local 은 S3 에서 복사하지 않는다 — SIM_DATA_LIST=<리허설 sim.tsv> 를 주거나 NVMe 사본을 먼저 만든다(tools/stage_sim.sh)" >&2
+    exit 1
+  fi
+fi
+# NVMe 위 데이터는 컨테이너에 따로 마운트한다(/groups·/users 만 기본 마운트).
+DATA_MOUNT=""
+case "$SIM_DATA_LIST" in /opt/dlami/nvme/*) d=$(dirname "$SIM_DATA_LIST"); DATA_MOUNT=",$d:$d" ;; esac
 if [ "$PALOMA_VAL" = 1 ] && [ ! -f "$PALOMA_MANIFEST" ]; then
   if [ "$DRY_RUN" = 1 ]; then echo "[WARN] Paloma manifest 없음(dry-run 이라 계속): $PALOMA_MANIFEST" >&2
   else echo "[ERROR] Paloma manifest 없음: $PALOMA_MANIFEST (tools/build_paloma.py 로 만들거나 PALOMA_VAL=0)" >&2; exit 1; fi
@@ -280,7 +296,7 @@ else
   MASTER_ADDR=${MASTER_ADDR:-$(scontrol show hostnames "${SLURM_JOB_NODELIST}" | head -1)}
   # shellcheck disable=SC2206
   CMD=(srun --nodes "$NNODES" --ntasks-per-node 1 ${SRUN_EXTRA:-}
-       --container-image "$CONTAINER_IMAGE" --container-mounts /groups:/groups,/users:/users --no-container-mount-home
+       --container-image "$CONTAINER_IMAGE" --container-mounts "/groups:/groups,/users:/users${DATA_MOUNT}" --no-container-mount-home
        --container-workdir "$REPO_ROOT"
        env PYTHONPATH="$PYTHONPATH" CUDA_DEVICE_MAX_CONNECTIONS=$CDMC
        ${PYTORCH_CUDA_ALLOC_CONF:+PYTORCH_CUDA_ALLOC_CONF=$PYTORCH_CUDA_ALLOC_CONF}
@@ -320,6 +336,15 @@ if [ "$LOCAL" = 0 ] && [ "${SKIP_ENSURE_SQSH:-0}" != 1 ]; then
   srun --nodes "$NNODES" --ntasks-per-node 1 ${SRUN_EXTRA:-} \
     /groups/AI-LMM/users/taehwak.kwon/exp/engram-host-speed/ensure_sqsh.sh 2>&1 | tee -a "$LOG"
   [ "${PIPESTATUS[0]}" = 0 ] || { echo "[ERROR] ensure_sqsh 실패" | tee -a "$LOG"; exit 1; }
+fi
+if [ "$LOCAL" = 0 ] && [ "$STAGE_DATA" = 1 ]; then
+  # 노드마다 한 번, 컨테이너 밖에서: S3 원본을 NVMe 로 복사(이어받기·크기 대조)하고 NVMe 목록 SIM_DATA_LIST 를 만든다.
+  # shellcheck disable=SC2086
+  srun --nodes "$NNODES" --ntasks-per-node 1 ${SRUN_EXTRA:-} \
+    bash "$HERE/tools/stage_sim.sh" "$SIM_S3_LIST" "$SIM_NVME_DIR" 2>&1 | tee -a "$LOG"
+  [ "${PIPESTATUS[0]}" = 0 ] || { echo "[ERROR] 데이터 NVMe 복사 실패" | tee -a "$LOG"; exit 1; }
+  python3 "$HERE/tools/check_data_list.py" "$SIM_DATA_LIST" 2>&1 | tee -a "$LOG"
+  [ "${PIPESTATUS[0]}" = 0 ] || { echo "[ERROR] NVMe 데이터 점검 실패: $SIM_DATA_LIST" | tee -a "$LOG"; exit 1; }
 fi
 { [ "$SMOKE" = 0 ] || [ "${SMOKE_CKPT:-0}" = 1 ]; } && mkdir -p "$CKPT_DIR"
 printf '%s\n' "${CMD[@]}" > "$RUN_DIR/logs/${STAMP}.args.txt"

@@ -18,7 +18,7 @@
 #   재개는 같은 DP 크기(같은 노드 수)에서만: layer-wise torch_dist 체크포인트는 DP rank 마다 담당 행렬이 달라 2노드 -> 4노드 같은 변경은 안 된다.
 #   저장 주기 2000 step(SAVE_INTERVAL 로 바꿈). 런 이름은 RUN_NAME 으로 바꿀 수 있다(sbatch --export=ALL,RUN_NAME=...);
 #   이때 --output 경로는 바뀌지 않으므로 필요하면 sbatch -o 도 같이 준다.
-#   제출 전 조건: 본 sim 데이터(common.sh SIM_DATA_LIST 기본 exp/fwe-simbatch/full/out/sim.tsv)와 모든 .bin/.idx 가 있어야 한다.
+#   데이터: 잡 시작 때 노드마다 S3 원본(common.sh SIM_S3_LIST)을 NVMe(SIM_NVME_DIR)로 복사한 뒤 학습한다(launch.sh, tools/stage_sim.sh). 제출 전에는 S3 목록의 .bin/.idx 를 점검한다.
 #     없으면 launch.sh 가 노드에서 바로 [ERROR] 로 끝낸다(--submit 은 제출 전에 막음).
 #   주의: Slurm 은 --output 폴더를 만들지 않는다 — research/runs/<run>/logs 가 있어야 한다(dense·token 은 만들어 둠).
 #   옵티마이저·구조는 route_prev_01 레시피(MuonH lr 5e-3, XSA, fan-in init) — launch.sh 2절.

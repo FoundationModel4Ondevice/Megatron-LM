@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
-"""Fake `aws` CLI for test_ckpt_offload.py: S3 = local directory $FAKE_S3_ROOT/<bucket>/<key>.
+"""Fake `aws` CLI for test_ckpt_offload.py / test_stage_sim.sh: S3 = local directory $FAKE_S3_ROOT/<bucket>/<key>.
 
-Supports exactly what tools/ckpt_offload.py calls:
-  aws s3 cp --recursive --only-show-errors <local_dir> s3://<bucket>/<prefix>/
+Supports exactly what tools/ckpt_offload.py and tools/stage_sim.sh call:
+  aws s3 cp --recursive --only-show-errors <local_dir> s3://<bucket>/<prefix>/   (upload, ckpt_offload)
+  aws s3 cp --only-show-errors s3://<bucket>/<key> <local_file>                   (download, stage_sim)
   aws s3api list-objects-v2 --bucket <b> --prefix <p> --output json
 FAKE_AWS_MODE (comma-separated) injects faults:
-  fail_cp   : cp exits 1 without copying          fail_list : list exits 255
-  short     : cp copies, then truncates one file   drop      : cp skips one file (exit 0)
+  fail_cp   : upload exits 1 without copying       fail_list : list exits 255
+  short     : upload copies, then truncates one file   drop  : upload skips one file (exit 0)
   hang      : sleep 30 before doing anything (timeout test)
+  fail_get  : every download exits 1 and leaves a half-written temp file (like a killed aws: <dst>.<random>)
+  fail_get_once : the first download of each key fails like fail_get, later ones work (retry test)
+  short_get : downloads of *.bin write one byte less and exit 0
+  slow_get  : sleep 0.3 s per download (lock test)
 Every call is appended to $FAKE_S3_ROOT/calls.log.
 """
 import json
@@ -26,12 +31,38 @@ def s3path(uri):
     return ROOT / uri[len("s3://"):]
 
 
+def download(argv):
+    src, dst = [a for a in argv[2:] if not a.startswith("--")]
+    src, dst = s3path(src), Path(dst)
+    if not src.is_file():
+        print(f"fatal error: An error occurred (404) when calling the HeadObject operation: Key {src} does not exist",
+              file=sys.stderr)
+        return 1
+    if "slow_get" in MODE:
+        time.sleep(0.3)
+    tmp = dst.with_name(dst.name + ".a1B2c3")   # aws cli writes <dst>.<random> and renames at the end
+    marker = ROOT / ("failed_once." + str(src.relative_to(ROOT)).replace("/", "__"))
+    if "fail_get" in MODE or ("fail_get_once" in MODE and not marker.exists()):
+        marker.touch()
+        tmp.write_bytes(src.read_bytes()[: src.stat().st_size // 2])
+        print("download failed: fake", file=sys.stderr)
+        return 1
+    data = src.read_bytes()
+    if "short_get" in MODE and src.name.endswith(".bin"):
+        data = data[:-1]
+    tmp.write_bytes(data)
+    os.replace(tmp, dst)
+    return 0
+
+
 def main(argv):
     ROOT.mkdir(parents=True, exist_ok=True)
     with open(ROOT / "calls.log", "a") as f:
         f.write(" ".join(argv) + "\n")
     if "hang" in MODE:
         time.sleep(30)
+    if argv[:2] == ["s3", "cp"] and "--recursive" not in argv:
+        return download(argv)
     if argv[:2] == ["s3", "cp"]:
         if "fail_cp" in MODE:
             print("upload failed: fake", file=sys.stderr)
