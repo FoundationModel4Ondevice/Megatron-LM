@@ -5622,7 +5622,11 @@ def train(
 
             get_stepped_stats_tracker().clear()
 
-        if paloma_interval and iteration % paloma_interval == 0:
+        # Every --paloma-interval, and at the run's last iteration (train_iters / exit-interval),
+        # before checkpoint_and_decide_exit saves and exits, so the final model has a number too.
+        from megatron.training.paloma_eval import paloma_due
+
+        if paloma_due(iteration, paloma_interval, cfg.train.train_iters, cfg.train.exit_interval):
             _paloma_eval_point(iteration)
 
         # Miscellaneous post-training-step functions (e.g., FT heartbeats, GC).

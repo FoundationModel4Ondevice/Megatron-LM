@@ -47,6 +47,21 @@ import torch
 _SUBSETS: Optional[List[dict]] = None  # manifest entries with their memmapped streams
 
 
+def paloma_due(
+    iteration: int, interval: int, train_iters: Optional[int], exit_interval: Optional[int]
+) -> bool:
+    """Whether the Paloma eval runs after ``iteration``: every ``interval`` iterations, and also at
+    the last iteration of the run (``train_iters`` reached or an ``exit_interval`` boundary, both
+    before the final save) when that is not already an interval point. One eval per iteration."""
+    if not interval:
+        return False
+    if iteration % interval == 0:
+        return True
+    if train_iters and iteration >= train_iters:
+        return True
+    return bool(exit_interval) and iteration % exit_interval == 0
+
+
 def plan_rows(num_tokens: int, seq_length: int) -> List[Tuple[int, int]]:
     """Rows covering targets ``1..num_tokens-1`` of a stream exactly once.
 

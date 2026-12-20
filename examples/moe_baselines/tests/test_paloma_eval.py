@@ -94,3 +94,57 @@ def test_real_manifest_coverage():
         hits = _coverage(e['stream'], 8192, 16, 2)
         assert hits.sum() == e['scored_targets']
         assert hits.max() == 1
+
+
+@pytest.mark.parametrize('it,interval,train_iters,exit_interval,due', [
+    (500, 500, 47684, None, True),          # interval point
+    (501, 500, 47684, None, False),
+    (47684, 500, 47684, None, True),        # final iteration, not an interval point
+    (47500, 500, 47684, None, True),
+    (2384, 500, 47684, 2384, True),         # lory_warmup exit-interval
+    (2000, 500, 47684, 2384, True),         # interval point (once)
+    (2383, 500, 47684, 2384, False),
+    (25, 10, 47684, 25, True),              # smoke --exit-interval 25
+    (20, 10, 47684, 25, True),
+    (21, 10, 47684, 25, False),
+    (47684, 0, 47684, None, False),         # off
+    (25, 0, 47684, 25, False),
+])
+def test_paloma_due(it, interval, train_iters, exit_interval, due):
+    assert pe.paloma_due(it, interval, train_iters, exit_interval) is due
+
+
+@pytest.mark.parametrize('argv,msg', [
+    (['--paloma-interval', '-5', '--paloma-manifest', MANIFEST], 'must be positive'),
+    (['--paloma-manifest', MANIFEST], 'needs --paloma-interval'),
+    (['--paloma-interval', '10', '--paloma-manifest', MANIFEST, '--paloma-micro-batch-size', '0'],
+     'paloma-micro-batch-size must be positive'),
+    (['--paloma-interval', '10', '--paloma-manifest', '/nonexistent/manifest.json'], 'needs --paloma-manifest'),
+])
+def test_paloma_arg_validation(argv, msg):
+    """_validate_paloma_args (called from validate_args) rejects bad Paloma settings."""
+    import argparse
+
+    from megatron.training import arguments
+
+    p = argparse.ArgumentParser()
+    arguments._add_validation_args(p)
+    args = p.parse_known_args(argv)[0]
+    args.pipeline_model_parallel_size = args.context_parallel_size = 1
+    args.sequence_packing_scheduler = None
+    with pytest.raises(AssertionError, match=msg):
+        arguments._validate_paloma_args(args)
+
+
+def test_paloma_arg_validation_accepts_good():
+    import argparse
+
+    from megatron.training import arguments
+
+    p = argparse.ArgumentParser()
+    arguments._add_validation_args(p)
+    for argv in ([], ['--paloma-interval', '500', '--paloma-manifest', MANIFEST, '--paloma-micro-batch-size', '2']):
+        args = p.parse_known_args(argv)[0]
+        args.pipeline_model_parallel_size = args.context_parallel_size = 1
+        args.sequence_packing_scheduler = None
+        arguments._validate_paloma_args(args)

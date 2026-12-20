@@ -1523,17 +1523,7 @@ def validate_args(args, defaults={}):
         args.moe_ffn_hidden_size = args.ffn_hidden_size
         warn_rank_0("moe_ffn_hidden_size is not set, using ffn_hidden_size for MoE instead.")
 
-    if getattr(args, 'paloma_interval', 0):
-        assert args.paloma_interval > 0, f"--paloma-interval must be >= 0, got {args.paloma_interval}"
-        assert args.paloma_manifest and os.path.isfile(args.paloma_manifest), (
-            f"--paloma-interval needs --paloma-manifest (a file), got {args.paloma_manifest}"
-        )
-        assert args.pipeline_model_parallel_size == 1 and args.context_parallel_size == 1, (
-            "Paloma validation supports PP = CP = 1"
-        )
-        assert getattr(args, 'sequence_packing_scheduler', None) is None, (
-            "Paloma validation does not support sequence packing"
-        )
+    _validate_paloma_args(args)
 
     # <chunk> markers (megatron/training/chunk_markers.py): the dataset keeps rows of --seq-length
     # real tokens; forward_step inserts a marker before every --chunk-marker-interval of them, so
@@ -3427,6 +3417,31 @@ def _add_distributed_args(parser):
                        help="Pad packed THD inputs to a CP-local multiple or 'max'. "
                        "MXFP8 additionally aligns to 32 tokens after SP sharding.")
     return parser
+
+
+def _validate_paloma_args(args):
+    """Paloma validation flags (megatron/training/paloma_eval.py)."""
+    if getattr(args, 'paloma_manifest', None) and not getattr(args, 'paloma_interval', 0):
+        raise AssertionError(
+            "--paloma-manifest needs --paloma-interval N (N > 0); without it no Paloma eval runs"
+        )
+    if getattr(args, 'paloma_micro_batch_size', None) is not None:
+        assert args.paloma_micro_batch_size > 0, (
+            f"--paloma-micro-batch-size must be positive, got {args.paloma_micro_batch_size}"
+        )
+    if getattr(args, 'paloma_interval', 0):
+        assert args.paloma_interval > 0, (
+            f"--paloma-interval must be positive (0 = off), got {args.paloma_interval}"
+        )
+        assert args.paloma_manifest and os.path.isfile(args.paloma_manifest), (
+            f"--paloma-interval needs --paloma-manifest (a file), got {args.paloma_manifest}"
+        )
+        assert args.pipeline_model_parallel_size == 1 and args.context_parallel_size == 1, (
+            "Paloma validation supports PP = CP = 1"
+        )
+        assert getattr(args, 'sequence_packing_scheduler', None) is None, (
+            "Paloma validation does not support sequence packing"
+        )
 
 
 def _add_validation_args(parser):
