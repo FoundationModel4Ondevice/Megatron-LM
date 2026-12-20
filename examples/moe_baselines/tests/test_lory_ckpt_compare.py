@@ -137,11 +137,15 @@ def test_same(tmp_path):
     ref = {k: torch.randn(8, generator=g) for k in keys}
     a = {k: v + torch.randn(8, generator=g) for k, v in ref.items()}          # moved by O(1) between K and M
     b_ok = {k: v + 1e-4 * torch.randn(8, generator=g) for k, v in a.items()}  # nondeterminism-sized
-    b_bad = dict(b_ok)
+    c = {k: v + 1e-4 * torch.randn(8, generator=g) for k, v in b_ok.items()}  # run-to-run noise floor
     k0 = cc.MOM + cc.nonexpert_keys()[0]
-    b_bad[k0] = a[k0] + 0.1 * torch.randn(8, generator=g)                     # one state drifted
-    pr, pa = _write(str(tmp_path / 'r'), ref), _write(str(tmp_path / 'a'), a)
-    pok, pbad = _write(str(tmp_path / 'bok'), b_ok), _write(str(tmp_path / 'bbad'), b_bad)
-    assert cc.main(['same', '--a', pa, '--b', pok, '--ref', pr]) == 0
+    noisy = cc.FP32 + cc.nonexpert_keys()[1]
+    for d_ in (a, b_ok, c):   # a key with large run-to-run noise (NS-amplified): tolerated through the floor
+        d_[noisy] = ref[noisy] + 0.5 * torch.randn(8, generator=g)
+    a_bad = dict(a)
+    a_bad[k0] = a[k0] + 0.1 * torch.randn(8, generator=g)          # resumed run: one state drifted beyond the floor
+    pr, pa, pc = _write(str(tmp_path / 'r'), ref), _write(str(tmp_path / 'a'), a), _write(str(tmp_path / 'c'), c)
+    pok, pbad = _write(str(tmp_path / 'bok'), b_ok), _write(str(tmp_path / 'abad'), a_bad)
+    assert cc.main(['same', '--a', pa, '--b', pok, '--ref', pr, '--noise', pc]) == 0
     cc.failures.clear()
-    assert cc.main(['same', '--a', pa, '--b', pbad, '--ref', pr]) == 1
+    assert cc.main(['same', '--a', pbad, '--b', pok, '--ref', pr, '--noise', pc]) == 1

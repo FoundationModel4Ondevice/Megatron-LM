@@ -17,10 +17,12 @@
       Also: the Adam update (param N+1 - param N) agrees, and common_state's optimizer step counts are equal.
       The MuonH weight update is printed but not gated (Newton-Schulz on low-rank early momenta; see cmd_switch).
 
-  lory_ckpt_compare.py same --a <iter_M of run A> --b <iter_M of run B> --ref <iter_K of run A>
-      Resume (I3): A was interrupted and resumed from its own Lory checkpoint, B ran straight through. The state
-      tensors at M must agree: |A - B| < 0.02 * |A(M) - A(K)| per key (the disagreement is far below how much the
-      state moved between K and M).
+  lory_ckpt_compare.py same --a <iter_M of run A> --b <iter_M of run B> --ref <iter_K of run A> --noise <iter_M of C>
+      Resume (I3): A was interrupted at K and resumed from its own Lory checkpoint; B and C ran straight through from
+      the same start. Training is not bitwise deterministic (the same checkpoint gives loss@K 1e-5 apart), and
+      Newton-Schulz amplifies that in the MuonH weights and in the routers (zero gradient: pure noise), so the
+      tolerance is the run-to-run difference: per key |A - B| <= max(3 * |B - C|, 0.02 * |A(M) - A(K)|).
+      A resume that lost or misplaced state differs by O(|A(M) - A(K)|).
 """
 import argparse
 import importlib.util
@@ -203,15 +205,18 @@ def cmd_same(a):
             + [p + k for p in (MOM, FP32) for k in ne + expert_keys()]
             + [p + f'decoder.layers.{L}.mlp.router.weight' for p in (MOM, FP32) for L in LAYERS])
     A, B, R = lu.read_dcp(a.a, keys), lu.read_dcp(a.b, keys), lu.read_dcp(a.ref, keys)
-    print(f'[I3] {len(keys)} state tensors: resumed (A) vs uninterrupted (B), against the movement A(M) - A(K)')
+    C = lu.read_dcp(a.noise, keys)
+    print(f'[I3] {len(keys)} state tensors: resumed (A) vs uninterrupted (B); noise floor B vs C (both uninterrupted)')
     worst = 0.0
     for k in keys:
         moved = float(d(A[k] - R[k]).norm())
         diff = float(d(A[k] - B[k]).norm())
-        q = diff / max(moved, 1e-300)
-        worst = max(worst, q)
-        check(q < 0.02, f'{k.replace("chained_", "c")}: |A-B| {diff:.3e}, |A(M)-A(K)| {moved:.3e}, ratio {q:.2e}')
-    print(f'  worst ratio {worst:.2e}')
+        noise = float(d(B[k] - C[k]).norm())
+        tol = max(3 * noise, 0.02 * moved)
+        worst = max(worst, diff / max(tol, 1e-300))
+        check(diff <= tol, f'{k.replace("chained_", "c")}: |A-B| {diff:.3e}, |B-C| {noise:.3e}, '
+                           f'|A(M)-A(K)| {moved:.3e}, |A-B|/tol {diff / max(tol, 1e-300):.2f}')
+    print(f'  worst |A-B|/tol {worst:.2f}')
 
 
 def main(argv=None):
@@ -227,7 +232,7 @@ def main(argv=None):
         p.add_argument(n, required=True)
     p.add_argument('--experts', type=int, default=16)
     p = sub.add_parser('same')
-    for n in ('--a', '--b', '--ref'):
+    for n in ('--a', '--b', '--ref', '--noise'):
         p.add_argument(n, required=True)
     a = ap.parse_args(argv)
     {'loss': cmd_loss, 'switch': cmd_switch, 'same': cmd_same}[a.cmd](a)

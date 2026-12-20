@@ -10,7 +10,9 @@
 #     switch I2: |loss@N+1 ctrl - Lory| < 1e-3 (fails the script); I4: optimizer state carried (lory_ckpt_compare.py switch)
 #     a2     Lory run A resumed from its own iter N+1 -> M, saves M
 #     b      Lory run B: N -> M straight through from the (copied) upcycled checkpoint, saves M
-#     resume I3: A loaded iter N+1 and continued at N+2; loss@N+1..M A vs B within 1e-3; state at M A vs B
+#     c      Lory run C: the same as B again (noise floor: training is not bitwise deterministic)
+#     resume I3: A loaded iter N+1 and continued at N+2; loss@N+1..M A vs B within 1e-3; state at M: |A-B| within
+#            3x the B-vs-C run-to-run difference (or 2% of the state's movement N+1 -> M), per tensor
 #     clean  deletes every e2_*_smoke run dir (KEEP=1 keeps them)
 #   Every stage fails the script (exit 1) on a non-zero rc or a failed check. Logs: $OUT (default runs/scratch-e2).
 #   No S3: smoke runs have OFFLOAD_CKPT=0. Data: the full sim list on /groups (SIM_DATA_LIST, --local does not stage).
@@ -24,9 +26,9 @@ unset MOE_SPEED
 N=${WARM_ITERS:-50}; N1=$((N + 1)); M=${RESUME_END:-$((N + 10))}
 L=examples/moe_baselines/launch.sh
 CMP=(python examples/moe_baselines/tests/lory_ckpt_compare.py)
-STAGES=${STAGES:-"warm up ctrl a1 switch a2 b resume clean"}
+STAGES=${STAGES:-"warm up ctrl a1 switch a2 b c resume clean"}
 WCK=$R/e2_lory_warmup_smoke/checkpoints; ACK=$R/e2_lory_smoke/checkpoints; BCK=$R/e2_loryB_smoke/checkpoints
-CCK=$R/e2_ctrl_smoke/checkpoints
+CCK=$R/e2_ctrl_smoke/checkpoints; C2CK=$R/e2_loryC_smoke/checkpoints
 it() { printf 'iter_%07d' "$1"; }
 die() { echo "[$(date +%T)] FAIL: $*"; exit 1; }
 step() {  # step <name> <cmd...>: run, log to $S/<name>.out, fail on rc != 0
@@ -60,6 +62,9 @@ for st in $STAGES; do case $st in
           --log-ctrl "$S/ctrl.out" --log-lory "$S/lory_a1.out" --experts 16 || die "I4 carry-over" ;;
   a2)   step lory_a2 env RUN_NAME=e2_lory bash $L lory --smoke "$M" --local ;;
   b)    step lory_b env RUN_NAME=e2_loryB bash $L lory --smoke "$M" --local ;;
+  c)    rm -rf "$C2CK"; mkdir -p "$C2CK" && cp -al "$ACK/$(it "$N")" "$C2CK/" && echo "$N" > "$C2CK/latest_checkpointed_iteration.txt" \
+          && cp "$WCK/latest_train_state.pt" "$C2CK/" || die "copy for run C"
+        step lory_c env RUN_NAME=e2_loryC bash $L lory --smoke "$M" --local ;;
   resume)
         echo "[I3] Lory resumes from its own 16-expert checkpoint"
         grep -qE "successfully loaded checkpoint from $ACK .* at iteration $N1 *\$" "$S/lory_a2.out" \
@@ -71,7 +76,8 @@ for st in $STAGES; do case $st in
         "${CMP[@]}" loss --log-a "$S/lory_a1.out" --log-b "$S/lory_b.out" --iters "$N1" --tol 1e-3 || die "A1 vs B at $N1"
         "${CMP[@]}" loss --log-a "$S/lory_a2.out" --log-b "$S/lory_b.out" --iters $(seq $((N1 + 1)) "$M") --tol 1e-3 \
           || die "I3 loss after resume"
-        "${CMP[@]}" same --a "$ACK/$(it "$M")" --b "$BCK/$(it "$M")" --ref "$ACK/$(it "$N1")" || die "I3 state after resume" ;;
+        "${CMP[@]}" same --a "$ACK/$(it "$M")" --b "$BCK/$(it "$M")" --ref "$ACK/$(it "$N1")" --noise "$C2CK/$(it "$M")" \
+          || die "I3 state after resume" ;;
   clean)
         if [ "${KEEP:-0}" = 1 ]; then echo "KEEP=1: run dirs kept"
         else du -sh "$R"/e2_*_smoke 2>/dev/null; rm -rf "$R"/e2_*_smoke; echo "[$(date +%T)] removed e2_*_smoke"; fi ;;
