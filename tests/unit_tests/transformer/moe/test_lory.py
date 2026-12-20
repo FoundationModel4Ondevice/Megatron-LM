@@ -557,6 +557,7 @@ def test_lory_gpt_model_gpu():
             hidden_size=64, num_attention_heads=4, moe_ffn_hidden_size=48,
             moe_shared_expert_intermediate_size=32, num_moe_experts=4, moe_lory_segment_size=8,
             use_cpu_initialization=False, normalization="RMSNorm",
+            hidden_dropout=0.0, attention_dropout=0.0,  # deterministic for the causality check
         )
         spec = get_gpt_decoder_block_spec(cfg, use_transformer_engine=True)
         model = GPTModel(

@@ -127,11 +127,27 @@ def _swiglu_backward(grad_a: torch.Tensor, h1: torch.Tensor) -> torch.Tensor:
 
 
 def _dot_rows(a: torch.Tensor, b: torch.Tensor, dtype, block: int = 1 << 20) -> torch.Tensor:
-    """``a [m, K] @ b [E, K]^T`` in ``dtype`` (>= fp32), over column blocks of ``block``."""
+    """``a [m, K] @ b [E, K]^T`` with fp32 accumulation, returned in ``dtype`` (>= fp32).
+
+    On CUDA a bf16/fp16 GEMM with an fp32 output (no rounding of the result, no fp32 copies of
+    the weights); elsewhere fp32/fp64 math over column blocks of ``block`` (bounded memory).
+    """
+    if a.is_cuda and a.dtype in (torch.bfloat16, torch.float16) and dtype == torch.float32:
+        try:
+            return torch.mm(a, b.t(), out_dtype=torch.float32)
+        except (TypeError, RuntimeError):
+            pass
     out = torch.zeros(a.shape[0], b.shape[0], dtype=dtype, device=a.device)
     for k0 in range(0, a.shape[1], block):
         out += a[:, k0 : k0 + block].to(dtype) @ b[:, k0 : k0 + block].to(dtype).t()
     return out
+
+
+def _accumulate(acc: Optional[torch.Tensor], pc: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
+    """``acc + pc^T @ g`` (first chunk: allocate with the GEMM itself)."""
+    if acc is None:
+        return pc.t() @ g
+    return acc.addmm_(pc.t(), g)
 
 
 class LoryMergedSwiGLU(torch.autograd.Function):
@@ -165,11 +181,11 @@ class LoryMergedSwiGLU(torch.autograd.Function):
             m1 = min(M, m0 + merge_chunk)
             pc = probs[m0:m1].to(w1.dtype)
             w1c = (pc @ w1v).view(m1 - m0, two_f, H)
-            h1 = torch.bmm(x[m0:m1], w1c.transpose(1, 2))  # [mc, T, 2F]
+            h1 = h1_all[m0:m1]
+            torch.bmm(x[m0:m1], w1c.transpose(1, 2), out=h1)  # [mc, T, 2F]
             del w1c
-            h1_all[m0:m1] = h1
             w2c = (pc @ w2v).view(m1 - m0, H, ffn)
-            out[m0:m1] = torch.bmm(_swiglu(h1), w2c.transpose(1, 2))
+            torch.bmm(_swiglu(h1), w2c.transpose(1, 2), out=out[m0:m1])
             del w2c, h1
         ctx.save_for_backward(x, probs, w1, w2, h1_all)
         ctx.num_experts = E
@@ -190,36 +206,39 @@ class LoryMergedSwiGLU(torch.autograd.Function):
         gx = torch.empty_like(x) if need_x else None
         gp = torch.empty_like(probs) if need_p else None
         # Expert-weight grads accumulate over segment chunks (fp32 inside each GEMM, one rounding
-        # to the parameter dtype per chunk).
-        gw1 = torch.zeros_like(w1v) if need_w1 else None
-        gw2 = torch.zeros_like(w2v) if need_w2 else None
+        # to the parameter dtype per chunk). fc2's per-segment grads are consumed (and freed)
+        # before fc1's merge is rebuilt, to keep the backward transient small.
+        gw1 = gw2 = None
         for m0 in range(0, M, merge_chunk):
             m1 = min(M, m0 + merge_chunk)
             mc = m1 - m0
             pc = probs[m0:m1].to(w1.dtype)
             h1 = h1_all[m0:m1]
             go = grad_out[m0:m1]
-            a = _swiglu(h1)  # [mc, T, F]
             w2c = (pc @ w2v).view(mc, H, ffn)  # recomputed merge
             ga = torch.bmm(go, w2c)  # [mc, T, F]
             del w2c
+            a = _swiglu(h1)  # [mc, T, F]
             gw2c = torch.bmm(go.transpose(1, 2), a).view(mc, H * ffn)  # [mc, H*F]
             del a
+            if need_p:
+                gp[m0:m1] = _dot_rows(gw2c, w2v, gp.dtype)
+            if need_w2:
+                gw2 = _accumulate(gw2, pc, gw2c)
+            del gw2c
             gh1 = _swiglu_backward(ga, h1)  # [mc, T, 2F]
             del ga
-            w1c = (pc @ w1v).view(mc, two_f, H)  # recomputed merge
             if need_x:
-                gx[m0:m1] = torch.bmm(gh1, w1c)
-            del w1c
+                w1c = (pc @ w1v).view(mc, two_f, H)  # recomputed merge
+                torch.bmm(gh1, w1c, out=gx[m0:m1])
+                del w1c
             gw1c = torch.bmm(gh1.transpose(1, 2), x[m0:m1]).view(mc, two_f * H)
             del gh1
             if need_p:
-                gp[m0:m1] = _dot_rows(gw1c, w1v, gp.dtype) + _dot_rows(gw2c, w2v, gp.dtype)
+                gp[m0:m1] += _dot_rows(gw1c, w1v, gp.dtype)
             if need_w1:
-                gw1.addmm_(pc.t(), gw1c)
-            if need_w2:
-                gw2.addmm_(pc.t(), gw2c)
-            del gw1c, gw2c
+                gw1 = _accumulate(gw1, pc, gw1c)
+            del gw1c
         return (
             gx,
             gp,
@@ -230,7 +249,7 @@ class LoryMergedSwiGLU(torch.autograd.Function):
         )
 
 
-def lory_merged_swiglu(x, probs, w1, w2, num_experts: int, merge_chunk: int = 8):
+def lory_merged_swiglu(x, probs, w1, w2, num_experts: int, merge_chunk: int = 32):
     """Functional entry point of :class:`LoryMergedSwiGLU` (``probs`` kept in >= fp32)."""
     if probs.dtype not in (torch.float32, torch.float64):
         probs = probs.float()
@@ -339,7 +358,7 @@ class LoryMLP(MegatronModule):
         is_mtp_layer: bool = False,
         name: Optional[str] = None,
         hash_moe_layer_threshold: Optional[int] = None,
-        merge_chunk: int = 8,
+        merge_chunk: int = 32,
     ):
         super().__init__(config=config)
         assert not is_mtp_layer, "Lory does not support MTP layers"
