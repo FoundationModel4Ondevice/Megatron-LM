@@ -33,10 +33,14 @@ def _warmup_sd(seed=0):
         ('embedding.word_embeddings.weight', (11, H)),
     ]:
         sd[k] = r(*shape)
-        sd[f'optimizer.state.fp32_param.{k}'] = sd[k].float() + 1e-3 * r(*shape, dt=torch.float32)
-        sd[f'optimizer.state.momentum_buffer.{k}'] = r(*shape, dt=torch.float32)
+        # Real layout (E2 smoke): MuonH is chained optimizer 0 -> 'chained_0.optimizer.state.<name>.<key>'.
+        sd[f'chained_0.optimizer.state.fp32_param.{k}'] = sd[k].float() + 1e-3 * r(*shape, dt=torch.float32)
+        sd[f'chained_0.optimizer.state.momentum_buffer.{k}'] = r(*shape, dt=torch.float32)
     sd['decoder.layers.1.self_attention.linear_qkv._extra_state/shard_0_1'] = io.BytesIO(b'\x00extra')
     sd['rng_state/shard_0_8'] = io.BytesIO(b'rng-bytes')
+    sd['common_state/shard_0_1'] = io.BytesIO(b'common')
+    # Adam (chained 1) distributed-optimizer flat bucket over embeddings/norms: copied as is.
+    sd['chained_1.optimizer.distributed.dp_group_idx_0.gbuf_idx_0.dtype_param_torch:bfloat16.bucket_idx_0.exp_avg'] = r(30, dt=torch.float32)
     return sd
 
 
@@ -46,6 +50,11 @@ def test_classify():
     assert lu.classify(f'{L1}.router.weight') == 'router_model'
     assert lu.classify(f'optimizer.state.fp32_param.{L1}.router.weight') == 'router_fp32'
     assert lu.classify(f'optimizer.state.momentum_buffer.{L1}.router.weight') == 'router_state'
+    assert lu.classify(f'chained_0.optimizer.state.fp32_param.{L1}.router.weight') == 'router_fp32'
+    assert lu.classify(f'chained_0.optimizer.state.momentum_buffer.{L1}.router.weight') == 'router_state'
+    assert lu.classify(f'chained_0.optimizer.state.momentum_buffer.{L1}.experts.linear_fc2.weight') == 'expert'
+    with pytest.raises(ValueError):
+        lu.classify(f'chained_0.something.{L1}.router.weight')
     assert lu.classify(f'{L1}.shared_experts.linear_fc1.weight') == 'other'
     assert lu.classify('decoder.layers.0.mlp.linear_fc1.weight') == 'other'
     with pytest.raises(ValueError):
@@ -57,7 +66,7 @@ def test_classify():
 def test_upcycle_state_dict():
     sd = _warmup_sd()
     out, counts = lu.upcycle_state_dict(sd, E, seed=3)
-    assert counts == {'expert': 6, 'router_model': 1, 'router_fp32': 1, 'router_state': 1, 'other': 11}
+    assert counts == {'expert': 6, 'router_model': 1, 'router_fp32': 1, 'router_state': 1, 'other': 13}
     assert set(out) == set(sd)
     for k, v in sd.items():
         kind = lu.classify(k) if isinstance(v, torch.Tensor) else 'other'
@@ -67,11 +76,11 @@ def test_upcycle_state_dict():
         elif kind == 'other':
             assert out[k] is v  # untouched (tensors and raw bytes)
     rk = f'{L1}.router.weight'
-    w, w32 = out[rk], out[f'optimizer.state.fp32_param.{rk}']
+    w, w32 = out[rk], out[f'chained_0.optimizer.state.fp32_param.{rk}']
     assert w.shape == (E, H) and w.dtype == torch.bfloat16 and w32.dtype == torch.float32
     assert torch.equal(w, w32.to(torch.bfloat16))  # model weight = bf16(fp32 main copy)
     assert w32.std().item() == pytest.approx(1 / math.sqrt(H), rel=0.3)  # fan-in N(0, 1/H)
-    assert torch.equal(out[f'optimizer.state.momentum_buffer.{rk}'], torch.zeros(E, H))
+    assert torch.equal(out[f'chained_0.optimizer.state.momentum_buffer.{rk}'], torch.zeros(E, H))
     # Deterministic in the seed, different across seeds.
     assert torch.equal(lu.upcycle_state_dict(sd, E, seed=3)[0][rk], w)
     assert not torch.equal(lu.upcycle_state_dict(sd, E, seed=4)[0][rk], w)
@@ -94,6 +103,9 @@ def _write_src(root, iteration=50):
     sd = _warmup_sd()
     lu.write_dcp(sd, d)
     torch.save({'iteration': iteration, 'opt_param_scheduler': {'num_steps': 123}}, os.path.join(d, 'common.pt'))
+    os.makedirs(os.path.join(d, 'tokenizer'))
+    with open(os.path.join(d, 'tokenizer', 'tok.json'), 'w') as f:
+        f.write('{}')
     with open(os.path.join(d, 'metadata.json'), 'w') as f:
         f.write('{"sharded_backend": "torch_dist"}')
     with open(os.path.join(src, lu.TRACKER), 'w') as f:
@@ -121,6 +133,7 @@ def test_dcp_roundtrip_and_upcycle(tmp_path):
     assert out['rng_state/shard_0_8'].getvalue() == b'rng-bytes'
     assert torch.load(os.path.join(lu.iter_dir(dst, 50), 'common.pt'))['opt_param_scheduler'] == {'num_steps': 123}
     assert open(os.path.join(lu.iter_dir(dst, 50), 'metadata.json')).read() == '{"sharded_backend": "torch_dist"}'
+    assert open(os.path.join(lu.iter_dir(dst, 50), 'tokenizer', 'tok.json')).read() == '{}'
     assert lu.read_tracker(dst) == 50
     assert os.path.exists(os.path.join(dst, lu.TRAIN_STATE_TRACKER))
     assert sorted(os.listdir(dst)) == sorted([lu.TRACKER, lu.TRAIN_STATE_TRACKER, 'iter_0000050'])

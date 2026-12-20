@@ -8,16 +8,17 @@ Reads the iteration that ``<src>/latest_checkpointed_iteration.txt`` points at a
 ``<dst>/iter_XXXXXXX`` with the same iteration:
 
 * every tensor whose key ends in ``mlp.experts.linear_fc1.weight`` / ``mlp.experts.linear_fc2.weight``
-  -- the bf16 model weight *and* every optimizer state of it (``optimizer.state.<name>.<key>``:
+  -- the bf16 model weight *and* every optimizer state of it (``[chained_<i>.]optimizer.state.<name>.<key>``:
   fp32 main copy, MuonH momentum, ...) -- is tiled ``E`` times along dim 0. ``LoryExperts`` stacks
   the experts along dim 0 (``[E*2F, H]`` and ``[E*H, F]``), so every expert becomes an exact copy
   of the warmup expert, and so does its optimizer state ("carry"; see below);
 * the router (key ending in ``mlp.router.weight``, ``[1, H]`` in the warmup) becomes ``[E, H]``,
   freshly initialized ``N(0, router_std)`` (default ``1/sqrt(H)``: the presets' fan-in init, the
-  same as ``LoryRouter``). Its fp32 main copy (``optimizer.state.fp32_param.*``) gets the same
+  same as ``LoryRouter``). Its fp32 main copy (``…optimizer.state.fp32_param.*``) gets the same
   values in fp32; its other optimizer states (momentum / Adam moments) start at zero;
 * everything else (attention, norms, embeddings, shared experts, their optimizer states, RNG
-  state, ``common.pt`` with the iteration, scheduler and optimizer param groups, train state) is
+  state, ``common_state`` with the iteration, scheduler and optimizer param groups, the Adam
+  distributed-optimizer buckets (embeddings/norms only), train state, tokenizer) is
   copied unchanged.
 
 With identical experts the merge ``sum_e p_e W_e = W`` for any router output, so the Lory model
@@ -28,7 +29,7 @@ Optimizer state: carried. Megatron's torch_dist checkpoint stores every per-para
 state as a model-space tensor of the parameter's own shape (``make_sharded_optimizer_tensor``;
 MuonH keeps its radii out of the state for that reason and re-derives them from the weights), so
 the expert states can be tiled like the weights. The iteration, LR scheduler, consumed samples
-and data position are in ``common.pt`` / the train-state file and are copied as they are: Lory
+and data position are in ``common_state`` / ``train_state.pt`` and are copied as they are: Lory
 resumes at the next iteration on the same schedule and data order.
 
 Idempotent and safe to interrupt: the new iteration directory is written under a temporary name
@@ -56,7 +57,9 @@ TRACKER = 'latest_checkpointed_iteration.txt'
 TRAIN_STATE_TRACKER = 'latest_train_state.pt'
 EXPERT_RE = re.compile(r'(^|\.)mlp\.experts\.linear_fc[12]\.weight$')
 ROUTER_RE = re.compile(r'(^|\.)mlp\.router\.weight$')
-FP32_PARAM_PREFIX = 'optimizer.state.fp32_param.'
+# Optimizer state of a parameter: ``[chained_<i>.]optimizer.state.<name>.<model key>`` (the MuonH/Adam
+# chained optimizer prefixes ``chained_<i>.``; seen in a real warmup checkpoint, E2 smoke).
+OPT_STATE_RE = re.compile(r'^(?:chained_\d+\.)?optimizer\.state\.([^.]+)\.(.*)$')
 
 
 # ------------------------------------------------------------------------------------------------
@@ -69,11 +72,10 @@ def classify(key):
     if ('mlp.router.' in key or 'mlp.experts.' in key) and not ROUTER_RE.search(key):
         raise ValueError(f'{key}: a Lory router / expert key the upcycle does not know how to treat')
     if ROUTER_RE.search(key):
-        if key.startswith(FP32_PARAM_PREFIX):
-            return 'router_fp32'
-        if key.startswith('optimizer.'):
-            return 'router_state'
-        if key != router_model_key(key) or not key.startswith(('decoder.', 'module.')):
+        m = OPT_STATE_RE.match(key)
+        if m:
+            return 'router_fp32' if m.group(1) == 'fp32_param' else 'router_state'
+        if not key.startswith('decoder.'):
             raise ValueError(f'{key}: router key that is neither a model weight nor optimizer state')
         return 'router_model'
     return 'other'
@@ -81,8 +83,8 @@ def classify(key):
 
 def router_model_key(key):
     """The model key a router key belongs to (strips ``optimizer.state.<name>.``)."""
-    m = re.match(r'^optimizer\.state\.[^.]+\.(.*)$', key)
-    return m.group(1) if m else key
+    m = OPT_STATE_RE.match(key)
+    return m.group(2) if m else key
 
 
 def upcycle_state_dict(sd, num_experts, router_std=None, seed=1234):
@@ -219,12 +221,17 @@ def upcycle(src, dst, num_experts=16, expect_iteration=None, seed=1234, router_s
     os.makedirs(tmp)
     write_dcp(new_sd, tmp)
     del new_sd
-    # Non-DCP files of the iteration directory (common.pt, metadata.json, train state, ...).
+    # Non-DCP entries of the iteration directory (metadata.json, train_state.pt, run_config.yaml,
+    # tokenizer/, ...). Iteration, scheduler and optimizer param groups are in the DCP byte
+    # object ``common_state`` (copied raw above).
     for name in sorted(os.listdir(src_iter)):
         p = os.path.join(src_iter, name)
-        if name.endswith('.distcp') or name == '.metadata' or not os.path.isfile(p):
+        if name.endswith('.distcp') or name == '.metadata':
             continue
-        shutil.copy2(p, os.path.join(tmp, name))
+        if os.path.isdir(p):
+            shutil.copytree(p, os.path.join(tmp, name), symlinks=True)
+        else:
+            shutil.copy2(p, os.path.join(tmp, name))
     if os.path.exists(final):
         shutil.rmtree(final)
     os.rename(tmp, final)
