@@ -13,6 +13,7 @@ FAKE_AWS_MODE (comma-separated) injects faults:
   fail_get_once : the first download of each key fails like fail_get, later ones work (retry test)
   short_get : downloads of *.bin write one byte less and exit 0
   slow_get  : sleep 0.3 s per download (lock test)
+  hang_get  : downloads of *.bin sleep 60 s (timeout test)
 Every call is appended to $FAKE_S3_ROOT/calls.log.
 """
 import json
@@ -40,6 +41,8 @@ def download(argv):
         return 1
     if "slow_get" in MODE:
         time.sleep(0.3)
+    if "hang_get" in MODE and src.name.endswith(".bin"):
+        time.sleep(60)
     tmp = dst.with_name(dst.name + ".a1B2c3")   # aws cli writes <dst>.<random> and renames at the end
     marker = ROOT / ("failed_once." + str(src.relative_to(ROOT)).replace("/", "__"))
     if "fail_get" in MODE or ("fail_get_once" in MODE and not marker.exists()):

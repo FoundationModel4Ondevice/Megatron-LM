@@ -26,7 +26,7 @@
 #     logged_per_rank(EP 샤드 기준)와 비교해 0.1% 넘게 다르면 학습을 죽이고 exit 3. 줄이 PARAM_WAIT 초(기본 3600) 안에 안 나와도 죽인다.
 #
 #   환경변수 손잡이: RUN_NAME, NNODES, GPUS_PER_NODE, MICRO_BATCH(기본 4), LR(기본 5e-3), OPTIMIZER(기본 muonh | adam), ROUTER_OPT(기본 muonh | adam), ARCH(기본 1: XSA·fan-in),
-#     SEED(기본 1), MASTER_PORT, SIM_DATA_LIST·STAGE_DATA·SIM_S3_LIST·SIM_NVME_DIR(common.sh — 본 런은 S3 -> 노드 NVMe 복사 후 학습), PARAM_WAIT, SRUN_EXTRA, CONTAINER_IMAGE,
+#     SEED(기본 1), MASTER_PORT, SIM_DATA_LIST·STAGE_DATA·SIM_S3_LIST·SIM_NVME_DIR(common.sh — 본 런은 S3 -> 노드 NVMe 복사 후 학습)·STAGE_TIMEOUT(3600)·STAGE_LOCK_TIMEOUT(1800)·STAGE_CHECK_TIMEOUT(300)·PARALLEL(tools/stage_sim.sh), PARAM_WAIT, SRUN_EXTRA, CONTAINER_IMAGE,
 #     PARTITION, SBATCH_EXTRA(--submit 용 sbatch 추가 인자), SKIP_ENSURE_SQSH,
 #     LOG_EXPERT_LOAD(기본 1), MOE_EP(EP 8 프리셋의 EP 를 바꿈: 4|2|1, 기본은 프리셋 값 8 — 비교 smoke 용), MOE_SPEED(full | graph | off; 비우면 프리셋의 PRESET_SPEED — 아래 2b절),
 #     OFFLOAD_CKPT(본 런 기본 1, smoke 기본 0 — 아래 5절), OFFLOAD_EVERY(초, 기본 600), OFFLOAD_FINAL_TIMEOUT(초, 기본 1800),
@@ -74,13 +74,12 @@ source "$PRESET_FILE"
 [ -n "$PARAM_KEY" ] || { echo "[ERROR] $PRESET_FILE 가 PARAM_KEY 를 정하지 않았다" >&2; exit 1; }
 
 # 데이터 사전 점검: 목록 파일과 모든 prefix 의 .bin/.idx 가 있어야 한다(없으면 노드를 잡기 전에 끝낸다).
-#   STAGE_DATA=1(본 런 기본)이면 NVMe 사본은 잡 안에서 만들므로 여기서는 S3 원본 목록을 본다: /s3 FUSE 를 읽을 수 있으면
-#   (로그인 노드·gpu-dit) check_data_list.py, 아니면(aisystem 노드는 FUSE 권한 거부) aws 로(stage_sim.sh --check). --dry-run 은 경고만 한다.
+#   STAGE_DATA=1(본 런 기본)이면 NVMe 사본은 잡 안에서 만들므로 여기서는 S3 원본 목록을 aws 로 본다(stage_sim.sh --check:
+#   목록 형식·가중치·prefix 위치·모든 객체 존재). /s3 FUSE 는 어디서도 읽지 않는다(멈춘 마운트에 노드가 묶이지 않게). --dry-run 은 경고만 한다.
 #   --local 은 컨테이너 안이라 복사하지 않는다: NVMe 사본이 이미 있고 컨테이너에 보이거나, SIM_DATA_LIST 를 따로 줘야 한다.
 if [ "$STAGE_DATA" = 1 ] && [ "$LOCAL" = 0 ]; then
   PRECHECK_LIST=$SIM_S3_LIST
-  if [ -r "$SIM_S3_LIST" ]; then PRECHECK=(python3 "$HERE/tools/check_data_list.py" "$SIM_S3_LIST")
-  else PRECHECK=(bash "$HERE/tools/stage_sim.sh" --check "$SIM_S3_LIST"); fi
+  PRECHECK=(env STAGE_TIMEOUT="${STAGE_CHECK_TIMEOUT:-300}" bash "$HERE/tools/stage_sim.sh" --check "$SIM_S3_LIST")
 else
   PRECHECK_LIST=$SIM_DATA_LIST; PRECHECK=(python3 "$HERE/tools/check_data_list.py" "$SIM_DATA_LIST")
 fi
@@ -333,18 +332,23 @@ mkdir -p "$RUN_DIR/logs" "$TB_DIR"
 if [ "$LOCAL" = 0 ] && [ "${SKIP_ENSURE_SQSH:-0}" != 1 ]; then
   # 노드마다 한 번, 컨테이너 밖에서: 로컬 NVMe 에 이미지가 없으면 받아 둔다(fwe-simbatch post.sbatch 와 같은 방식).
   # shellcheck disable=SC2086
-  srun --nodes "$NNODES" --ntasks-per-node 1 ${SRUN_EXTRA:-} \
-    /groups/AI-LMM/users/taehwak.kwon/exp/engram-host-speed/ensure_sqsh.sh 2>&1 | tee -a "$LOG"
-  [ "${PIPESTATUS[0]}" = 0 ] || { echo "[ERROR] ensure_sqsh 실패" | tee -a "$LOG"; exit 1; }
+  # (set -e 아래에서 실패한 파이프는 바로 끝나므로 if ! 로 받아야 [ERROR] 줄이 로그에 남는다.)
+  if ! srun --nodes "$NNODES" --ntasks-per-node 1 ${SRUN_EXTRA:-} \
+      /groups/AI-LMM/users/taehwak.kwon/exp/engram-host-speed/ensure_sqsh.sh 2>&1 | tee -a "$LOG"; then
+    echo "[ERROR] ensure_sqsh 실패" | tee -a "$LOG"; exit 1
+  fi
 fi
 if [ "$LOCAL" = 0 ] && [ "$STAGE_DATA" = 1 ]; then
   # 노드마다 한 번, 컨테이너 밖에서: S3 원본을 NVMe 로 복사(이어받기·크기 대조)하고 NVMe 목록 SIM_DATA_LIST 를 만든다.
+  #   시간 한도 STAGE_TIMEOUT(기본 3600 s)·잠금 대기 STAGE_LOCK_TIMEOUT(기본 1800 s)은 stage_sim.sh 가 지킨다(srun 이 env 를 넘긴다).
   # shellcheck disable=SC2086
-  srun --nodes "$NNODES" --ntasks-per-node 1 ${SRUN_EXTRA:-} \
-    bash "$HERE/tools/stage_sim.sh" "$SIM_S3_LIST" "$SIM_NVME_DIR" 2>&1 | tee -a "$LOG"
-  [ "${PIPESTATUS[0]}" = 0 ] || { echo "[ERROR] 데이터 NVMe 복사 실패" | tee -a "$LOG"; exit 1; }
-  python3 "$HERE/tools/check_data_list.py" "$SIM_DATA_LIST" 2>&1 | tee -a "$LOG"
-  [ "${PIPESTATUS[0]}" = 0 ] || { echo "[ERROR] NVMe 데이터 점검 실패: $SIM_DATA_LIST" | tee -a "$LOG"; exit 1; }
+  if ! srun --nodes "$NNODES" --ntasks-per-node 1 ${SRUN_EXTRA:-} \
+      bash "$HERE/tools/stage_sim.sh" "$SIM_S3_LIST" "$SIM_NVME_DIR" 2>&1 | tee -a "$LOG"; then
+    echo "[ERROR] 데이터 NVMe 복사 실패(시간 초과 포함, STAGE_TIMEOUT=${STAGE_TIMEOUT:-3600}s) — 학습 시작 안 함" | tee -a "$LOG"; exit 1
+  fi
+  if ! python3 "$HERE/tools/check_data_list.py" "$SIM_DATA_LIST" 2>&1 | tee -a "$LOG"; then
+    echo "[ERROR] NVMe 데이터 점검 실패: $SIM_DATA_LIST" | tee -a "$LOG"; exit 1
+  fi
 fi
 { [ "$SMOKE" = 0 ] || [ "${SMOKE_CKPT:-0}" = 1 ]; } && mkdir -p "$CKPT_DIR"
 printf '%s\n' "${CMD[@]}" > "$RUN_DIR/logs/${STAMP}.args.txt"

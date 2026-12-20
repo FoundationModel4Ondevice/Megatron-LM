@@ -18,6 +18,9 @@
 #   - 복사 전에 NVMe 여유 공간(STAGE_RESERVE_GB 만큼 남김)을 확인하고, 원본 객체가 하나라도 없으면 받지 않고 실패한다.
 #   - 실패한 파일은 STAGE_RETRIES(기본 3)번까지 다시 받는다. 끝나면 모든 파일 크기를 S3 목록 크기와 대조하고,
 #     하나라도 다르면 rc 1 + DST_DIR/sim.tsv 삭제(학습이 시작되지 않게). 내용 무결성은 aws cli 의 전송 검사에 맡긴다.
+#   - 시간 한도: 전체 STAGE_TIMEOUT 초(기본 3600; 넘으면 aws 까지 프로세스 그룹째 죽이고 rc 124), 잠금 대기
+#     STAGE_LOCK_TIMEOUT 초(기본 1800; 넘으면 rc 1). 받을 파일이 있으면 복사 전에 DST_DIR/sim.tsv 를 지우므로
+#     중간에 끝나도(시간 초과 포함) 목록은 남지 않는다.
 #   손잡이: PARALLEL(동시 파일 수, 기본 32), STAGE_AWS_CONFIG(기본 research/runs/tools/aws_fast.cfg: 파일당
 #     max_concurrent_requests 64, chunk 64MB — 이 스크립트 안에서만 AWS_CONFIG_FILE 로 쓴다), S3_BUCKET, S3_FUSE_ROOT.
 #   실측(aisystem node-17, aws-cli 1.42, /opt/dlami/nvme ext4, 12-20): 전체 1.36 TB(=1.24 TiB) 136 파일을 PARALLEL 32 로
@@ -25,6 +28,13 @@
 #     닿으면 NVMe writeback 속도(약 2.6 GB/s)에 묶인다 — 그래서 PARALLEL 16/24/32/48 차이는 크지 않다. 이미 받았으면 약 4 s.
 # =============================================================================================
 set -euo pipefail
+# 전체 시간 한도: 자기 자신을 timeout 아래에서 다시 띄운다. GNU timeout 은 프로세스 그룹째(xargs·aws 포함) 신호를 보낸다.
+if [ -z "${_STAGE_TIMED:-}" ]; then
+  T=${STAGE_TIMEOUT:-3600}
+  rc=0; _STAGE_TIMED=1 timeout -k 30 "$T" bash "$0" "$@" || rc=$?
+  [ $rc = 124 ] || [ $rc = 137 ] && echo "[stage] $(hostname -s) ERROR: STAGE_TIMEOUT ${T}s 초과 — 중단(목록 없음)" >&2
+  exit $rc
+fi
 CHECK=0; [ "${1:-}" = --check ] && { CHECK=1; shift; }
 { [ $CHECK = 1 ] && [ $# = 1 ]; } || { [ $CHECK = 0 ] && [ $# = 2 ]; } \
   || { echo "usage: stage_sim.sh SRC_LIST DST_DIR | stage_sim.sh --check SRC_LIST" >&2; exit 2; }
@@ -92,7 +102,9 @@ fi
 
 mkdir -p "$DST"
 exec 9> "$DST/.lock"
-flock -n 9 || { echo "[stage] $H 다른 잡이 $DST 를 복사 중 — 잠금 기다림"; flock 9; }
+LOCK_T=${STAGE_LOCK_TIMEOUT:-1800}
+flock -n 9 || { echo "[stage] $H 다른 잡이 $DST 를 복사 중 — 잠금 기다림(최대 ${LOCK_T}s)"
+  flock -w "$LOCK_T" 9 || die "잠금 대기 STAGE_LOCK_TIMEOUT ${LOCK_T}s 초과: $DST/.lock"; }
 find "$DST" -name '*.partial*' -type f -delete   # 죽은 잡이 남긴 임시 파일(aws 의 <dst>.<random> 포함)
 
 lsize() { stat -c %s "$DST/$1" 2>/dev/null || echo -1; }
@@ -104,6 +116,9 @@ echo "[stage] $H ${#FILES[@]} files $(G $need) (이미 있음 $(G $have)) $ROOT_
 [ $((need - have + RESERVE)) -le "$free" ] || die "NVMe 공간 부족: 받을 $(G $((need - have))) + 남길 $(G $RESERVE) > free $(G "$free")"
 
 t0=$(date +%s.%N)
+# 받을 파일이 있으면 데이터가 바뀌는 중이므로 예전 목록부터 지운다(중간에 죽거나 시간 초과여도 목록이 남지 않게).
+# 다 있으면 지우지 않는다: 같은 노드에서 막 시작한 다른 잡이 아직 목록을 읽기 전일 수 있다.
+for f in "${FILES[@]}"; do [ "$(lsize "$f")" = "${SZ[$f]}" ] || { rm -f "$DST/sim.tsv"; break; }; done
 for ((a = 1; a <= RETRIES; a++)); do
   todo=()
   for f in "${FILES[@]}"; do [ "$(lsize "$f")" = "${SZ[$f]}" ] || todo+=("$f" "${SZ[$f]}"); done

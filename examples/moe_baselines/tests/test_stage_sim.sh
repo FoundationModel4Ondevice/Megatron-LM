@@ -97,4 +97,21 @@ wait $pa; ra=$?; wait $pb; rb=$?
 [ $ra = 0 ] && [ $rb = 0 ] && [ $(( $(gets) - n0 )) = 4 ] && grep -q "기다림" "$D/logB" && ok "동시 실행: flock 으로 한 번만 받음" \
   || no "동시 실행: flock ($ra $rb $(( $(gets) - n0 )))"
 
+# 12. 전체 시간 한도(M2): 다운로드가 멈추면 STAGE_TIMEOUT 뒤 aws 까지 죽이고 rc!=0, 예전 목록도 남지 않음
+cp -r "$D/dst" "$D/dst9"; run "$LIST" "$D/dst9" > /dev/null; head -c 10 /dev/zero > "$D/dst9/sim/c0001/data.bin"
+[ -f "$D/dst9/sim.tsv" ] || no "시간 한도 준비: 예전 목록"
+s0=$(date +%s)
+FAKE_AWS_MODE=hang_get STAGE_TIMEOUT=3 run "$LIST" "$D/dst9"; rc=$?; el=$(( $(date +%s) - s0 ))
+[ $rc = 124 ] && [ $el -lt 15 ] && grep -q "STAGE_TIMEOUT 3s 초과" "$D/log" && ok "STAGE_TIMEOUT: rc 124, ${el}s, [ERROR] 줄" \
+  || { no "STAGE_TIMEOUT (rc $rc, ${el}s)"; cat "$D/log"; }
+[ ! -f "$D/dst9/sim.tsv" ] && ok "STAGE_TIMEOUT: 목록 없음" || { no "STAGE_TIMEOUT: 목록 없음"; cat "$D/log"; ls -la "$D/dst9" "$D/dst9/sim/c0001"; }
+sleep 1; pgrep -f "$T/fake_aws.py" > /dev/null && no "STAGE_TIMEOUT: aws 프로세스 남음" || ok "STAGE_TIMEOUT: aws 프로세스 안 남음"
+
+# 13. 잠금 대기 한도(M2): 다른 잡이 잠금을 쥐고 있으면 STAGE_LOCK_TIMEOUT 뒤 rc!=0, 받지 않음
+mkdir -p "$D/dst10"; flock "$D/dst10/.lock" sleep 6 & pl=$!; sleep 0.3; n0=$(gets)
+STAGE_LOCK_TIMEOUT=1 run "$LIST" "$D/dst10"; rc=$?
+[ $rc != 0 ] && grep -q "STAGE_LOCK_TIMEOUT 1s 초과" "$D/log" && [ "$(gets)" = "$n0" ] && [ ! -f "$D/dst10/sim.tsv" ] \
+  && ok "STAGE_LOCK_TIMEOUT: rc!=0, 다운로드 0회, 목록 없음" || { no "STAGE_LOCK_TIMEOUT (rc $rc)"; cat "$D/log"; }
+kill $pl 2>/dev/null; wait $pl 2>/dev/null
+
 exit $fail
