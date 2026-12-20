@@ -384,6 +384,19 @@ class LoryMLP(MegatronModule):
                 name=(name + ".shared_experts") if name is not None else None,
             )
 
+    def estimate_flops(
+        self,
+        *,
+        total_real_tokens_in_batch: float,
+        seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
+    ) -> float:
+        """Merged FFN once per token + shared expert + merge per segment (``moe_flops``)."""
+        from megatron.core.transformer.moe.moe_layer import moe_flops
+
+        forward = moe_flops(self.config, total_real_tokens_in_batch)
+        return (3 if include_backward else 1) * forward
+
     def routing_weights(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """``[B, N, E]`` fp32 merge weights of Algorithm 1."""
         return lory_segment_routing(hidden_states, self.router.weight, self.segment_size)

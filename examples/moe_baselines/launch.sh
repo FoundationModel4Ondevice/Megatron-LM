@@ -57,6 +57,9 @@ source "$HERE/common.sh"     # DATA_ARGS, TOKENIZER_ARGS, SEQ, GBS, PYTHONPATH, 
 #   srun/torchrun 환경으로 넘긴다(아래 CMD). 바깥에서 PYTORCH_CUDA_ALLOC_CONF 를 주면 그 값을 쓴다.
 export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
 MODEL_ARGS=(); MOE_ARGS=(); EXTRA_ARGS=(); PARAM_KEY=""
+# 프리셋이 정할 수 있는 것: EXIT_INTERVAL(본 런을 이 iteration 에서 저장 후 끝냄; 스케줄은 그대로 47,684 기준 — lory_warmup),
+#   REQUIRE_CKPT=1(체크포인트를 읽는 실행인데 CKPT_DIR 에 체크포인트가 없으면 시작하지 않음 — lory: 처음부터 학습 방지).
+EXIT_INTERVAL=""; REQUIRE_CKPT=0
 # shellcheck source=presets/dense.sh
 source "$PRESET_FILE"
 [ -n "$PARAM_KEY" ] || { echo "[ERROR] $PRESET_FILE 가 PARAM_KEY 를 정하지 않았다" >&2; exit 1; }
@@ -194,6 +197,12 @@ if [ "$SMOKE" != 0 ]; then
 else
   RUN_ARGS=(--save "$CKPT_DIR" --load "$CKPT_DIR" --save-interval "$SAVE_INTERVAL" --ckpt-format torch_dist
             --use-checkpoint-opt_param-scheduler)
+  if [ -n "$EXIT_INTERVAL" ]; then RUN_ARGS+=(--exit-interval "$EXIT_INTERVAL"); fi
+fi
+if [ "$REQUIRE_CKPT" = 1 ] && { [ "$SMOKE" = 0 ] || [ "${SMOKE_CKPT:-0}" = 1 ]; } \
+   && [ ! -s "$CKPT_DIR/latest_checkpointed_iteration.txt" ]; then
+  if [ "$DRY_RUN" = 1 ]; then echo "[WARN] 체크포인트 없음(dry-run 이라 계속): $CKPT_DIR" >&2
+  else echo "[ERROR] 프리셋 $PRESET 은 체크포인트에서만 시작한다(REQUIRE_CKPT): $CKPT_DIR 에 없음" >&2; exit 1; fi
 fi
 TRAIN_ARGS=("${COMMON_MODEL_ARGS[@]}" "${COMMON_DATA_ARGS[@]}" "${COMMON_TRAIN_ARGS[@]}" "${RUN_ARGS[@]}"
             "${MODEL_ARGS[@]}" "${MOE_ARGS[@]}" "${EXTRA_ARGS[@]}")

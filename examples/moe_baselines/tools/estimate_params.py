@@ -74,6 +74,11 @@ PRESETS = {
     # Stepped(D2): 층별 gate(18 x 64 x 1280)가 없고 마스크 생성기 Linear(1280 -> 18 x 64)가 있다. 수가 같아서
     #   gates 항이 그대로 생성기 크기다(18 x 64 x 1280 = 1,474,560): ours_6x18 과 같은 값.
     'stepped': dict(num_experts=64, topk=4, moe_ffn=768, shared_ffn=1024, ep=8, moe_layer_freq='[0]*6+[1]*18'),
+    # Lory(E1/E2): expert 16 x 3072 를 segment 마다 merge -> 토큰당 merge FFN 1개(topk=1 로 active 계산) + shared 1024.
+    #   라우터 Linear(1280 -> E) 가 gates 항. EP 1 이라 로그 값 = total.
+    #   warmup(E2): 같은 구조에 expert 1개 = dense FFN 폭(3072 + 1024) + 라우터 1행(23 x 1280).
+    'lory_warmup': dict(num_experts=1, topk=1, moe_ffn=3072, shared_ffn=1024, ep=1, moe_layer_freq='[0]*1+[1]*23'),
+    'lory': dict(num_experts=16, topk=1, moe_ffn=3072, shared_ffn=1024, ep=1, moe_layer_freq='[0]*1+[1]*23'),
 }
 
 

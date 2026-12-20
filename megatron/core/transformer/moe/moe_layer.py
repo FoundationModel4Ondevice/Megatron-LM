@@ -249,7 +249,17 @@ def moe_flops(config: TransformerConfig, total_real_tokens_in_batch: float) -> f
     projections = 3 if config.gated_linear_unit else 2
     expert_width = config.moe_ffn_hidden_size or config.ffn_hidden_size
     routed_hidden = config.hidden_size if config.moe_latent_size is None else config.moe_latent_size
-    routed = 2 * projections * tokens * routed_hidden * expert_width * config.moe_router_topk
+    if getattr(config, 'moe_lory', False):
+        # Lory (moe/lory.py): every token goes through ONE merged FFN of width moe_ffn_hidden_size
+        # (whatever --moe-router-topk says), plus the merge sum_e p_e W_e once per segment:
+        # E multiply-adds over the 2F*H + H*F (GLU: 3*H*F) expert weights. Backward = 2x forward
+        # via the caller's 3x; the merge recompute in backward is not counted (like activation
+        # recompute), nor is the H -> E router, as for the other routers.
+        segments = tokens / config.moe_lory_segment_size
+        routed = 2 * projections * tokens * routed_hidden * expert_width
+        routed += 2 * config.num_moe_experts * projections * routed_hidden * expert_width * segments
+    else:
+        routed = 2 * projections * tokens * routed_hidden * expert_width * config.moe_router_topk
     if config.moe_latent_size is not None:
         routed += 4 * tokens * config.hidden_size * config.moe_latent_size
     shared = (

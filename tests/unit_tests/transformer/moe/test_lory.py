@@ -655,3 +655,25 @@ def test_muonh_factory_per_expert_gpu():
             torch.testing.assert_close(a, b, rtol=1e-3, atol=0)
     finally:
         Utils.destroy_model_parallel()
+
+
+def test_lory_flops():
+    """E2 (E1 review Minor 3): the FLOPs/MFU estimate counts the merged FFN once per token (any
+    --moe-router-topk), the shared expert, and the merge (sum_e p_e W_e, 2*E*3*H*F per segment).
+    Backward = 2x forward (the merge recompute is not model FLOPs, like activation recompute)."""
+    from megatron.core.transformer.moe.lory import LoryMLP
+    from megatron.core.transformer.moe.moe_layer import moe_flops
+
+    tokens = 4 * 64
+    for topk in (1, 4):
+        cfg = _cfg(moe_router_topk=topk, moe_router_pre_softmax=topk == 1)
+        per_ffn = 2 * 3 * tokens * H  # SwiGLU: 3 matmuls of 2*H*width FLOPs per token
+        expected = per_ffn * FFN + per_ffn * 8 + 2 * E * 3 * H * FFN * (tokens // T)
+        assert moe_flops(cfg, tokens) == pytest.approx(expected, rel=1e-12)
+        m = LoryMLP(cfg)
+        kw = dict(total_real_tokens_in_batch=tokens, seqlen_squared_sum_in_batch=0)
+        assert m.estimate_flops(**kw) == pytest.approx(expected, rel=1e-12)
+        assert m.estimate_flops(include_backward=True, **kw) == pytest.approx(3 * expected, rel=1e-12)
+    # Non-Lory MoE unchanged: topk x routed + shared.
+    plain = _cfg(moe_lory=False, moe_router_topk=2, moe_router_load_balancing_type="aux_loss")
+    assert moe_flops(plain, tokens) == 2 * 3 * tokens * H * (2 * FFN + 8)

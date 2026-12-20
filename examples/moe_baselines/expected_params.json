@@ -40,5 +40,17 @@
     "active": 684756224,
     "logged_per_rank": 897092864,
     "ep": 8
+  },
+  "lory_warmup": {
+    "total": 683311104,
+    "active": 683311104,
+    "logged_per_rank": 683311104,
+    "ep": 1
+  },
+  "lory": {
+    "total": 4753538304,
+    "active": 683752704,
+    "logged_per_rank": 4753538304,
+    "ep": 1
   }
 }
