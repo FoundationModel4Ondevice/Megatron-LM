@@ -72,6 +72,18 @@ def test_offload_all_then_keep_latest2(env, tmp_path):
     assert local(ck) == ["iter_0010000", "iter_0012000"]
 
 
+def test_lory_warmup_final_iter_stays_local(env, tmp_path):
+    """runs/lory.sbatch: the warmup stops at 2384 (save 2000, exit save 2384); the upcycle reads iter_0002384 from
+    local disk afterwards. Offloading (every pass, also repeated) must never remove it or the tracker."""
+    ck = env / "checkpoints"
+    make(ck, [2000, 2384], 2384)
+    for _ in range(3):
+        assert run(ck) == 0
+    assert local(ck) == ["iter_0002000", "iter_0002384"]
+    assert (ck / "latest_checkpointed_iteration.txt").read_text() == "2384"
+    assert remote(tmp_path, 2384) == ["__0_0.distcp", "common.pt", "tokenizer/tok.json"]
+
+
 def test_in_progress_save_untouched(env, tmp_path):
     ck = env / "checkpoints"
     make(ck, [2000, 4000, 6000, 8000], 6000)            # 8000 is still being written (tracker 6000)
