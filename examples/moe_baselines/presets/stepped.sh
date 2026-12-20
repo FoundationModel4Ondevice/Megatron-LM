@@ -13,6 +13,7 @@
 # shellcheck source=token.sh
 source "$(dirname "${BASH_SOURCE[0]}")/token.sh"
 PARAM_KEY=stepped
+PRESET_SPEED=off   # token.sh 의 속도 설정(full)은 이 프리셋 smoke 확인 전까지 끔(task F1)
 for i in "${!MOE_ARGS[@]}"; do   # (if, not &&: launch.sh runs under set -e)
   if [ "${MOE_ARGS[$i]}" = --moe-layer-freq ]; then MOE_ARGS[i + 1]='[0]*6+[1]*18'; fi
 done

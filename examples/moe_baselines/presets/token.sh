@@ -1,5 +1,5 @@
 # Token MoE(Run 2): 1:23 배치(첫 1층 dense FFN 4096, 나머지 23층 MoE), 64 x 768 SwiGLU top-4 + shared 1024, softmax,
-#   FP32 라우터, dropless(capacity factor 없음), alltoall, EP 8. 균형 = global_aux_loss 1e-2 + z-loss 1e-3.
+#   FP32 라우터, dropless(capacity factor 없음), alltoall(PRESET_SPEED=full 이면 flex/ncclep), EP 8. 균형 = global_aux_loss 1e-2 + z-loss 1e-3.
 #   기대 파라미터: total 4,754,951,424 / active 685,165,824 / 로그(rank, EP 8) 956,484,864 (expected_params.json "token").
 #   Galvatron launch_moe.sh MOE_PRESET=active64, DENSE_FIRST=1 과 같은 값.
 PARAM_KEY=token
@@ -25,3 +25,6 @@ MOE_ARGS=(
   --moe-per-layer-logging
 )
 EXTRA_ARGS=()
+# 속도 전용 설정(launch.sh 2b절): alltoall -> flex(ncclep) + router fusion + EP 통신 overlap + attn CUDA graph,
+#   CUDA_DEVICE_MAX_CONNECTIONS=32, NCCL_GRAPH_REGISTER=0. 수식 같음(runs/speed/REPORT.md: 7.04 -> 5.87 s/step, 1노드).
+PRESET_SPEED=full

@@ -28,7 +28,10 @@
 #   환경변수 손잡이: RUN_NAME, NNODES, GPUS_PER_NODE, MICRO_BATCH(기본 4), LR(기본 5e-3), OPTIMIZER(기본 muonh | adam), ROUTER_OPT(기본 muonh | adam), ARCH(기본 1: XSA·fan-in),
 #     SEED(기본 1), MASTER_PORT, SIM_DATA_LIST(common.sh), PARAM_WAIT, SRUN_EXTRA, CONTAINER_IMAGE,
 #     PARTITION, SBATCH_EXTRA(--submit 용 sbatch 추가 인자), SKIP_ENSURE_SQSH,
-#     LOG_EXPERT_LOAD(기본 1), PRUNE_CKPT(기본 1; 최신 2개 + 10000 배수만 유지), PRUNE_EVERY(초, 기본 600).
+#     LOG_EXPERT_LOAD(기본 1), MOE_SPEED(full | graph | off; 비우면 프리셋의 PRESET_SPEED — 아래 2b절),
+#     OFFLOAD_CKPT(본 런 기본 1, smoke 기본 0 — 아래 5절), OFFLOAD_EVERY(초, 기본 600),
+#     OFFLOAD_S3_ROOT(기본 s3://sr-gpu-data-bucket/AI-LMM/moe-baselines/checkpoints; 시험은 .../moe-baselines/_test/...).
+#   체크포인트는 자동으로 지우지 않는다(예전 PRUNE_CKPT 제거): S3 이관·검증이 끝난 것만, 최신 2개를 빼고 로컬에서 지운다.
 # =============================================================================================
 set -euo pipefail
 # sbatch 는 스크립트를 spool 로 복사해 실행하므로 --submit 이 MOE_BASELINES_DIR 로 원래 위치를 넘긴다.
@@ -60,6 +63,8 @@ MODEL_ARGS=(); MOE_ARGS=(); EXTRA_ARGS=(); PARAM_KEY=""
 # 프리셋이 정할 수 있는 것: EXIT_INTERVAL(본 런을 이 iteration 에서 저장 후 끝냄; 스케줄은 그대로 47,684 기준 — lory_warmup),
 #   REQUIRE_CKPT=1(체크포인트를 읽는 실행인데 CKPT_DIR 에 체크포인트가 없으면 시작하지 않음 — lory: 처음부터 학습 방지).
 EXIT_INTERVAL=""; REQUIRE_CKPT=0
+#   PRESET_SPEED(off | graph | full): 속도 전용 설정 묶음(2b절). 기본 off(dense 등). env MOE_SPEED 가 있으면 그것을 쓴다(A/B smoke).
+PRESET_SPEED=off
 # shellcheck source=presets/dense.sh
 source "$PRESET_FILE"
 [ -n "$PARAM_KEY" ] || { echo "[ERROR] $PRESET_FILE 가 PARAM_KEY 를 정하지 않았다" >&2; exit 1; }
@@ -154,6 +159,37 @@ if [ "${ARCH:-1}" = 1 ]; then
 else ARCH_HOOK_ARGS=(); fi
 
 # ---------------------------------------------------------------------------------------------
+# 2b. 속도 전용 설정(수식 같음; runs/speed/REPORT.md 최적 조합, 사용자 승인 12-20). 파라미터·버퍼·옵티마이저 상태를 바꾸지 않아
+#     체크포인트 호환. 프리셋마다 1노드 25 step smoke 로 같은 seed 기존 설정 대비 loss@1/@20·grad norm@1 이 잡음 안임을 확인한
+#     프리셋만 PRESET_SPEED 를 켠다(.superpowers/sdd/2026-12-19-moe-baselines-impl/task-F1-report.md).
+#   full : --moe-token-dispatcher-type alltoall -> flex(기본 backend ncclep, TE ep), --moe-router-fusion,
+#          --overlap-moe-expert-parallel-comm, attn CUDA graph(TE), CUDA_DEVICE_MAX_CONNECTIONS=32, NCCL_GRAPH_REGISTER=0.
+#   graph: attn CUDA graph 만(+ NCCL_GRAPH_REGISTER=0; dispatcher 가 없는 Lory 용).   off: 아무것도 안 바꿈.
+#   NCCL_GRAPH_REGISTER=0: expandable_segments 와 CUDA graph 를 같이 쓰려면 필요(arguments.py assert).
+# ---------------------------------------------------------------------------------------------
+SPEED=${MOE_SPEED:-$PRESET_SPEED}
+CDMC=1; SPEED_ENV=()
+case "$SPEED" in
+  off) ;;
+  full|graph)
+    if [ "$SPEED" = full ]; then
+      _sped=(); _found=0
+      for a in "${MOE_ARGS[@]}"; do
+        if [ "$_found" = 1 ]; then
+          [ "$a" = alltoall ] || { echo "[ERROR] MOE_SPEED=full 은 alltoall dispatcher 프리셋에만(지금: $a)" >&2; exit 1; }
+          _sped+=(flex --moe-router-fusion --overlap-moe-expert-parallel-comm); _found=2; continue
+        fi
+        _sped+=("$a"); [ "$a" = --moe-token-dispatcher-type ] && _found=1
+      done
+      [ "$_found" = 2 ] || { echo "[ERROR] MOE_SPEED=full: 프리셋에 --moe-token-dispatcher-type 없음" >&2; exit 1; }
+      MOE_ARGS=("${_sped[@]}"); CDMC=32
+    fi
+    EXTRA_ARGS+=(--cuda-graph-impl transformer_engine --cuda-graph-modules attn)
+    SPEED_ENV=(NCCL_GRAPH_REGISTER=0); export NCCL_GRAPH_REGISTER=0 ;;
+  *) echo "[ERROR] MOE_SPEED/PRESET_SPEED=$SPEED 지원 안 함(full|graph|off)" >&2; exit 1 ;;
+esac
+
+# ---------------------------------------------------------------------------------------------
 # 3. Megatron 인자 (Galvatron 261010_chunk_moe/run1.sh + launch_moe.sh 와 같은 값, upstream 이름)
 # ---------------------------------------------------------------------------------------------
 # tied embedding: --untie-embeddings-and-output-weights 를 넣지 않는다.
@@ -229,13 +265,14 @@ else
   CMD=(srun --nodes "$NNODES" --ntasks-per-node 1 ${SRUN_EXTRA:-}
        --container-image "$CONTAINER_IMAGE" --container-mounts /groups:/groups,/users:/users --no-container-mount-home
        --container-workdir "$REPO_ROOT"
-       env PYTHONPATH="$PYTHONPATH" CUDA_DEVICE_MAX_CONNECTIONS=1
+       env PYTHONPATH="$PYTHONPATH" CUDA_DEVICE_MAX_CONNECTIONS=$CDMC
        ${PYTORCH_CUDA_ALLOC_CONF:+PYTORCH_CUDA_ALLOC_CONF=$PYTORCH_CUDA_ALLOC_CONF}
+       "${SPEED_ENV[@]}"
        torchrun --nnodes "$NNODES" --nproc-per-node "$GPUS_PER_NODE"
        --rdzv-backend c10d --rdzv-endpoint "$MASTER_ADDR:$MASTER_PORT" --rdzv-id "${SLURM_JOB_ID}_${STAMP}"
        "$REPO_ROOT/pretrain_gpt.py" "${TRAIN_ARGS[@]}")
 fi
-export CUDA_DEVICE_MAX_CONNECTIONS=1
+export CUDA_DEVICE_MAX_CONNECTIONS=$CDMC
 
 cat <<EOF
 ================================================================================
@@ -244,6 +281,7 @@ cat <<EOF
  schedule : ${TRAIN_ITERS} iters, warmup ${WARMUP_ITERS}, cosine ${LR} -> ${MIN_LR}, optimizer ${OPTIMIZER} (router ${ROUTER_OPT}), arch ${ARCH_HOOK_ARGS[*]:-off}
  data     : ${SIM_DATA_LIST}
  alloc    : PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-<unset>}
+ speed    : ${SPEED} (CUDA_DEVICE_MAX_CONNECTIONS=${CDMC}${SPEED_ENV[*]:+ ${SPEED_ENV[*]}})
  expected : $(python3 -c "import json;print(f\"{json.load(open('$HERE/expected_params.json'))['$PARAM_KEY']['logged_per_rank']:,}\")") params/rank (key $PARAM_KEY)
  log      : ${LOG}
 ================================================================================
@@ -273,27 +311,41 @@ git -C "$REPO_ROOT" rev-parse HEAD > "$RUN_DIR/logs/${STAMP}.commit" 2>/dev/null
 "${CMD[@]}" > >(tee -a "$LOG") 2>&1 &
 TRAIN_PID=$!
 
-# 체크포인트 정리(PRUNE_CKPT=0 으로 끔): 저장 1회 ~45GB x 24회 x 8런이 /groups 를 채우지 않도록 최신 2개 + 10000 배수만 남긴다.
-#   launch.sh 는 잡당 배치 노드에서 한 번만 돌므로 정리 루프도 자연히 프로세스 1개다(학습 rank 와 무관).
-#   tools/prune_ckpt.py 는 latest_checkpointed_iteration.txt 보다 오래된 iter 만 지운다(트래커는 저장이 끝난 뒤 갱신되므로
-#   저장 중인 디렉터리는 항상 트래커보다 크다 -> 건드리지 않음). 트래커가 없으면 아무것도 안 지운다.
-PRUNE_PID=""
-# 정리 실패(권한·python3 없음 등)는 학습 종료코드 RC 를 가리면 안 되므로 항상 || true.
-run_prune() { python3 "${PRUNE_SCRIPT:-$HERE/tools/prune_ckpt.py}" "$CKPT_DIR" 2>&1 | tee -a "$LOG" || true; }
-if [ "${PRUNE_CKPT:-1}" = 1 ] && { [ "$SMOKE" = 0 ] || [ "${SMOKE_CKPT:-0}" = 1 ]; }; then
-  # 루프는 자기 프로세스 그룹(setsid)에서 돌려 stop_prune 이 sleep·python 자식까지 같이 죽인다.
-  export -f run_prune; export HERE CKPT_DIR LOG PRUNE_SCRIPT
-  setsid bash -c 'while sleep "${PRUNE_EVERY:-600}"; do run_prune; done' &
-  PRUNE_PID=$!
+# 체크포인트 S3 이관(OFFLOAD_CKPT; 본 런 기본 1, smoke 기본 0 — smoke 체크포인트가 본 접두어에 올라가지 않게):
+#   tools/ckpt_offload.py 가 저장이 끝난 iter(latest_checkpointed_iteration.txt 이하)를 전부
+#   $OFFLOAD_S3_ROOT/<RUN_NAME>/iter_XXXXXXX/ 로 올리고 키·크기를 검증한 뒤 마커(<run>/s3_offload/)를 남긴다. 로컬 삭제는
+#   "검증 완료 AND 최신 2개가 아님" 일 때만. aws 오류·검증 실패는 로그만 남기고 지우지 않는다. aws cli 는 호스트에만 있어
+#   배치 노드(컨테이너 밖)에서 돈다: launch.sh 는 잡당 배치 노드에서 한 번만 돌므로 루프도 프로세스 1개다(학습 rank 와 무관).
+#   --local(컨테이너 안)에서는 aws 가 없어 로그만 남긴다.
+#   트래커가 가리키는 iter 와 최신 2개는 절대 로컬에서 지우지 않는다(ckpt_offload.py --keep-latest 2). runs/lory.sbatch 와
+#   tools/lory_upcycle.py 가 이것에 기댄다: warmup 런의 트래커와 iter_0002384 를 로컬에서 읽고, upcycle 결과를 lory 런 폴더에 쓴다.
+OFFLOAD_PID=""
+OFFLOAD_S3="${OFFLOAD_S3_ROOT:-s3://sr-gpu-data-bucket/AI-LMM/moe-baselines/checkpoints}/$RUN_NAME"
+export AWS_CONFIG_FILE=${AWS_CONFIG_FILE:-/groups/AI-LMM/users/taehwak.kwon/data/fineweb-edu-prep/aws_s3.cfg}
+# 이관 실패(aws·권한·python3 없음 등)는 학습 종료코드 RC 를 가리면 안 되므로 항상 || true.
+run_offload() { python3 "${OFFLOAD_SCRIPT:-$HERE/tools/ckpt_offload.py}" "$CKPT_DIR" "$OFFLOAD_S3" 2>&1 | tee -a "$LOG" || true; }
+OFFLOAD_CKPT=${OFFLOAD_CKPT:-$([ "$SMOKE" = 0 ] && echo 1 || echo 0)}
+if [ "$OFFLOAD_CKPT" = 1 ] && { [ "$SMOKE" = 0 ] || [ "${SMOKE_CKPT:-0}" = 1 ]; }; then
+  # 루프는 자기 프로세스 그룹(setsid)에서 돌려 stop_offload 가 sleep·python·aws 자식까지 같이 죽인다.
+  #   (끊긴 업로드는 마커가 없어 다음 pass 가 처음부터 다시 올린다. ckpt_offload.py 는 flock 으로 pass 가 겹치지 않게 한다.)
+  export -f run_offload; export HERE CKPT_DIR LOG OFFLOAD_SCRIPT OFFLOAD_S3
+  setsid bash -c 'while sleep "${OFFLOAD_EVERY:-600}"; do run_offload; done' &
+  OFFLOAD_PID=$!
 fi
-stop_prune() { [ -n "$PRUNE_PID" ] && { kill -TERM -- "-$PRUNE_PID" 2>/dev/null || kill "$PRUNE_PID" 2>/dev/null; }; return 0; }
+stop_offload() {
+  if [ -n "$OFFLOAD_PID" ]; then
+    kill -TERM -- "-$OFFLOAD_PID" 2>/dev/null || kill "$OFFLOAD_PID" 2>/dev/null || true
+    wait "$OFFLOAD_PID" 2>/dev/null || true
+  fi
+  return 0
+}
 
 stop_training() {
   kill -TERM "$TRAIN_PID" 2>/dev/null || true
   for _ in $(seq 60); do kill -0 "$TRAIN_PID" 2>/dev/null || return 0; sleep 1; done
   kill -KILL "$TRAIN_PID" 2>/dev/null || true
 }
-trap 'stop_prune; stop_training; exit 130' INT TERM
+trap 'stop_offload; stop_training; exit 130' INT TERM
 
 set +e
 python3 "$HERE/tools/check_params.py" --preset "$PARAM_KEY" --log "$LOG" --wait "$PARAM_WAIT" --pid "$TRAIN_PID" \
@@ -301,7 +353,7 @@ python3 "$HERE/tools/check_params.py" --preset "$PARAM_KEY" --log "$LOG" --wait 
 CHECK_RC=${PIPESTATUS[0]}
 if [ "$CHECK_RC" = 1 ] || { [ "$CHECK_RC" = 2 ] && kill -0 "$TRAIN_PID" 2>/dev/null; }; then
   echo "[param-check] 파라미터 수 검사 실패(rc $CHECK_RC) — 학습을 중단한다" | tee -a "$LOG"
-  stop_prune
+  stop_offload
   stop_training
   wait "$TRAIN_PID" 2>/dev/null
   exit 3
@@ -309,7 +361,7 @@ fi
 wait "$TRAIN_PID"
 RC=$?
 set -e
-stop_prune
-[ -z "$PRUNE_PID" ] || run_prune   # 마지막 한 번 더(실패해도 RC 는 그대로)
+stop_offload
+[ -z "$OFFLOAD_PID" ] || run_offload   # 마지막 한 번 더: 마지막 체크포인트까지 올린다(실패해도 RC 는 그대로)
 echo "[launch] 학습 종료 rc=$RC" | tee -a "$LOG"
 exit "$RC"

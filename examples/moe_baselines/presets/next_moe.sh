@@ -4,6 +4,7 @@
 # shellcheck source=token.sh
 source "$(dirname "${BASH_SOURCE[0]}")/token.sh"
 PARAM_KEY=next_moe
+PRESET_SPEED=off   # token.sh 의 속도 설정(full)은 이 프리셋 smoke 확인 전까지 끔(task F1)
 MOE_ARGS+=(
   --moe-chunk-size 1
   --moe-chunk-lead 0
