@@ -975,6 +975,7 @@ def topk_routing_with_score_function(
     allow_batch_invariant_sigmoid_topk: bool = True,
     qb_bias_space: str = "score",
     qb_logit_span: Optional[torch.Tensor] = None,
+    qb_count_mask: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Compute the routing probabilities and map for top-k selection with score function.
 
@@ -1016,6 +1017,11 @@ def topk_routing_with_score_function(
             logits plus bias ("logit"). Contribution weights always use unbiased scores.
         qb_logit_span (torch.Tensor, optional): FP32 scalar collecting the maximum within-token
             logit range for a logit-space histogram, without a forward-pass collective.
+        qb_count_mask (torch.Tensor, optional): Bool ``[num_tokens]``; only rows that are True
+            add their margins to ``qb_histogram`` (and to ``qb_logit_span``). All rows are still
+            routed. Unfused path only (the TE kernel has no row mask). Used for rows that are
+            routed by no decision of their own (chunk routing's shared-only rows), so the K3
+            quantile covers only the routing decisions that load the experts.
 
     Returns:
         Tuple[torch.Tensor, torch.Tensor]:
@@ -1083,6 +1089,16 @@ def topk_routing_with_score_function(
             raise ValueError("qb_histogram must have dtype torch.int32.")
         if qb_bin_bounds.shape != (2,) or qb_bin_bounds.dtype != torch.float32:
             raise ValueError("qb_bin_bounds must be an FP32 tensor with shape [2].")
+    if qb_count_mask is not None:
+        if not use_quantile_balancing:
+            raise ValueError("qb_count_mask needs a Quantile Balancing histogram.")
+        if fused:
+            raise ValueError("qb_count_mask is not supported by the fused TE router.")
+        if qb_count_mask.shape != (num_tokens,) or qb_count_mask.dtype != torch.bool:
+            raise ValueError(
+                f"qb_count_mask must be bool [{num_tokens}], got "
+                f"{qb_count_mask.dtype} {tuple(qb_count_mask.shape)}."
+            )
     assert not (
         fused and precomputed_indices is not None
     ), "precomputed_indices is not supported with the fused top-k score function."
@@ -1255,11 +1271,21 @@ def topk_routing_with_score_function(
                         * num_bins
                     )
                     flat_indices = (bin_indices + expert_offsets).reshape(-1)
-                    qb_histogram.view(-1).scatter_add_(
-                        0, flat_indices, torch.ones_like(flat_indices, dtype=torch.int32)
-                    )
+                    if qb_count_mask is None:
+                        counts = torch.ones_like(flat_indices, dtype=torch.int32)
+                        span_logits = logits
+                    else:
+                        # Rows outside the mask add 0 (no host sync, unlike a row gather).
+                        counts = (
+                            qb_count_mask.to(torch.int32)[:, None]
+                            .expand(num_tokens, num_experts)
+                            .reshape(-1)
+                        )
+                        # A constant row has zero range, so it cannot raise the span.
+                        span_logits = logits.detach().masked_fill(~qb_count_mask[:, None], 0.0)
+                    qb_histogram.view(-1).scatter_add_(0, flat_indices, counts)
                     if qb_logit_span is not None:
-                        _accumulate_qb_logit_span(logits, qb_logit_span)
+                        _accumulate_qb_logit_span(span_logits, qb_logit_span)
             else:
                 _, top_indices = compute_topk(scores_for_routing, topk, num_groups, group_topk)
             scores = torch.gather(scores, dim=1, index=top_indices)

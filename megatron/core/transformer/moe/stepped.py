@@ -11,7 +11,9 @@ Masks: SoftTopK (CoDA) scores λ (Σλ = k) with ε = eps_rel * std(logits) (det
 is the top-k indices of λ (one place), the routed experts are summed WITHOUT routing weights
 (probs are exactly 1.0 in forward, straight-through gradient of λ in backward) plus the shared
 experts. Balancing: global aux loss with P_i from λ/k and f_i from the selection, z-loss on the
-generator logits of each layer.
+generator logits of each layer; or (``quantile_balancing``, global batch, our change to the paper,
+which has no balancing) a per-layer K3 bias on the SELECTION only: top-k of
+``sigmoid(logits) + bias`` (``stepped_qb_select``), while λ (the gradient path) stays unbiased.
 
 The generator runs inside ``TransformerBlock.forward`` after the last dense layer and hands the
 routing of the micro-batch to the MoE layers through a module-level stash (PP = 1, no activation
@@ -227,21 +229,29 @@ def _expand_segments(x: torch.Tensor, segment_size: int) -> torch.Tensor:
 
 
 def stepped_layer_route(
-    routing: SteppedRouting, layer: int, num_experts: int, routed_scale: float = 1.0
+    routing: SteppedRouting,
+    layer: int,
+    num_experts: int,
+    routed_scale: float = 1.0,
+    idx: Optional[torch.Tensor] = None,
 ):
     """Token-level routing of MoE layer ``layer`` (0-based among the MoE layers).
 
     ``routed_scale`` (``moe_stepped_routed_scale``) is a constant multiplier on the routed expert
     sum: probs are ``routed_scale`` (forward) on the selected experts. 1.0 = paper.
+    ``idx`` (``[Ns, B, k]``) replaces the selection (top-k of λ) of this layer; the Quantile
+    Balancing selection (``stepped_qb_select``) passes its biased top-k here. λ (the gradient
+    path) is unchanged.
 
     Returns ``(probs [N, E] fp32, routing_map [N, E] bool, lam_tok [N, E], logits_seg [Ns*B, E])``
-    with ``N = S * B``. ``routing_map`` comes from the top-k indices of λ only. ``probs`` is
-    ``hard + (λ - λ.detach())``: forward exactly 1.0 on the selected experts and exactly 0.0
+    with ``N = S * B``. ``routing_map`` comes from the top-k indices of λ (or ``idx``) only.
+    ``probs`` is ``hard + (λ - λ.detach())``: forward exactly 1.0 on the selected experts and exactly 0.0
     elsewhere (the parentheses matter: ``(hard + λ) - λ`` gives 0.99999994), backward = grad of λ
     (straight-through)."""
     seg = routing.segment_size
     lam = routing.lam[:, :, layer]  # [Ns, B, E]
-    idx = routing.idx[:, :, layer]  # [Ns, B, k]
+    if idx is None:
+        idx = routing.idx[:, :, layer]  # [Ns, B, k]
     hard = torch.zeros(lam.shape, dtype=torch.bool, device=lam.device).scatter_(-1, idx, True)
     probs_seg = hard.to(lam.dtype) + (lam - lam.detach())
     if routed_scale != 1.0:
@@ -251,6 +261,45 @@ def stepped_layer_route(
     lam_tok = _expand_segments(lam, seg)
     logits_seg = routing.logits[:, :, layer].reshape(-1, num_experts)
     return probs, routing_map, lam_tok, logits_seg
+
+
+def stepped_qb_select(
+    logits_seg: torch.Tensor,
+    k: int,
+    expert_bias: torch.Tensor,
+    qb_histogram: Optional[torch.Tensor] = None,
+    qb_bin_bounds: Optional[torch.Tensor] = None,
+    qb_count_mask: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Quantile Balancing (Kimi K3, global batch) selection of one Stepped layer.
+
+    Selection = top-k of ``sigmoid(logits) + expert_bias`` per segment row (``logits_seg
+    [Ns*B, E]``, the generator logits of this layer), the same score space and K3 margin
+    histogram as the token router (``topk_routing_with_score_function``, unfused). With zero bias
+    it equals the top-k of λ (sigmoid and SoftTopK are both monotone in the logits). The bias only
+    moves the selection: λ, the straight-through gradient, stays the unbiased SoftTopK of the
+    logits. The histogram counts one margin sample per (segment row, expert) — the routing
+    decision; every segment covers ``segment_size`` tokens, so this is the token-weighted
+    quantile. ``qb_count_mask`` (bool ``[Ns*B]``) leaves rows out of the histogram.
+
+    Returns the selected indices ``[Ns*B, k]`` (int64, no grad).
+    """
+    from megatron.core.transformer.moe.moe_utils import topk_routing_with_score_function
+
+    accumulate = qb_histogram is not None
+    with torch.no_grad():
+        _, idx = topk_routing_with_score_function(
+            logits_seg.detach().float(),
+            k,
+            score_function="sigmoid",
+            expert_bias=expert_bias,
+            dense_output=True,
+            qb_histogram=qb_histogram,
+            qb_bin_bounds=qb_bin_bounds if accumulate else None,
+            allow_batch_invariant_sigmoid_topk=False,
+            qb_count_mask=qb_count_mask if accumulate else None,
+        )
+    return idx.long()
 
 
 # Routing of the micro-batch being run. Set by TransformerBlock.forward (cleared at its start,
@@ -341,7 +390,9 @@ class SteppedRouter(TopKRouter):
     holds all the routing parameters).
 
     ``forward`` returns ``probs`` exactly 1.0 / 0.0 (routing weights are not used; straight-through
-    gradient of λ) and the bool ``routing_map`` of the top-k indices of λ. Training statistics:
+    gradient of λ) and the bool ``routing_map`` of the top-k indices of λ (with
+    ``quantile_balancing``: of ``sigmoid(logits) + expert_bias``, ``stepped_qb_select``; the K3
+    histogram and ``expert_bias`` update are the ``TopKRouter`` buffers). Training statistics:
     global aux loss with P_i from λ/k and f_i from ``routing_map`` (token rows, the same counting
     as the other routed runs), z-loss on this layer's generator logits (segment rows), and the
     first-MoE-layer expert-load metric.
@@ -390,6 +441,26 @@ class SteppedRouter(TopKRouter):
         )
         return probs
 
+    def _qb_select(self, routing: SteppedRouting, layer: int, pad_seg: Optional[torch.Tensor]):
+        """Global-batch QB selection ``[Ns, B, k]`` of this layer (``stepped_qb_select``) with this
+        router's ``expert_bias``; the K3 histogram accumulates only in a training forward with
+        grad (the same gate as ``TopKRouter.quantile_balancing``), and padding segments are left
+        out of it."""
+        ns, b = routing.logits.shape[:2]
+        accumulate = (
+            self.training and torch.is_grad_enabled() and not self.frozen_expert_bias
+        )
+        self._maintain_float32_expert_bias()
+        idx = stepped_qb_select(
+            routing.logits[:, :, layer].reshape(ns * b, -1),
+            self.topk,
+            self.expert_bias,
+            qb_histogram=self.qb_histogram if accumulate else None,
+            qb_bin_bounds=self.qb_bin_bounds if accumulate else None,
+            qb_count_mask=None if pad_seg is None else ~pad_seg,
+        )
+        return idx.view(ns, b, self.topk)
+
     def forward(
         self,
         input: torch.Tensor,
@@ -421,19 +492,23 @@ class SteppedRouter(TopKRouter):
             )
         layer = self.layer_number - self.first_moe_layer
         assert 0 <= layer < routing.lam.shape[2], (self.layer_number, self.first_moe_layer)
+        pad_seg = (
+            None
+            if padding_mask is None
+            else padding_mask[:: routing.segment_size].reshape(-1).bool()
+        )
+        idx = None
+        if self.routing_type == "quantile_balancing":
+            idx = self._qb_select(routing, layer, pad_seg)
         probs, routing_map, lam_tok, logits_seg = stepped_layer_route(
-            routing, layer, self.config.num_moe_experts, self.config.moe_stepped_routed_scale
+            routing, layer, self.config.num_moe_experts, self.config.moe_stepped_routed_scale,
+            idx=idx,
         )
 
         pad = None if padding_mask is None else padding_mask.reshape(-1).bool()
         self.record_expert_load(routing_map, pad)
 
         if self.training and torch.is_grad_enabled():
-            pad_seg = (
-                None
-                if padding_mask is None
-                else padding_mask[:: routing.segment_size].reshape(-1).bool()
-            )
             probs = self._apply_stepped_z_loss(probs, logits_seg, pad_seg)
             if self.get_aux_loss_coeff("global_aux_loss") > 0:
                 scores = lam_tok / self.topk  # P_i from λ/k (rows sum to 1)

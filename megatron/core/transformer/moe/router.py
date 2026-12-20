@@ -496,6 +496,7 @@ class TopKRouter(Router):
         logits: torch.Tensor,
         dense_output: bool = False,
         packed_seq_params: Optional[PackedSeqParams] = None,
+        padding_mask: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Apply quantile-balancing (QB) routing to the logits tensor.
 
@@ -509,6 +510,10 @@ class TopKRouter(Router):
             dense_output (bool): Return selected probabilities and expert IDs as
                 ``[num_tokens, topk]`` tensors.
             packed_seq_params: Context-parallel metadata for the current pack.
+            padding_mask (torch.Tensor, optional): Flat bool ``[num_tokens]``, True = row left
+                out of the K3 histogram (still routed). ``global_batch`` only; while the
+                histogram accumulates, the masked call takes the unfused path (the TE kernel
+                counts every row).
 
         Returns:
             Tuple[torch.Tensor, torch.Tensor]: Routing probabilities and either a boolean
@@ -521,9 +526,12 @@ class TopKRouter(Router):
                 self.training and torch.is_grad_enabled() and not self.frozen_expert_bias
             )
             # Match ordinary top-k routing: older TE versions need the unfused path
-            # when the dispatcher requests compact expert IDs.
-            fused = self.config.moe_router_fusion and (
-                not dense_output or fused_topk_with_score_function_supports_topk_indices
+            # when the dispatcher requests compact expert IDs. A padding mask needs the
+            # unfused histogram (row-masked counts) while accumulating.
+            fused = (
+                self.config.moe_router_fusion
+                and (not dense_output or fused_topk_with_score_function_supports_topk_indices)
+                and not (accumulate_histogram and padding_mask is not None)
             )
             topk_indices = (
                 torch.empty(
@@ -551,12 +559,20 @@ class TopKRouter(Router):
                 allow_batch_invariant_sigmoid_topk=False,
                 qb_bias_space=self.qb_bias_space,
                 qb_logit_span=self.qb_logit_span if accumulate_histogram else None,
+                qb_count_mask=(
+                    ~padding_mask.bool()
+                    if accumulate_histogram and padding_mask is not None
+                    else None
+                ),
             )
             if fused and self._compact_route_probs(dense_output):
                 # TE returns compact IDs but full-width probabilities; normalize the pair.
                 probs = probs.gather(1, routing_map)
             return probs, routing_map
 
+        assert (
+            padding_mask is None
+        ), "Micro-batch quantile balancing routing does not support padding masks yet."
         assert (
             not self.config.moe_router_fusion
         ), "Quantile balancing routing does not support moe_router_fusion."
@@ -1392,11 +1408,11 @@ class TopKRouter(Router):
         elif self.routing_type == "sinkhorn":
             probs, routing_map = self.sinkhorn_load_balancing(logits)
         elif self.routing_type == "quantile_balancing":
-            assert (
-                padding_mask is None
-            ), "Quantile balancing routing does not support padding masks yet."
             probs, routing_map = self.quantile_balancing(
-                logits, dense_output=dense_output, packed_seq_params=packed_seq_params
+                logits,
+                dense_output=dense_output,
+                packed_seq_params=packed_seq_params,
+                padding_mask=padding_mask,
             )
         else:
             # TE capability controls the implementation, not the requested output format.

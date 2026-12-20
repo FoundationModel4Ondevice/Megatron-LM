@@ -171,7 +171,8 @@ class ChunkTopKRouter(TopKRouter):
     ``gating`` pools the gate logits ``[S, B, E]`` over the sequence at each token's anchor (every
     token row of a chunk carries the chunk's pooled logits) and cuts the shared-only rows.
     ``forward`` passes those rows to the stock ``routing`` as padding (``padding_mask=True``), so
-    z-loss, aux losses, expert bias and the first-MoE-layer expert-load metric skip them, then
+    z-loss, aux losses, expert bias, the global-batch Quantile Balancing (K3) histogram and the
+    first-MoE-layer expert-load metric skip them, then
     gives them zero probs and a round-robin set of ``k`` experts. The balance statistics count per
     token row, so each routed chunk counts ``C`` times (Galvatron convention).
 

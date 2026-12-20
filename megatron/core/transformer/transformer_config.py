@@ -2345,12 +2345,31 @@ class TransformerConfig(ModelParallelConfig):
             problems.append("tensor / sequence parallelism is not supported (pools over sequence)")
         if self.context_parallel_size > 1:
             problems.append("context parallelism is not supported (pools over the sequence)")
-        if self.moe_router_score_function != 'softmax':
-            problems.append("only moe_router_score_function='softmax' is supported")
         lb_types = self.moe_router_load_balancing_type
         lb_types = [lb_types] if isinstance(lb_types, str) else list(lb_types)
+        # Global-batch QB (K3): the pooled logits of every routed row go through the stock QB
+        # routing; the shared-only rows are left out of the histogram by the padding mask.
+        chunk_qb = lb_types == ['quantile_balancing']
+        if chunk_qb:
+            if self.moe_router_quantile_balancing_estimation_scope != 'global_batch':
+                problems.append(
+                    "quantile_balancing needs moe_router_quantile_balancing_estimation_scope="
+                    "'global_batch' (the micro-batch estimator has no padding mask)"
+                )
+            if self.moe_router_qb_bias_space != 'score':
+                problems.append("quantile_balancing needs moe_router_qb_bias_space='score'")
+            if self.moe_router_score_function != 'sigmoid':
+                problems.append("quantile_balancing needs moe_router_score_function='sigmoid'")
+        elif self.moe_router_score_function != 'softmax':
+            problems.append(
+                "only moe_router_score_function='softmax' is supported (sigmoid with "
+                "quantile_balancing)"
+            )
         bad_lb = [
-            t for t in lb_types if t not in ('aux_loss', 'seq_aux_loss', 'global_aux_loss', 'none')
+            t
+            for t in lb_types
+            if t
+            not in ('aux_loss', 'seq_aux_loss', 'global_aux_loss', 'none', 'quantile_balancing')
         ]
         if bad_lb:
             problems.append(f"moe_router_load_balancing_type {bad_lb} is not supported (TopK only)")
@@ -2424,9 +2443,21 @@ class TransformerConfig(ModelParallelConfig):
             problems.append("needs pipeline_model_parallel_size=1 (the generator feeds all layers)")
         lb_types = self.moe_router_load_balancing_type
         lb_types = [lb_types] if isinstance(lb_types, str) else list(lb_types)
-        bad_lb = [t for t in lb_types if t not in ('global_aux_loss', 'none')]
+        bad_lb = [
+            t for t in lb_types if t not in ('global_aux_loss', 'none', 'quantile_balancing')
+        ]
         if bad_lb:
             problems.append(f"moe_router_load_balancing_type {bad_lb} is not supported")
+        if lb_types == ['quantile_balancing']:
+            # stepped_qb_select: K3 histogram + bias on sigmoid(generator logits), like the token
+            # router's global-batch QB; the micro-batch estimator is not wired in.
+            if self.moe_router_quantile_balancing_estimation_scope != 'global_batch':
+                problems.append(
+                    "quantile_balancing needs moe_router_quantile_balancing_estimation_scope="
+                    "'global_batch'"
+                )
+            if self.moe_router_qb_bias_space != 'score':
+                problems.append("quantile_balancing needs moe_router_qb_bias_space='score'")
         if self.moe_router_enable_expert_bias:
             problems.append("expert bias is not supported")
         if self.moe_expert_capacity_factor is not None or self.moe_pad_expert_input_to_capacity:
