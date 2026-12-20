@@ -125,6 +125,46 @@ def test_merge_bf16_close_to_fp64():
         assert rel(a.grad, b.grad) < 3e-2, name
 
 
+@pytest.mark.parametrize("spread", [1e-1, 1e-2])
+def test_router_grad_near_identical_experts_bf16(spread):
+    """E2's starting point: every expert = one dense FFN + a small perturbation, weights in bf16.
+    The router gradient (softmax backward keeps only <dW, W_e - W̄>) must stay accurate: compare
+    the bf16 layer with exact fp64 math on the same bf16-quantized weights. (Rounding the
+    routing gradient to bf16 gave 40% error at spread 1e-2; it is now accumulated in fp32.)"""
+    torch.manual_seed(8)
+    S, B, h, f, e, t = 64, 2, 64, 96, 16, 16
+    d1 = torch.randn(2 * f, h, dtype=torch.float64) / math.sqrt(h)
+    d2 = torch.randn(h, f, dtype=torch.float64) / math.sqrt(f)
+    w1 = (d1[None] + spread * d1.std() * torch.randn(e, 2 * f, h, dtype=torch.float64))
+    w2 = (d2[None] + spread * d2.std() * torch.randn(e, h, f, dtype=torch.float64))
+    w1 = w1.reshape(e * 2 * f, h).to(torch.bfloat16)
+    w2 = w2.reshape(e * h, f).to(torch.bfloat16)
+    R = torch.randn(e, h, dtype=torch.float64) / math.sqrt(h)
+    x = torch.randn(S, B, h, dtype=torch.float64)
+    gy = torch.randn(S, B, h, dtype=torch.float64)
+
+    def router_grad(dt, fn):
+        r = R.detach().to(dt).clone().requires_grad_()
+        xx = x.to(dt)
+        p = lory_segment_routing(xx, r, t).reshape(-1, e)
+        y = fn(segments_view(xx, t), p, w1.to(dt), w2.to(dt), e)
+        (segments_unview(y, S, B).double() * gy).sum().backward()
+        return r.grad.double()
+
+    g_ref = router_grad(torch.float64, lory_merged_swiglu_reference)
+    g = router_grad(torch.bfloat16, lambda *a: lory_merged_swiglu(*a, merge_chunk=4))
+    assert ((g - g_ref).norm() / g_ref.norm()).item() < 2e-2
+
+
+def test_routing_grad_is_fp32():
+    x = torch.randn(2, T, H, dtype=torch.bfloat16)
+    p = torch.softmax(torch.randn(2, E), -1).requires_grad_()
+    w1 = torch.randn(E * 2 * FFN, H, dtype=torch.bfloat16)
+    w2 = torch.randn(E * H, FFN, dtype=torch.bfloat16)
+    lory_merged_swiglu(x, p, w1, w2, E).float().sum().backward()
+    assert p.grad.dtype == torch.float32 and p.grad.abs().sum() > 0
+
+
 def test_layer_matches_algorithm1_loop():
     """LoryMLP.routed == explicit Algorithm 1 per (sample, segment): merge with softmax(R(mean of
     the previous segment)), segment 0 with its own mean; then SwiGLU with the merged weights."""
@@ -338,13 +378,14 @@ def test_config_validation():
         (dict(moe_router_load_balancing_type="aux_loss"), "load-balancing"),
         (dict(moe_aux_loss_coeff=1e-2), "load-balancing"),
         (dict(moe_z_loss_coeff=1e-3), "z-loss"),
-        (dict(moe_log_expert_load=True), "moe_log_expert_load"),
         (dict(gated_linear_unit=False), "SwiGLU"),
         (dict(moe_lory_segment_size=0), "segment_size"),
         (dict(mlp_chunks_for_training=2), "mlp_chunks"),
     ):
         with pytest.raises(ValueError, match=match):
             _cfg(**bad)
+    # --moe-log-expert-load (launch.sh adds it to every MoE preset) is accepted as a no-op.
+    assert _cfg(moe_log_expert_load=True).moe_log_expert_load
     # Default 256 (paper).
     from megatron.core.transformer.transformer_config import TransformerConfig
 
@@ -377,14 +418,14 @@ def gloo_mpu():
 
     from megatron.core import parallel_state as ps
 
-    created = False
+    if torch.cuda.is_available():
+        pytest.skip("CPU-only gloo test (GPU runs cover this through test_lory_gpt_model_gpu)")
     if not torch.distributed.is_initialized():
         os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
         os.environ.setdefault("MASTER_PORT", "29531")
         torch.distributed.init_process_group("gloo", world_size=1, rank=0)
-        created = True
-    if torch.cuda.is_available() or not created:
-        pytest.skip("CPU-only gloo test (GPU runs cover this through test_lory_gpt_model_gpu)")
+    if torch.distributed.get_world_size() != 1:
+        pytest.skip("needs a single-process world")
     ps.initialize_model_parallel(1, 1)
     try:
         yield
@@ -424,6 +465,41 @@ def test_layer_with_shared_expert_cpu(gloo_mpu):
     y.pow(2).mean().backward()
     for n, p in m.named_parameters():
         assert p.grad is not None and p.grad.abs().sum() > 0, n
+
+
+def test_sharded_state_dict_keys_cpu(gloo_mpu):
+    """torch_dist checkpoint keys/shapes of a Lory layer (what E2's upcycle tool writes): full,
+    replicated tensors (no TP/EP sharding)."""
+    from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_layer_specs
+    from megatron.core.process_groups_config import ProcessGroupCollection
+
+    cfg = _cfg(normalization="RMSNorm")
+    spec = get_gpt_decoder_layer_specs(cfg, use_transformer_engine=False)[1]
+    m = spec.submodules.mlp(
+        config=cfg,
+        pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+        is_mtp_layer=False,
+        name="decoder.layers.1.mlp",
+    )
+    prefix = "decoder.layers.1.mlp."
+    sd = m.sharded_state_dict(prefix=prefix)
+    assert sorted(k for k in sd if not k.endswith("_extra_state")) == sorted(
+        prefix + k
+        for k in (
+            "router.weight",
+            "experts.linear_fc1.weight",
+            "experts.linear_fc2.weight",
+            "shared_experts.linear_fc1.weight",  # (a SwiGLU factory, as in any MLP)
+            "shared_experts.linear_fc2.weight",
+        )
+    )
+    shapes = {"router.weight": (E, H), "experts.linear_fc1.weight": (E * 2 * FFN, H),
+              "experts.linear_fc2.weight": (E * H, FFN)}
+    for k, shape in shapes.items():
+        assert tuple(sd[prefix + k].global_shape) == shape, k
+    for k in ("router.weight", "experts.linear_fc1.weight", "experts.linear_fc2.weight"):
+        v = sd[prefix + k]
+        assert tuple(v.local_shape) == tuple(v.global_shape)  # not sharded
 
 
 # ---------------------------------------------------------------------------------------------
@@ -502,5 +578,79 @@ def test_lory_gpt_model_gpu():
             l2 = model(t2, pos, None)
             base = model(tokens, pos, None)
         torch.testing.assert_close(l2[:, :20], base[:, :20])
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA (gtest.sh)")
+def test_muonh_factory_per_expert_gpu():
+    """Run path (bf16, --use-distributed-optimizer -> layer-wise MuonH): through the real optimizer
+    factory, the Lory expert weights and the router land in MuonH, the tensors MuonH steps for the
+    experts carry the per-expert split tag, and after steps every expert matrix keeps its norm."""
+    from megatron.core.distributed import DistributedDataParallelConfig
+    from megatron.core.models.gpt import GPTModel
+    from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_block_spec
+    from megatron.core.optimizer import get_megatron_optimizer
+    from megatron.core.optimizer.muonh import TensorParallelMuonH
+    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+    from megatron.training.training import wrap_model_chunks_with_ddp
+    from tests.unit_tests.optimizer.test_muonh import _recipe_config
+    from tests.unit_tests.test_utilities import Utils
+
+    h, f, e, seg = 64, 48, 4, 8
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        model_parallel_cuda_manual_seed(123)
+        cfg = _cfg(
+            hidden_size=h, num_attention_heads=4, moe_ffn_hidden_size=f, num_moe_experts=e,
+            moe_shared_expert_intermediate_size=32, moe_lory_segment_size=seg,
+            use_cpu_initialization=False, normalization="RMSNorm", bf16=True,
+            params_dtype=torch.bfloat16,
+        )
+        spec = get_gpt_decoder_block_spec(cfg, use_transformer_engine=True)
+        model = GPTModel(
+            config=cfg, transformer_layer_spec=spec, vocab_size=128, max_sequence_length=32
+        ).cuda()
+        (ddp_model,) = wrap_model_chunks_with_ddp(
+            [model], cfg, DistributedDataParallelConfig(use_distributed_optimizer=True),
+            use_layer_wise_distributed_optimizer=True,
+        )
+        opt = get_megatron_optimizer(
+            config=_recipe_config(bf16=True, use_distributed_optimizer=True),
+            model_chunks=[ddp_model], use_gloo_process_groups=True,
+        )
+
+        def walk(o):
+            for sub in getattr(o, "chained_optimizers", None) or [o]:
+                inner = getattr(sub, "optimizer", sub)
+                if inner is sub:
+                    yield inner
+                else:
+                    yield from walk(inner)
+
+        muonh = [t for o in walk(opt) if isinstance(o, TensorParallelMuonH)
+                 for g in o.param_groups for t in g["params"]]
+        fc1 = [t for t in muonh if tuple(t.shape) == (e * 2 * f, h)]
+        fc2 = [t for t in muonh if tuple(t.shape) == (e * h, f)]
+        router = [t for t in muonh if tuple(t.shape) == (e, h)]
+        n_moe = cfg.num_layers - 1
+        assert len(fc1) == len(fc2) == len(router) == n_moe
+        assert all(t.hyperball_head_split == (0, 2 * f) for t in fc1)
+        assert all(t.hyperball_head_split == (0, h) for t in fc2)
+        assert all(getattr(t, "hyperball_head_split", None) is None for t in router)
+        before = [t.detach().float().view(e, -1).norm(dim=1).clone() for t in fc1 + fc2]
+        for _ in range(3):
+            tokens = torch.randint(0, 128, (2, 32), device="cuda")
+            pos = torch.arange(32, device="cuda").unsqueeze(0).expand(2, -1)
+            ddp_model.zero_grad_buffer()
+            opt.zero_grad()
+            out = ddp_model(tokens, pos, None, labels=tokens)
+            out.float().mean().backward()
+            ddp_model.finish_grad_sync()
+            ok, _, _ = opt.step()
+            assert ok
+        after = [t.detach().float().view(e, -1).norm(dim=1) for t in fc1 + fc2]
+        for b, a in zip(before, after):
+            torch.testing.assert_close(a, b, rtol=1e-3, atol=0)
     finally:
         Utils.destroy_model_parallel()

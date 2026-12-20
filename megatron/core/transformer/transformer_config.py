@@ -2495,8 +2495,8 @@ class TransformerConfig(ModelParallelConfig):
             )
         if self.moe_z_loss_coeff is not None:
             problems.append("no z-loss (paper): leave moe_z_loss_coeff unset")
-        if self.moe_log_expert_load:
-            problems.append("moe_log_expert_load has no meaning for Lory (no token routing)")
+        # moe_log_expert_load is accepted and is a no-op: no router records a load, and the
+        # tracker's report returns "" on every rank (launch.sh adds the flag to every MoE preset).
         if self.mlp_chunks_for_training != 1:
             problems.append("mlp_chunks_for_training > 1 would cut segments")
         if self.mtp_num_layers:

@@ -23,6 +23,7 @@ Layer = merged SwiGLU (``num_moe_experts`` experts of width ``moe_ffn_hidden_siz
 always-on shared expert (``SharedExpertMLP``, width ``moe_shared_expert_intermediate_size``). No
 auxiliary load-balancing loss and no z-loss (paper); no token dispatch, no expert parallelism (the
 expert weights are ordinary data-parallel-replicated parameters).
+``--moe-log-expert-load`` is a no-op for Lory (there is no token-to-expert load to record).
 
 Memory: the merged weights of every segment (``B*N`` copies of a ``moe_ffn_hidden_size`` SwiGLU)
 are never kept for backward. :class:`LoryMergedSwiGLU` saves only the FFN input, the routing
@@ -125,6 +126,14 @@ def _swiglu_backward(grad_a: torch.Tensor, h1: torch.Tensor) -> torch.Tensor:
     return torch.cat([grad_g, grad_u], dim=-1).to(h1.dtype)
 
 
+def _dot_rows(a: torch.Tensor, b: torch.Tensor, dtype, block: int = 1 << 20) -> torch.Tensor:
+    """``a [m, K] @ b [E, K]^T`` in ``dtype`` (>= fp32), over column blocks of ``block``."""
+    out = torch.zeros(a.shape[0], b.shape[0], dtype=dtype, device=a.device)
+    for k0 in range(0, a.shape[1], block):
+        out += a[:, k0 : k0 + block].to(dtype) @ b[:, k0 : k0 + block].to(dtype).t()
+    return out
+
+
 class LoryMergedSwiGLU(torch.autograd.Function):
     """``y[m] = SwiGLU(x[m]; Σ_e p[m, e] W_e)`` for every segment ``m``.
 
@@ -132,8 +141,14 @@ class LoryMergedSwiGLU(torch.autograd.Function):
     (``[mc, E] @ [E, rows*cols]``); only ``x``, ``p`` and the fc1 output are saved, so the merged
     weights never stay alive between forward and backward.
 
-    Shapes: ``x [M, T, H]``, ``probs [M, E]`` (same dtype as the weights), ``w1 [E*2F, H]``,
-    ``w2 [E*H, F]``. Returns ``[M, T, H]``.
+    Shapes: ``x [M, T, H]``, ``probs [M, E]`` (fp32 routing weights; cast to the weight dtype
+    for the merge), ``w1 [E*2F, H]``, ``w2 [E*H, F]``. Returns ``[M, T, H]``.
+
+    The routing gradient ``d probs[m, e] = <dW_merged[m], W_e>`` is accumulated and returned in
+    the dtype of ``probs`` (fp32), over column blocks of the weights (bounded memory). Rounding it
+    to bf16 would destroy the router signal when the experts are nearly identical (right after
+    upcycling a dense FFN): the softmax backward subtracts the expert-common part and keeps only
+    ``<dW, W_e - W̄>``, which is far below bf16 resolution of ``<dW, W_e>``.
     """
 
     @staticmethod
@@ -148,7 +163,7 @@ class LoryMergedSwiGLU(torch.autograd.Function):
         h1_all = x.new_empty(M, T, two_f)
         for m0 in range(0, M, merge_chunk):
             m1 = min(M, m0 + merge_chunk)
-            pc = probs[m0:m1]
+            pc = probs[m0:m1].to(w1.dtype)
             w1c = (pc @ w1v).view(m1 - m0, two_f, H)
             h1 = torch.bmm(x[m0:m1], w1c.transpose(1, 2))  # [mc, T, 2F]
             del w1c
@@ -181,7 +196,7 @@ class LoryMergedSwiGLU(torch.autograd.Function):
         for m0 in range(0, M, merge_chunk):
             m1 = min(M, m0 + merge_chunk)
             mc = m1 - m0
-            pc = probs[m0:m1]
+            pc = probs[m0:m1].to(w1.dtype)
             h1 = h1_all[m0:m1]
             go = grad_out[m0:m1]
             a = _swiglu(h1)  # [mc, T, F]
@@ -199,7 +214,7 @@ class LoryMergedSwiGLU(torch.autograd.Function):
             gw1c = torch.bmm(gh1.transpose(1, 2), x[m0:m1]).view(mc, two_f * H)
             del gh1
             if need_p:
-                gp[m0:m1] = gw1c @ w1v.t() + gw2c @ w2v.t()
+                gp[m0:m1] = _dot_rows(gw1c, w1v, gp.dtype) + _dot_rows(gw2c, w2v, gp.dtype)
             if need_w1:
                 gw1.addmm_(pc.t(), gw1c)
             if need_w2:
@@ -216,8 +231,10 @@ class LoryMergedSwiGLU(torch.autograd.Function):
 
 
 def lory_merged_swiglu(x, probs, w1, w2, num_experts: int, merge_chunk: int = 8):
-    """Functional entry point of :class:`LoryMergedSwiGLU` (``probs`` cast to the weight dtype)."""
-    return LoryMergedSwiGLU.apply(x, probs.to(w1.dtype), w1, w2, num_experts, merge_chunk)
+    """Functional entry point of :class:`LoryMergedSwiGLU` (``probs`` kept in >= fp32)."""
+    if probs.dtype not in (torch.float32, torch.float64):
+        probs = probs.float()
+    return LoryMergedSwiGLU.apply(x, probs, w1, w2, num_experts, merge_chunk)
 
 
 def lory_merged_swiglu_reference(x, probs, w1, w2, num_experts: int):
