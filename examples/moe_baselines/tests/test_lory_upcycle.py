@@ -48,7 +48,10 @@ def test_classify():
     assert lu.classify(f'optimizer.state.momentum_buffer.{L1}.router.weight') == 'router_state'
     assert lu.classify(f'{L1}.shared_experts.linear_fc1.weight') == 'other'
     assert lu.classify('decoder.layers.0.mlp.linear_fc1.weight') == 'other'
-    assert lu.classify(f'{L1}.experts.linear_fc1.weight_extra') == 'other'
+    with pytest.raises(ValueError):
+        lu.classify(f'{L1}.experts.linear_fc1.weight_extra')
+    with pytest.raises(ValueError):
+        lu.classify(f'{L1}.router.expert_bias')
 
 
 def test_upcycle_state_dict():

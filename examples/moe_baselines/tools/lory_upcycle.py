@@ -66,11 +66,15 @@ def classify(key):
     """'expert' | 'router_model' | 'router_fp32' | 'router_state' | 'other'."""
     if EXPERT_RE.search(key):
         return 'expert'
+    if ('mlp.router.' in key or 'mlp.experts.' in key) and not ROUTER_RE.search(key):
+        raise ValueError(f'{key}: a Lory router / expert key the upcycle does not know how to treat')
     if ROUTER_RE.search(key):
         if key.startswith(FP32_PARAM_PREFIX):
             return 'router_fp32'
         if key.startswith('optimizer.'):
             return 'router_state'
+        if key != router_model_key(key) or not key.startswith(('decoder.', 'module.')):
+            raise ValueError(f'{key}: router key that is neither a model weight nor optimizer state')
         return 'router_model'
     return 'other'
 
@@ -151,6 +155,8 @@ def read_dcp(path):
     """All entries of a torch_dist checkpoint directory: tensors (CPU) and raw byte objects."""
     reader = FileSystemReader(path)
     md = reader.read_metadata()
+    if getattr(md, 'mcore_data', None):
+        raise ValueError(f'{path}: reformulated (mcore_data) tensors are not supported')
     sd = {}
     for key, m in md.state_dict_metadata.items():
         if isinstance(m, TensorStorageMetadata):
