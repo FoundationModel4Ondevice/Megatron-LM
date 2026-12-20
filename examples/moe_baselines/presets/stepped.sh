@@ -13,7 +13,10 @@
 # shellcheck source=token.sh
 source "$(dirname "${BASH_SOURCE[0]}")/token.sh"
 PARAM_KEY=stepped
-PRESET_SPEED=off   # token.sh 의 속도 설정(full)은 이 프리셋 smoke 확인 전까지 끔(task F1)
+# 속도 설정 없음(F4, runs/speed/REPORT_F4.md): flex·CUDA graph 는 _validate_moe_stepped 가 거부하고, EP overlap(a2a_nocg)은
+#   combined-1F1B 경로가 TransformerBlock.forward 의 생성기를 건너뛰어 iteration 1 부터 라우팅이 틀리고(gn 2.77 vs 3.44)
+#   iteration 2 에서 grad 를 못 받은 파라미터로 assert(param_and_grad_buffer). router fusion 은 SteppedRouter 가 안 쓴다.
+PRESET_SPEED=off
 for i in "${!MOE_ARGS[@]}"; do   # (if, not &&: launch.sh runs under set -e)
   if [ "${MOE_ARGS[$i]}" = --moe-layer-freq ]; then MOE_ARGS[i + 1]='[0]*6+[1]*18'; fi
 done

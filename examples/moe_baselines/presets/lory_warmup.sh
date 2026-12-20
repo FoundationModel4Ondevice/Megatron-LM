@@ -30,3 +30,6 @@ MOE_ARGS=(
   --expert-model-parallel-size 1
 )
 EXTRA_ARGS=()
+# 속도 설정 없음(F4): attn CUDA graph(graph)는 _validate_moe_lory 가 거부("CUDA graphs are not supported"), dispatcher·EP 가 없어
+#   a2a/full 도 해당 없음. lory.sh 도 이 값을 물려받는다.
+PRESET_SPEED=off

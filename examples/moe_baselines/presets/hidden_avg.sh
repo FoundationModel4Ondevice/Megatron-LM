@@ -5,7 +5,7 @@
 # shellcheck source=token.sh
 source "$(dirname "${BASH_SOURCE[0]}")/token.sh"
 PARAM_KEY=hidden_avg
-PRESET_SPEED=off   # token.sh 의 속도 설정(full)은 이 프리셋 smoke 확인 전까지 끔(task F1)
+PRESET_SPEED=a2a   # chunk 라우팅은 flex 를 거부 → alltoall 속도 조합(launch.sh 2b절, smoke: runs/speed/REPORT_F4.md)
 MOE_ARGS+=(
   --moe-chunk-size 16
   --moe-chunk-lead 0

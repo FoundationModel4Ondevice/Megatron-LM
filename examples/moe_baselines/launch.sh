@@ -28,11 +28,11 @@
 #   환경변수 손잡이: RUN_NAME, NNODES, GPUS_PER_NODE, MICRO_BATCH(기본 4), LR(기본 5e-3), OPTIMIZER(기본 muonh | adam), ROUTER_OPT(기본 muonh | adam), ARCH(기본 1: XSA·fan-in),
 #     SEED(기본 1), MASTER_PORT, SIM_DATA_LIST·STAGE_DATA·SIM_S3_LIST·SIM_NVME_DIR(common.sh — 본 런은 S3 -> 노드 NVMe 복사 후 학습)·STAGE_TIMEOUT(3600)·STAGE_LOCK_TIMEOUT(1800)·STAGE_CHECK_TIMEOUT(300)·PARALLEL(tools/stage_sim.sh), PARAM_WAIT, SRUN_EXTRA, CONTAINER_IMAGE,
 #     PARTITION, SBATCH_EXTRA(--submit 용 sbatch 추가 인자), SKIP_ENSURE_SQSH,
-#     LOG_EXPERT_LOAD(기본 1), MOE_EP(EP 8 프리셋의 EP 를 바꿈: 4|2|1, 기본은 프리셋 값 8 — 비교 smoke 용), MOE_SPEED(full | graph | off; 비우면 프리셋의 PRESET_SPEED — 아래 2b절),
+#     LOG_EXPERT_LOAD(기본 1), MOE_EP(EP 8 프리셋의 EP 를 바꿈: 4|2|1, 기본은 프리셋 값 8 — 비교 smoke 용), MOE_SPEED(full | a2a | a2a_nocg | graph | off; 비우면 프리셋의 PRESET_SPEED — 아래 2b절),
 #     OFFLOAD_CKPT(본 런 기본 1, smoke 기본 0 — 아래 5절), OFFLOAD_EVERY(초, 기본 600), OFFLOAD_FINAL_TIMEOUT(초, 기본 1800),
 #     OFFLOAD_S3_ROOT(기본 s3://sr-gpu-data-bucket/AI-LMM/moe-baselines/checkpoints; 시험은 .../moe-baselines/_test/...),
 #     PALOMA_VAL(기본 1)·PALOMA_INTERVAL(기본 500)·PALOMA_AT_START·PALOMA_MANIFEST·PALOMA_SUBSETS·PALOMA_MICRO_BATCH(paloma.sh — Paloma 검증).
-#   CUDA_DEVICE_MAX_CONNECTIONS 는 MOE_SPEED/PRESET_SPEED 가 정한다(off·graph 1, full 32). 환경변수로 준 값은 무시한다.
+#   CUDA_DEVICE_MAX_CONNECTIONS 는 MOE_SPEED/PRESET_SPEED 가 정한다(off·graph 1, full·a2a·a2a_nocg 32). 환경변수로 준 값은 무시한다.
 #   체크포인트는 자동으로 지우지 않는다(예전 PRUNE_CKPT 제거): S3 이관·검증이 끝난 것만, 최신 2개를 빼고 로컬에서 지운다.
 # =============================================================================================
 set -euo pipefail
@@ -67,7 +67,7 @@ MODEL_ARGS=(); MOE_ARGS=(); EXTRA_ARGS=(); PARAM_KEY=""
 # 프리셋이 정할 수 있는 것: EXIT_INTERVAL(본 런을 이 iteration 에서 저장 후 끝냄; 스케줄은 그대로 47,684 기준 — lory_warmup),
 #   REQUIRE_CKPT=1(체크포인트를 읽는 실행인데 CKPT_DIR 에 체크포인트가 없으면 시작하지 않음 — lory: 처음부터 학습 방지).
 EXIT_INTERVAL=""; REQUIRE_CKPT=0
-#   PRESET_SPEED(off | graph | full): 속도 전용 설정 묶음(2b절). 기본 off(dense 등). env MOE_SPEED 가 있으면 그것을 쓴다(A/B smoke).
+#   PRESET_SPEED(off | graph | a2a | a2a_nocg | full): 속도 전용 설정 묶음(2b절). 기본 off(dense 등). env MOE_SPEED 가 있으면 그것을 쓴다(A/B smoke).
 PRESET_SPEED=off
 # shellcheck source=presets/dense.sh
 source "$PRESET_FILE"
@@ -187,7 +187,13 @@ else ARCH_HOOK_ARGS=(); fi
 #     프리셋만 PRESET_SPEED 를 켠다(.superpowers/sdd/2026-12-19-moe-baselines-impl/task-F1-report.md).
 #   full : --moe-token-dispatcher-type alltoall -> flex(기본 backend ncclep, TE ep), --moe-router-fusion,
 #          --overlap-moe-expert-parallel-comm, attn CUDA graph(TE), CUDA_DEVICE_MAX_CONNECTIONS=32, NCCL_GRAPH_REGISTER=0.
-#   graph: attn CUDA graph 만(+ NCCL_GRAPH_REGISTER=0; dispatcher 가 없는 Lory 용).   off: 아무것도 안 바꿈.
+#   a2a  : full 에서 flex 만 뺀 것 — alltoall dispatcher 그대로 + --moe-router-fusion + --overlap-moe-expert-parallel-comm
+#          + attn CUDA graph + CUDA_DEVICE_MAX_CONNECTIONS=32 + NCCL_GRAPH_REGISTER=0. flex 를 거부하는 chunk 라우팅 프리셋용
+#          (token 1노드 5.99 vs full 5.87 s/step, runs/speed/REPORT.md Phase 2 #3; 프리셋별 smoke: runs/speed/REPORT_F4.md).
+#   a2a_nocg: a2a 에서 attn CUDA graph(와 NCCL_GRAPH_REGISTER=0)를 뺀 것. CUDA graph 를 거부하는 프리셋용
+#          (ours_*: --chunk-marker-interval 이 거부, stepped: _validate_moe_stepped 가 거부).
+#   graph: attn CUDA graph 만(+ NCCL_GRAPH_REGISTER=0). Lory 용으로 만들었으나 _validate_moe_lory 가 CUDA graph 를 거부해 못 쓴다(F4).
+#   off: 아무것도 안 바꿈. stepped 도 off(F4: flex·CUDA graph 는 config 가 거부, EP overlap 은 생성기를 건너뛰어 틀린 라우팅 후 assert).
 #   NCCL_GRAPH_REGISTER=0: expandable_segments 와 CUDA graph 를 같이 쓰려면 필요(arguments.py assert).
 # ---------------------------------------------------------------------------------------------
 # MOE_EP: --expert-model-parallel-size 8 인 프리셋의 EP 를 바꾼다(PARAM_KEY -> <key>_ep<k>, expected_params.json).
@@ -203,22 +209,26 @@ SPEED=${MOE_SPEED:-$PRESET_SPEED}
 CDMC=1; SPEED_ENV=()
 case "$SPEED" in
   off) ;;
-  full|graph)
-    if [ "$SPEED" = full ]; then
+  full|a2a|a2a_nocg|graph)
+    if [ "$SPEED" != graph ]; then
+      # full: alltoall -> flex. a2a: alltoall 그대로. 둘 다 router fusion + EP overlap 을 dispatcher 뒤에 붙인다.
+      _disp=alltoall; [ "$SPEED" = full ] && _disp=flex
       _sped=(); _found=0
       for a in "${MOE_ARGS[@]}"; do
         if [ "$_found" = 1 ]; then
-          [ "$a" = alltoall ] || { echo "[ERROR] MOE_SPEED=full 은 alltoall dispatcher 프리셋에만(지금: $a)" >&2; exit 1; }
-          _sped+=(flex --moe-router-fusion --overlap-moe-expert-parallel-comm); _found=2; continue
+          [ "$a" = alltoall ] || { echo "[ERROR] MOE_SPEED=$SPEED 은 alltoall dispatcher 프리셋에만(지금: $a)" >&2; exit 1; }
+          _sped+=("$_disp" --moe-router-fusion --overlap-moe-expert-parallel-comm); _found=2; continue
         fi
         _sped+=("$a"); [ "$a" = --moe-token-dispatcher-type ] && _found=1
       done
-      [ "$_found" = 2 ] || { echo "[ERROR] MOE_SPEED=full: 프리셋에 --moe-token-dispatcher-type 없음" >&2; exit 1; }
+      [ "$_found" = 2 ] || { echo "[ERROR] MOE_SPEED=$SPEED: 프리셋에 --moe-token-dispatcher-type 없음" >&2; exit 1; }
       MOE_ARGS=("${_sped[@]}"); CDMC=32
     fi
-    EXTRA_ARGS+=(--cuda-graph-impl transformer_engine --cuda-graph-modules attn)
-    SPEED_ENV=(NCCL_GRAPH_REGISTER=0); export NCCL_GRAPH_REGISTER=0 ;;
-  *) echo "[ERROR] MOE_SPEED/PRESET_SPEED=$SPEED 지원 안 함(full|graph|off)" >&2; exit 1 ;;
+    if [ "$SPEED" != a2a_nocg ]; then
+      EXTRA_ARGS+=(--cuda-graph-impl transformer_engine --cuda-graph-modules attn)
+      SPEED_ENV=(NCCL_GRAPH_REGISTER=0); export NCCL_GRAPH_REGISTER=0
+    fi ;;
+  *) echo "[ERROR] MOE_SPEED/PRESET_SPEED=$SPEED 지원 안 함(full|a2a|a2a_nocg|graph|off)" >&2; exit 1 ;;
 esac
 
 # ---------------------------------------------------------------------------------------------
