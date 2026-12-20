@@ -14,8 +14,9 @@
 source "$(dirname "${BASH_SOURCE[0]}")/token.sh"
 PARAM_KEY=stepped
 # 속도 설정 없음(F4, runs/speed/REPORT_F4.md): flex·CUDA graph 는 _validate_moe_stepped 가 거부하고, EP overlap(a2a_nocg)은
-#   combined-1F1B 경로가 TransformerBlock.forward 의 생성기를 건너뛰어 iteration 1 부터 라우팅이 틀리고(gn 2.77 vs 3.44)
-#   iteration 2 에서 grad 를 못 받은 파라미터로 assert(param_and_grad_buffer). router fusion 은 SteppedRouter 가 안 쓴다.
+#   combined-1F1B 경로가 생성기(TransformerBlock.forward 에서만 호출)를 건너뛰어 iteration 1 부터 라우팅이 틀리고(gn 2.77 vs 3.44)
+#   iteration 2 에서 param_and_grad_buffer assert(아마 grad 를 못 받은 생성기). router fusion 만(fused aux loss)은 6.28 vs 6.23 s/step
+#   (다른 노드, 약 1% 차) 으로 이득 없음.
 PRESET_SPEED=off
 for i in "${!MOE_ARGS[@]}"; do   # (if, not &&: launch.sh runs under set -e)
   if [ "${MOE_ARGS[$i]}" = --moe-layer-freq ]; then MOE_ARGS[i + 1]='[0]*6+[1]*18'; fi
