@@ -35,7 +35,9 @@ resumes at the next iteration on the same schedule and data order.
 Idempotent and safe to interrupt: the new iteration directory is written under a temporary name
 and renamed; the trackers (``latest_checkpointed_iteration.txt`` and ``latest_train_state.pt``)
 are written last. If ``<dst>`` already has a tracker the tool does nothing (exit 0) unless
-``--force``. Standalone (torch only); runs on CPU in the training container.
+``--force``. It refuses, ``--force`` or not, to write into a ``<dst>`` that holds a tracker or an
+``iter_*`` after the source iteration (a Lory run with its own checkpoints is never rewound).
+Standalone (torch only); runs on CPU in the training container; prints its peak RSS at the end.
 """
 import argparse
 import io
@@ -153,14 +155,17 @@ class _RawBytesSavePlanner(DefaultSavePlanner):
         return super().transform_object(write_item, object)
 
 
-def read_dcp(path):
-    """All entries of a torch_dist checkpoint directory: tensors (CPU) and raw byte objects."""
+def read_dcp(path, keys=None):
+    """Entries of a torch_dist checkpoint directory: tensors (CPU) and raw byte objects.
+
+    ``keys``: load only these keys (all if None; a missing key raises ``KeyError``)."""
     reader = FileSystemReader(path)
     md = reader.read_metadata()
     if getattr(md, 'mcore_data', None):
         raise ValueError(f'{path}: reformulated (mcore_data) tensors are not supported')
     sd = {}
-    for key, m in md.state_dict_metadata.items():
+    for key in md.state_dict_metadata if keys is None else keys:
+        m = md.state_dict_metadata[key]
         if isinstance(m, TensorStorageMetadata):
             sd[key] = torch.empty(m.size, dtype=m.properties.dtype)
         elif isinstance(m, BytesStorageMetadata):
@@ -193,15 +198,48 @@ def iter_dir(ckpt_dir, iteration):
     return os.path.join(ckpt_dir, f'iter_{iteration:07d}')
 
 
+ITER_NAME_RE = re.compile(r'^iter_(\d{7})(\..*)?$')   # also iter_X.upcycle_tmp / .offload-deleting
+
+
+def later_iterations(dst, iteration):
+    """Iterations above ``iteration`` that ``dst`` already holds: its tracker and any ``iter_*`` entry.
+
+    A Lory run that has saved its own checkpoints has some; the upcycle must never write over it.
+    """
+    later = set()
+    if os.path.exists(os.path.join(dst, TRACKER)):
+        with open(os.path.join(dst, TRACKER)) as f:
+            text = f.read().strip()
+        if not text.isdigit() or int(text) > iteration:
+            later.add(text)
+    if os.path.isdir(dst):
+        for name in os.listdir(dst):
+            m = ITER_NAME_RE.match(name)
+            if m and int(m.group(1)) > iteration:
+                later.add(name)
+    return sorted(later)
+
+
 def upcycle(src, dst, num_experts=16, expect_iteration=None, seed=1234, router_std=None, force=False):
-    """Write the upcycled checkpoint. Returns the iteration, or None if ``dst`` was already done."""
+    """Write the upcycled checkpoint. Returns the iteration, or None if ``dst`` was already done.
+
+    Refuses (``RuntimeError``), with or without ``force``, when ``dst`` holds anything newer than the
+    source iteration: a Lory run that has saved its own checkpoints is never rewound."""
+    iteration = read_tracker(src)
+    later = later_iterations(dst, iteration)
+    if later:
+        raise RuntimeError(
+            f'{dst} already holds iterations after the warmup ({iteration}): {later}. The Lory run has its '
+            f'own checkpoints; the upcycle would rewind it. Nothing written.'
+        )
     if os.path.exists(os.path.join(dst, TRACKER)) and not force:
         print(f'[upcycle] {dst} already has {TRACKER} ({read_tracker(dst)}): nothing to do', flush=True)
         return None
-    iteration = read_tracker(src)
     if expect_iteration is not None and iteration != expect_iteration:
         raise ValueError(f'{src}: tracker says iteration {iteration}, expected {expect_iteration}')
     src_iter = iter_dir(src, iteration)
+    if not os.path.isdir(src_iter):
+        raise FileNotFoundError(f'{src_iter}: the tracker points here but the directory is not on local disk')
     print(f'[upcycle] reading {src_iter}', flush=True)
     sd = read_dcp(src_iter)
     new_sd, counts = upcycle_state_dict(sd, num_experts, router_std=router_std, seed=seed)
@@ -245,6 +283,13 @@ def upcycle(src, dst, num_experts=16, expect_iteration=None, seed=1234, router_s
     return iteration
 
 
+def peak_rss_gb():
+    """Peak resident memory of this process (Linux ru_maxrss is in KiB)."""
+    import resource
+
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--src', required=True, help='warmup checkpoint directory (the --save dir)')
@@ -253,9 +298,14 @@ def main(argv=None):
     ap.add_argument('--expect-iteration', type=int, default=None)
     ap.add_argument('--seed', type=int, default=1234, help='router init seed')
     ap.add_argument('--router-std', type=float, default=None, help='default 1/sqrt(hidden) (fan-in)')
-    ap.add_argument('--force', action='store_true', help='rewrite even if dst has a tracker')
+    ap.add_argument('--force', action='store_true',
+                    help='rewrite even if dst has a tracker at the source iteration (never when dst holds a '
+                         'later iteration: that is refused, force or not)')
     a = ap.parse_args(argv)
-    upcycle(a.src, a.dst, a.num_experts, a.expect_iteration, a.seed, a.router_std, a.force)
+    try:
+        upcycle(a.src, a.dst, a.num_experts, a.expect_iteration, a.seed, a.router_std, a.force)
+    finally:
+        print(f'[upcycle] peak RSS {peak_rss_gb():.1f} GiB', flush=True)
     return 0
 
 

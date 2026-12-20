@@ -152,6 +152,60 @@ def test_upcycle_checks_iteration(tmp_path):
     assert not os.path.exists(os.path.join(str(tmp_path), 'lory', lu.TRACKER))
 
 
+@pytest.mark.parametrize('force', [False, True])
+@pytest.mark.parametrize('later', ['tracker', 'iter_dir', 'tmp_dir', 'offload_deleting', 'no_tracker'])
+def test_upcycle_never_rewinds_a_lory_run(tmp_path, later, force):
+    """dst holds Lory's own later checkpoints: refused with or without --force, nothing changes (I5/M2)."""
+    src, _ = _write_src(str(tmp_path), iteration=50)
+    dst = os.path.join(str(tmp_path), 'lory')
+    assert lu.upcycle(src, dst, E, expect_iteration=50) == 50
+    names = {'iter_dir': 'iter_0004000', 'tmp_dir': 'iter_0004000.upcycle_tmp',
+             'offload_deleting': 'iter_0002000.offload-deleting', 'tracker': 'iter_0004000', 'no_tracker': 'iter_0004000'}
+    os.makedirs(os.path.join(dst, names[later]))
+    if later == 'tracker':
+        with open(os.path.join(dst, lu.TRACKER), 'w') as f:
+            f.write('4000')
+    if later == 'no_tracker':  # tracker lost, Lory's iter_0004000 still there: must not become 50 again
+        os.remove(os.path.join(dst, lu.TRACKER))
+    before = sorted(os.listdir(dst))
+    mtime = os.path.getmtime(os.path.join(lu.iter_dir(dst, 50), '.metadata'))
+    with pytest.raises(RuntimeError, match='rewind'):
+        lu.upcycle(src, dst, E, expect_iteration=50, force=force)
+    assert sorted(os.listdir(dst)) == before
+    assert os.path.getmtime(os.path.join(lu.iter_dir(dst, 50), '.metadata')) == mtime
+    if later == 'tracker':
+        assert lu.read_tracker(dst) == 4000
+
+
+def test_upcycle_force_rewrites_same_iteration(tmp_path):
+    src, _ = _write_src(str(tmp_path), iteration=50)
+    dst = os.path.join(str(tmp_path), 'lory')
+    assert lu.upcycle(src, dst, E, expect_iteration=50) == 50
+    assert lu.upcycle(src, dst, E, expect_iteration=50) is None
+    assert lu.upcycle(src, dst, E, expect_iteration=50, force=True) == 50
+    assert lu.read_tracker(dst) == 50
+
+
+def test_upcycle_needs_local_source_iteration(tmp_path):
+    """Tracker says 50 but iter_0000050 is gone from local disk (e.g. offloaded): clear error, no tracker."""
+    import shutil
+
+    src, _ = _write_src(str(tmp_path), iteration=50)
+    shutil.rmtree(lu.iter_dir(src, 50))
+    dst = os.path.join(str(tmp_path), 'lory')
+    with pytest.raises(FileNotFoundError, match='not on local disk'):
+        lu.upcycle(src, dst, E, expect_iteration=50)
+    assert not os.path.exists(os.path.join(dst, lu.TRACKER))
+
+
+def test_read_dcp_subset(tmp_path):
+    src, sd = _write_src(str(tmp_path), iteration=50)
+    k = f'{L1}.experts.linear_fc1.weight'
+    part = lu.read_dcp(lu.iter_dir(src, 50), [k, 'common_state/shard_0_1'])
+    assert set(part) == {k, 'common_state/shard_0_1'}
+    assert torch.equal(part[k], sd[k]) and part['common_state/shard_0_1'].getvalue() == b'common'
+
+
 def test_upcycled_lory_layer_equals_warmup_layer():
     """The point of the upcycle: LoryMLP with the tiled experts and a fresh router computes the
     warmup layer's function (1 expert, merge weight exactly 1) for any routing, in bf16 too."""
