@@ -20,4 +20,7 @@ MOE_ARGS+=(
   --moe-stepped
   --moe-stepped-segment-size 16
   --stepped-eps-rel 0.1
+  # 사용자 결정(12-20): routed expert 합에 상수 1/k = 0.25 를 곱한다. 다른 모델(정규화된 top-4 가중치, 합 1)과
+  #   routed 출력 크기를 맞춘다. 마스크·가중치 없는 합 구조는 그대로(논문값 1.0 이면 초기 loss 가 느렸다: D2 smoke).
+  --moe-stepped-routed-scale 0.25
 )
