@@ -60,7 +60,7 @@ def _router(coeff, fusion, w, b, dispatcher):
 
 
 def _ref_loss(x, w):
-    logits = torch.einsum("sbh,eh->bse", x.float(), w)
+    logits = torch.einsum("sbh,eh->bse", x.to(w.dtype), w)
     p = torch.sigmoid(logits)
     p = p / p.sum(-1, keepdim=True)
     return (p[:, 1:] - p[:, :-1]).pow(2).sum(-1).mean()
@@ -77,22 +77,33 @@ def test_consistency_loss_fused_and_unfused(model_parallel, fusion, dispatcher):
     b = torch.randn(E, device="cuda", generator=g) * 0.05
     x0 = torch.randn(S, B, H, device="cuda", generator=g)
 
-    def run(coeff):
+    def run(coeff, probe_scale=1.0):
         r = _router(coeff, fusion, w, b, dispatcher)
         x = x0.clone().requires_grad_(True)
         probs, rmap = r(x)
         # [S*B, E], or compact [S*B, topk] for flex + fused dense routing; same probe both runs
         gp = torch.Generator(device="cuda").manual_seed(1)
-        probe = torch.randn(probs.shape, device="cuda", generator=gp)
+        probe = torch.randn(probs.shape, device="cuda", generator=gp) * probe_scale
         (probs * probe).sum().backward()
         return probs.detach(), rmap, r.weight.grad.clone(), x.grad.clone(), r.qb_histogram.clone()
 
-    p0, m0, gw0, gx0, h0 = run(0.0)
-    p1, m1, gw1, gx1, h1 = run(lam)
+    p0, m0, _, _, h0 = run(0.0)
+    p1, m1, _, _, h1 = run(lam)
     # forward, routing and the K3 histogram are untouched by the loss
     assert torch.equal(p0, p1) and torch.equal(m0, m1) and torch.equal(h0, h1)
-    wr = w.clone().requires_grad_(True)
-    xr = x0.clone().requires_grad_(True)
+    # fp64 reference of the extra gradient
+    wr = w.double().requires_grad_(True)
+    xr = x0.double().requires_grad_(True)
     (lam / NUM_MOE * _ref_loss(xr, wr)).backward()
-    torch.testing.assert_close(gw1 - gw0, wr.grad, rtol=1e-3, atol=1e-5)
-    torch.testing.assert_close(gx1 - gx0, xr.grad, rtol=1e-3, atol=1e-5)
+    # On GPU the fp32 router GEMMs go through TE general_gemm (cuBLASLt TF32 compute, rel. error ~3e-4), so a
+    # probe-path gradient of O(1) would swamp the O(1e-4) loss gradient in gw(λ) - gw(0). Check (a) the loss
+    # gradient alone (probe 0) and (b) the combined backward with a small probe, both against the fp64 reference.
+    _, _, gwl, gxl, _ = run(lam, 0.0)
+    for got, ref in ((gwl, wr.grad), (gxl, xr.grad)):
+        torch.testing.assert_close(got.double(), ref, rtol=5e-3, atol=5e-3 * ref.abs().max().item())
+    eps = 1e-3
+    _, _, gw0, gx0, _ = run(0.0, eps)
+    _, _, gw1, gx1, _ = run(lam, eps)
+    for got, ref, base in ((gw1 - gw0, wr.grad, gw0), (gx1 - gx0, xr.grad, gx0)):
+        tol = 5e-3 * ref.abs().max().item() + 2e-3 * base.abs().max().item()
+        torch.testing.assert_close(got.double(), ref, rtol=5e-3, atol=tol)
