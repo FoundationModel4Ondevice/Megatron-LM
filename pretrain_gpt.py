@@ -402,6 +402,15 @@ def forward_step(
 
         args = get_args()
         extra_block_kwargs = None
+        if (
+            getattr(cfg.model.transformer, "moe_remoe_enabled", False)
+            and cfg.model.transformer.moe_remoe_mask_doc_boundaries
+        ):
+            # ReMoE: the routers mask pairs across documents; publish this micro-batch's ids.
+            from megatron.core.transformer.moe.remoe import set_microbatch_tokens
+            from megatron.training.global_vars import get_tokenizer
+
+            set_microbatch_tokens(tokens, get_tokenizer().eod)
         if args.chunk_marker_interval > 0 and tokens is not None:
             tokens, labels, loss_mask, position_ids, extra_block_kwargs = _insert_chunk_markers(
                 args, get_attr_wrapped_model(model, "vocab_size"),

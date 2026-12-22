@@ -86,6 +86,14 @@ class TrainingConfig:
     """Total number of samples to train over all training runs.
     Note that either train_iters or train_samples should be provided."""
 
+    train_data_skip_samples: int = 0
+    """Start the training data stream this many (global) samples into the blended dataset: the
+    train dataset is built for skip + train samples and the sampler starts at skip + this run's
+    consumed samples. With the same data list, seed and sequence length as an earlier run that
+    consumed N samples, skip = N continues its sample order without overlap (each component
+    GPTDataset is a single shuffled epoch whose order does not depend on the requested size, and
+    the blending index is prefix-stable). Not supported with phase_transition_iterations."""
+
     phase_transition_iterations: list[int] | None = field(
         default=None, metadata={"argparse_meta": {"type": str, "nargs": None}}
     )

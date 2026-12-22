@@ -116,6 +116,11 @@ class TransformerConfig(ModelParallelConfig):
     freeze_base_model_for_mtp: bool = False
     """Freeze every non-MTP parameter and avoid recording backbone activations."""
 
+    freeze_all_but_router: bool = False
+    """Router-only training (ReMoE): every parameter except the MoE router gates (TopKRouter
+    weight/bias) gets requires_grad=False and every router's expert_bias is frozen
+    (frozen_expert_bias=True: no QB histogram, no bias update)."""
+
     keep_mtp_in_bf16: bool = False
     """Keep MTP layers out of FP8 and FP4 quantization contexts."""
 
@@ -1217,6 +1222,55 @@ class TransformerConfig(ModelParallelConfig):
     over layers is lambda * (layer mean), as in the paper. See moe/router_consistency.py.
     Needs whole local sequences (no context parallelism, no sequence parallelism) and plain
     per-token routers (not chunk / Stepped / Lory routing, no MTP)."""
+
+    # ReMoE router fine-tuning (ICML 2026, arXiv 2605.27081) — see moe/remoe.py.
+    moe_remoe_lambda_kl: float = 0.0
+    """ReMoE Trust-KL weight lambda_KL (paper 0.45): KL(P_t || stopgrad P_t^ref), P^ref from a
+    frozen snapshot of the gate taken after the pretrained checkpoint is loaded. The ReMoE loss is
+    built when any moe_remoe_lambda_* > 0 or moe_remoe_track_metrics is set."""
+
+    moe_remoe_lambda_reuse: float = 0.0
+    """ReMoE reuse weight lambda_Reuse (paper 0.2): -log(rho + eps), rho = mean of the P_t mass
+    on the previous position's routed experts."""
+
+    moe_remoe_lambda_smooth: float = 0.0
+    """ReMoE smoothness weight lambda_Smooth (paper 0.05): mean SymKL(P_t, P_{t-1})."""
+
+    moe_remoe_lambda_lag: float = 0.0
+    """ReMoE lagged-inertia weight lambda_Lag (paper 0.05): SymKL(P_t, P_{t-d}) over the lag set."""
+
+    moe_remoe_lambda_ws: float = 0.0
+    """ReMoE working-set weight lambda_WS (paper 0.01): entropy of window-mean P."""
+
+    moe_remoe_lags: str = "1,2,4,8,16"
+    """ReMoE lag set D for the lag term, comma-separated (paper {1,2,4,8,16})."""
+
+    moe_remoe_window: int = 16
+    """ReMoE working-set window W (not given in the paper; 16 = its largest lag)."""
+
+    moe_remoe_reuse_eps: float = 1e-8
+    """ReMoE epsilon inside -log(rho + eps) (paper 1e-8). KL / SymKL / entropy use exact
+    log-probabilities and need none."""
+
+    moe_remoe_reuse_warmup_steps: int = 400
+    """ReMoE linear warmup (updates) of the reuse term (paper App. D.1 reuse_warmup_steps=400)."""
+
+    moe_remoe_loc_warmup_steps: int = 800
+    """ReMoE linear warmup (updates) of the smooth / lag / WS terms (paper App. D.1
+    loc_warmup_steps=800). Setting both warmups equal recovers Eq. 3's single alpha_t."""
+
+    moe_remoe_score_function: Optional[Literal["sigmoid", "softmax"]] = None
+    """Distribution P_t used by the ReMoE terms. None = the router's own score function
+    (normalized sigmoid for sigmoid gating, softmax for softmax gating); "softmax" = softmax of
+    the raw logits as in the paper."""
+
+    moe_remoe_mask_doc_boundaries: bool = True
+    """Mask ReMoE pairs (t, t-d) and WS windows that cross an EOD document boundary. Needs the
+    training forward step to publish the micro-batch's document ids (pretrain_gpt.py)."""
+
+    moe_remoe_track_metrics: bool = False
+    """Compute and log the ReMoE terms (and EOR) even when every lambda is 0 — the CE-only
+    control. With all lambdas 0 the terms are computed without gradients."""
 
     moe_input_jitter_eps: Optional[float] = None
     """Add noise to the input tensor by applying jitter with a specified epsilon value."""
@@ -2503,6 +2557,90 @@ class TransformerConfig(ModelParallelConfig):
             problems.append("overlap_moe_expert_parallel_comm is not supported")
         if problems:
             raise ValueError("Stepped MoE (moe_stepped) config error: " + "; ".join(problems))
+
+    @property
+    def moe_remoe_enabled(self) -> bool:
+        """True when the ReMoE loss terms are built (any lambda > 0, or metrics tracking)."""
+        return bool(
+            getattr(self, "moe_remoe_track_metrics", False)
+            or any(
+                (getattr(self, name, 0.0) or 0.0) > 0
+                for name in (
+                    "moe_remoe_lambda_kl",
+                    "moe_remoe_lambda_reuse",
+                    "moe_remoe_lambda_smooth",
+                    "moe_remoe_lambda_lag",
+                    "moe_remoe_lambda_ws",
+                )
+            )
+        )
+
+    def _validate_moe_remoe(self) -> None:
+        """Raise ValueError if the ReMoE loss or router-only freeze is set with an unsupported
+        feature."""
+        problems = []
+        for name in (
+            "moe_remoe_lambda_kl",
+            "moe_remoe_lambda_reuse",
+            "moe_remoe_lambda_smooth",
+            "moe_remoe_lambda_lag",
+            "moe_remoe_lambda_ws",
+        ):
+            if getattr(self, name) is None or getattr(self, name) < 0:
+                problems.append(f"{name} must be >= 0")
+        if self.freeze_all_but_router:
+            if self.num_moe_experts is None:
+                problems.append("freeze_all_but_router needs num_moe_experts")
+            if self.freeze_base_model_for_mtp:
+                problems.append("freeze_all_but_router excludes freeze_base_model_for_mtp")
+        if not self.moe_remoe_enabled:
+            if problems:
+                raise ValueError("ReMoE config error: " + "; ".join(problems))
+            return
+        from megatron.core.transformer.moe.remoe import parse_lags
+
+        try:
+            parse_lags(self.moe_remoe_lags)
+        except ValueError as e:
+            problems.append(str(e))
+        if self.moe_remoe_window is None or self.moe_remoe_window < 1:
+            problems.append("moe_remoe_window must be >= 1")
+        if self.moe_remoe_reuse_eps is None or self.moe_remoe_reuse_eps < 0:
+            problems.append("moe_remoe_reuse_eps must be >= 0")
+        if self.num_moe_experts is None:
+            problems.append("needs num_moe_experts")
+        score = self.moe_remoe_score_function or self.moe_router_score_function
+        if score not in ("sigmoid", "softmax"):
+            problems.append(f"P_t needs sigmoid or softmax scores, got {score!r}")
+        # Whole local sequences, and one micro-batch forward right after its forward step (the
+        # router reads the document ids the forward step publishes).
+        if self.context_parallel_size > 1:
+            problems.append("context parallelism is not supported (sequences split across ranks)")
+        if self.sequence_parallel:
+            problems.append("sequence parallelism is not supported (sequences split across ranks)")
+        if self.pipeline_model_parallel_size > 1:
+            problems.append("pipeline parallelism is not supported (per-micro-batch context)")
+        if self.overlap_moe_expert_parallel_comm:
+            problems.append(
+                "overlap_moe_expert_parallel_comm is not supported (its 1F1B schedule runs a "
+                "micro-batch's forward after the next forward step)"
+            )
+        if self.cuda_graph_impl != "none":
+            problems.append("CUDA graphs are not supported (cuda_graph_impl must be 'none')")
+        if self.moe_chunk_size is not None:
+            problems.append("chunk routing (moe_chunk_size) is not supported")
+        if self.moe_stepped:
+            problems.append("Stepped MoE (moe_stepped) is not supported")
+        if self.moe_lory:
+            problems.append("Lory (moe_lory) is not supported")
+        if self.moe_num_hash_layers > 0:
+            problems.append("hash routing layers are not supported")
+        if self.mtp_num_layers:
+            problems.append("MTP is not supported (the layer mean counts main-stack MoE layers)")
+        if self.moe_expert_capacity_factor is not None:
+            problems.append("token dropping is not supported (E_t must be the full top-k)")
+        if problems:
+            raise ValueError("ReMoE config error: " + "; ".join(problems))
 
     def _validate_moe_router_consistency(self) -> None:
         """Raise ValueError if the StickyMoE consistency loss is set with an unsupported feature."""
@@ -3891,6 +4029,7 @@ class TransformerConfig(ModelParallelConfig):
         self._validate_moe_stepped()
         self._validate_moe_lory()
         self._validate_moe_router_consistency()
+        self._validate_moe_remoe()
 
         if self.moe_expert_capacity_factor is not None:
             if self.moe_expert_capacity_factor < 0:

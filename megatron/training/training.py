@@ -2302,13 +2302,93 @@ def _freeze_base_model_for_mtp(model_list):
     return model_list
 
 
-def _add_model_freeze_pre_wrap_hook(model_config, *, freeze_all_layers, freeze_base_model_for_mtp):
+def _freeze_all_but_router(model_list):
+    """Router-only training (ReMoE): only the MoE router gates (Router weight/bias) keep
+    requires_grad; every router's expert_bias is frozen (no QB histogram, no bias update —
+    requires_grad alone does not stop it, see finalize_model_grads)."""
+    from megatron.core.transformer.moe.router import Router
+
+    router_param_ids = set()
+    num_routers = 0
+    for model_module in model_list:
+        for module in model_module.modules():
+            if isinstance(module, Router):
+                num_routers += 1
+                router_param_ids.update(id(p) for p in module.parameters(recurse=False))
+    trainable = frozen = 0
+    for model_module in model_list:
+        for param in model_module.parameters():
+            keep = id(param) in router_param_ids
+            param.requires_grad_(keep)
+            if keep:
+                trainable += param.numel()
+            else:
+                frozen += param.numel()
+    frozen_biases = 0
+    for model_module in model_list:
+        for module in model_module.modules():
+            if hasattr(module, "frozen_expert_bias"):
+                module.frozen_expert_bias = True
+                frozen_biases += 1
+    if num_routers == 0 or trainable == 0:
+        raise RuntimeError(
+            f"freeze_all_but_router: no router parameters found ({num_routers} routers)"
+        )
+    unfrozen = [
+        m for mm in model_list for m in mm.modules()
+        if getattr(m, "expert_bias", None) is not None and not getattr(m, "frozen_expert_bias", False)
+    ]
+    if unfrozen:
+        raise RuntimeError(f"freeze_all_but_router: {len(unfrozen)} expert_bias buffers not frozen")
+    print_rank_0(
+        f'[freeze-all-but-router] trainable router parameters: {trainable:,} '
+        f'({num_routers} routers); frozen parameters: {frozen:,}; frozen expert-bias '
+        f'flags: {frozen_biases}.'
+    )
+    return model_list
+
+
+def _setup_remoe_reference(model_list, train_state) -> int:
+    """ReMoE: freeze each router's current gate as P_ref (theta_gate^0) right after the
+    checkpoint load. The snapshot is not checkpointed, so the run must start from the
+    pretrained checkpoint (a finetune load at iteration 0); resuming a ReMoE / router-only run
+    from its own checkpoint is refused. Returns the number of routers snapshotted."""
+    from megatron.core.transformer.moe.router import TopKRouter
+
+    routers = [m for chunk in model_list for m in chunk.modules() if isinstance(m, TopKRouter)]
+    active = [
+        r for r in routers
+        if getattr(r.config, "moe_remoe_enabled", False)
+        or getattr(r.config, "freeze_all_but_router", False)
+    ]
+    if not active:
+        return 0
+    finetune_load = bool(getattr(train_state, "effective_finetune", False))
+    if not finetune_load or train_state.iteration != 0:
+        raise RuntimeError(
+            "ReMoE / router-only fine-tuning must start from the pretrained checkpoint "
+            "(--pretrained-checkpoint with an empty --load directory: finetune load, iteration "
+            f"0); got effective_finetune={finetune_load}, iteration={train_state.iteration}. "
+            "Resuming from the run's own checkpoint is not supported (P_ref is not "
+            "checkpointed): start a new run directory."
+        )
+    for r in active:
+        r.snapshot_remoe_reference()
+    print_rank_0(f'[remoe] reference gate P_ref = loaded pretrained router ({len(active)} routers)')
+    return len(active)
+
+
+def _add_model_freeze_pre_wrap_hook(
+    model_config, *, freeze_all_layers, freeze_base_model_for_mtp, freeze_all_but_router=False
+):
     """Install the requested freeze hook before a config-built model is wrapped."""
     freeze_hook = None
     if freeze_all_layers:
         freeze_hook = _freeze_all_model_chunks
     elif freeze_base_model_for_mtp:
         freeze_hook = _freeze_base_model_for_mtp
+    elif freeze_all_but_router:
+        freeze_hook = _freeze_all_but_router
 
     if freeze_hook is not None and freeze_hook not in model_config.pre_wrap_hooks:
         model_config.pre_wrap_hooks.append(freeze_hook)
@@ -2397,6 +2477,8 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
         _freeze_all_model_chunks(model)
     elif config.freeze_base_model_for_mtp:
         _freeze_base_model_for_mtp(model)
+    elif getattr(config, "freeze_all_but_router", False):
+        _freeze_all_but_router(model)
 
     # Set tensor model parallel attributes if not set.
     # Only parameters that are already tensor model parallel have these
@@ -2612,6 +2694,9 @@ def setup_model_and_optimizer(
                 model_config,
                 freeze_all_layers=cfg.train.freeze_all_layers,
                 freeze_base_model_for_mtp=cfg.model.transformer.freeze_base_model_for_mtp,
+                freeze_all_but_router=getattr(
+                    cfg.model.transformer, "freeze_all_but_router", False
+                ),
             )
 
             # ModelOpt hooks surround the config's own hooks (including the freezes above):
@@ -2937,6 +3022,9 @@ def setup_model_and_optimizer(
         f"(after empty_cache after checkpoint load, iteration {train_state.iteration})",
         process_group=setup_dp_group,
     )
+
+    # ReMoE / router-only fine-tuning: snapshot P_ref = the loaded pretrained gate.
+    _setup_remoe_reference(model, train_state)
 
     # [ModelOpt]: Load the teacher checkpoint for distillation if applicable.
     # Import locally to prevent circular import: megatron.post_training.checkpointing
@@ -3265,6 +3353,11 @@ def train_step(
     cfg = get_run_config()
     sequence_length = cfg.model.transformer.max_seq_length_per_sample
     timers = get_timers()
+    if iteration is not None:
+        # ReMoE warmups: alpha_t's t = the 1-based index of the update being computed.
+        from megatron.core.transformer.moe.remoe import set_train_step
+
+        set_train_step(iteration + 1)
 
     # Interleaved pipelining replays each micro-batch on every virtual chunk;
     # gate the packed-sequence FLOPs stats so only the primary chunk records.
@@ -3593,6 +3686,17 @@ def train_step(
     )
 
 
+REMOE_METRIC_NAMES = (
+    "remoe_loss",
+    "remoe_kl",
+    "remoe_reuse",
+    "remoe_smooth",
+    "remoe_lag",
+    "remoe_ws",
+    "remoe_eor",
+)
+
+
 def _moe_loss_metric_names(*moe_configs) -> list[str]:
     """Return the loss metrics enabled by any of the supplied router configs."""
     routing_types = set()
@@ -3614,6 +3718,8 @@ def _moe_loss_metric_names(*moe_configs) -> list[str]:
         track_names.append("z_loss")
     if any(getattr(config, "moe_router_consistency_loss_coeff", 0) for config in moe_configs):
         track_names.append("consistency_loss")
+    if any(getattr(config, "moe_remoe_enabled", False) for config in moe_configs):
+        track_names.extend(REMOE_METRIC_NAMES)
     return track_names
 
 
@@ -6190,6 +6296,13 @@ def calculate_train_valid_test_num_samples(
     else:
         train_samples_in_current_phase = train_samples
 
+    skip = getattr(train, "train_data_skip_samples", 0) or 0
+    if skip:
+        if train.phase_transition_iterations:
+            raise ValueError("train_data_skip_samples is not supported with phase transitions")
+        # The dataset must hold the skipped prefix too (see build_train_valid_test_data_loaders).
+        train_samples_in_current_phase += skip
+
     return (train_samples_in_current_phase, eval_samples, test_samples)
 
 
@@ -6226,6 +6339,15 @@ def build_train_valid_test_data_loaders(
         consumed_train_samples_in_current_phase = (train_state.iteration - last_transition) * cfg.train.global_batch_size
     else:
         consumed_train_samples_in_current_phase = train_state.consumed_train_samples
+    # --train-data-skip-samples: start the sampler after the skipped prefix (the dataset target
+    # size includes it, calculate_train_valid_test_num_samples).
+    train_data_skip = getattr(cfg.train, "train_data_skip_samples", 0) or 0
+    if train_data_skip:
+        print_rank_0(
+            f'> train data: skipping the first {train_data_skip} samples of the blended train '
+            f'dataset (sampler starts at {train_data_skip + consumed_train_samples_in_current_phase})'
+        )
+        consumed_train_samples_in_current_phase += train_data_skip
 
     # Rely on distributed-aware core datasets, temporary
     is_distributed = getattr(build_train_valid_test_datasets_provider, "is_distributed", False)

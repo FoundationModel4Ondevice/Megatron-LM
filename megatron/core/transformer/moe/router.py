@@ -48,6 +48,16 @@ from megatron.core.transformer.moe.router_consistency import (
     consistency_loss,
     count_moe_layers,
 )
+from megatron.core.transformer.moe.remoe import (
+    get_microbatch_doc_ids,
+    get_train_step,
+    parse_lags,
+    remoe_layer_loss,
+    remoe_terms,
+    routing_log_probs,
+    routing_map_to_mask,
+    warmup_alpha,
+)
 from megatron.core.transformer.moe.router_diagnostics import build_router_diagnostics
 from megatron.core.transformer.moe.router_replay import RouterReplay
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -262,6 +272,10 @@ class TopKRouter(Router):
         self.score_function = self.config.moe_router_score_function
         self.input_jitter = None
         self.frozen_expert_bias = False
+        # ReMoE: frozen FP32 snapshot of the gate (plain attributes, not in the state dict), set
+        # by snapshot_remoe_reference() after the pretrained checkpoint is loaded.
+        self.remoe_ref_weight = None
+        self.remoe_ref_bias = None
         self.qb_estimation_scope = self.config.moe_router_quantile_balancing_estimation_scope
         self.qb_bias_space = self.config.moe_router_qb_bias_space
         self.register_buffer("qb_logit_span", None, persistent=False)
@@ -1184,6 +1198,136 @@ class TopKRouter(Router):
         )
         return logits
 
+    def snapshot_remoe_reference(self) -> None:
+        """Freeze the current gate as the ReMoE reference router theta_gate^0 (FP32 copy)."""
+        self.remoe_ref_weight = self.weight.detach().float().clone()
+        self.remoe_ref_bias = None if self.bias is None else self.bias.detach().float().clone()
+
+    def apply_remoe_loss(
+        self,
+        input: torch.Tensor,
+        logits: torch.Tensor,
+        probs: torch.Tensor,
+        routing_map: torch.Tensor,
+        padding_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """ReMoE (arXiv 2605.27081) router fine-tuning loss, attached to ``probs`` like the aux
+        losses (forward value unchanged).
+
+        ``logits`` are the raw gate logits ``[S, B, E]`` (no expert bias); ``routing_map`` is the
+        router's actual selection (bool ``[S*B, E]`` or top-k ids ``[S*B, K]``), i.e. E_t with the
+        QB bias. The per-layer value ``(lambda_KL KL + alpha_r lambda_R Reuse + alpha_l (...))``
+        is divided by the number of MoE layers, so the layer sum is the paper's layer mean.
+        See moe/remoe.py for the terms and the document-boundary masking.
+        """
+        cfg = self.config
+        if not cfg.moe_remoe_enabled or not self.training or not torch.is_grad_enabled():
+            return probs
+        if self.cp_group.size() > 1 or (cfg.sequence_parallel and self.tp_group.size() > 1):
+            raise NotImplementedError("ReMoE needs whole local sequences: no CP or SP.")
+        seq_length, bsz = logits.shape[:2]
+        num_experts = cfg.num_moe_experts
+        lambdas = dict(
+            lambda_kl=cfg.moe_remoe_lambda_kl,
+            lambda_reuse=cfg.moe_remoe_lambda_reuse,
+            lambda_smooth=cfg.moe_remoe_lambda_smooth,
+            lambda_lag=cfg.moe_remoe_lambda_lag,
+            lambda_ws=cfg.moe_remoe_lambda_ws,
+        )
+        needs_grad = any(v > 0 for v in lambdas.values())
+
+        doc = None
+        if cfg.moe_remoe_mask_doc_boundaries:
+            doc_bs = get_microbatch_doc_ids()
+            if doc_bs is None:
+                raise RuntimeError(
+                    "ReMoE document masking: no document ids for this micro-batch (the training "
+                    "forward step must call remoe.set_microbatch_tokens)."
+                )
+            if tuple(doc_bs.shape) != (bsz, seq_length):
+                raise RuntimeError(
+                    f"ReMoE document ids have shape {tuple(doc_bs.shape)}, router input is "
+                    f"[{seq_length}, {bsz}] (stale or mismatched micro-batch context)."
+                )
+            doc = doc_bs.t().to(logits.device)
+        valid = None
+        if padding_mask is not None:
+            valid = ~padding_mask.reshape(seq_length, bsz)
+
+        score_function = cfg.moe_remoe_score_function or self.score_function
+        grad_ctx = nullcontext() if needs_grad else torch.no_grad()
+        with grad_ctx:
+            logp = routing_log_probs(
+                logits.reshape(seq_length, bsz, num_experts), score_function
+            )
+            logp_ref = None
+            if cfg.moe_remoe_lambda_kl > 0 or cfg.moe_remoe_track_metrics:
+                if self.remoe_ref_weight is None:
+                    raise RuntimeError(
+                        "ReMoE reference gate not set: snapshot_remoe_reference() must run after "
+                        "the pretrained checkpoint is loaded."
+                    )
+                with torch.no_grad():
+                    ref_logits = router_gating_linear(
+                        input, self.remoe_ref_weight, self.remoe_ref_bias, torch.float32
+                    )
+                    logp_ref = routing_log_probs(
+                        ref_logits.reshape(seq_length, bsz, num_experts), score_function
+                    )
+            selected = routing_map_to_mask(routing_map.detach(), num_experts).reshape(
+                seq_length, bsz, num_experts
+            )
+            terms = remoe_terms(
+                logp,
+                logp_ref,
+                selected,
+                topk=self.topk,
+                lags=parse_lags(cfg.moe_remoe_lags),
+                window=cfg.moe_remoe_window,
+                reuse_eps=cfg.moe_remoe_reuse_eps,
+                doc_ids=doc,
+                valid=valid,
+            )
+            step = get_train_step()
+            layer_loss = remoe_layer_loss(
+                terms,
+                alpha_reuse=warmup_alpha(step, cfg.moe_remoe_reuse_warmup_steps),
+                alpha_loc=warmup_alpha(step, cfg.moe_remoe_loc_warmup_steps),
+                **lambdas,
+            )
+
+        if needs_grad:
+            num_moe_layers = count_moe_layers(cfg.moe_layer_freq, cfg.num_layers)
+            scaled = layer_loss / num_moe_layers
+            if self.calculate_per_token_loss:
+                # Same normalization as apply_z_loss.
+                num_local_tokens = (
+                    (~padding_mask).sum() if padding_mask is not None else logits.shape[0] * bsz
+                )
+                probs = MoEAuxLossAutoScaler.apply(probs, scaled * num_local_tokens)
+            else:
+                probs = MoEAuxLossAutoScaler.apply(probs, scaled)
+
+        num_layers = cfg.num_layers
+        if cfg.mtp_num_layers is not None:
+            num_layers += cfg.mtp_num_layers
+        tracker = get_moe_metrics_tracker()
+        layer_number = self._get_metric_layer_number()
+        # Unscaled per-layer values; the tracker averages over MoE layers.
+        for name, value in (
+            ("remoe_loss", layer_loss),
+            ("remoe_kl", terms["kl"]),
+            ("remoe_reuse", terms["reuse"]),
+            ("remoe_smooth", terms["smooth"]),
+            ("remoe_lag", terms["lag"]),
+            ("remoe_ws", terms["ws"]),
+            ("remoe_eor", terms["eor"]),
+        ):
+            tracker.record(
+                name, value.detach(), layer_number, num_layers, avg_group=self.tp_dp_cp_group
+            )
+        return probs
+
     def apply_input_jitter(self, input: torch.Tensor):
         """Add noise to the input tensor.
         Refer to https://arxiv.org/abs/2101.03961.
@@ -1693,6 +1837,8 @@ class TopKRouter(Router):
             input_ids=input_ids,
             packed_seq_params=packed_seq_params,
         )
+        # ReMoE router fine-tuning loss (no-op unless configured)
+        probs = self.apply_remoe_loss(input, logits, probs, routing_map, padding_mask=padding_mask)
 
         return probs, routing_map
 
