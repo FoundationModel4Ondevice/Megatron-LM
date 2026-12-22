@@ -263,6 +263,12 @@ def set_microbatch_doc_ids(doc_ids: Optional[torch.Tensor]) -> None:
 
 def set_microbatch_tokens(tokens: Optional[torch.Tensor], eod_token: int) -> None:
     """Publish the document ids of the current micro-batch's [B, S] token ids (None clears)."""
+    if tokens is not None and eod_token is None:
+        # Without an EOD id every row would be one document and the masking would do nothing.
+        raise RuntimeError(
+            "ReMoE document-boundary masking needs the tokenizer's EOD id (got None); set "
+            "--no-moe-remoe-mask-doc-boundaries to train without it."
+        )
     set_microbatch_doc_ids(None if tokens is None else document_ids(tokens, eod_token))
 
 

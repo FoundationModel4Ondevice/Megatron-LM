@@ -23,14 +23,14 @@ cmd=$(tail -1 <<< "$out")
 if [ $rc = 0 ] && has "--pretrained-checkpoint $REAL_PRE " "$cmd" && has "--train-data-skip-samples 12207104 " "$cmd" \
    && has "--save $RUNS_ROOT/remoe_qb/checkpoints " "$cmd" && has "--load $RUNS_ROOT/remoe_qb/checkpoints " "$cmd" \
    && has "--train-iters 2000 --lr-warmup-iters 200 --lr-decay-style linear --lr 5e-5 --min-lr 0 " "$cmd" \
-   && has "--adam-beta2 0.999 --weight-decay 0 --clip-grad 1.0 --optimizer adam --adam-eps 1e-8 --seed 1 " "$cmd" \
+   && has "--adam-beta2 0.999 --weight-decay 0 --clip-grad 1.0 --optimizer adam --adam-eps 1e-8 --moe-router-skip-muon --seed 1 " "$cmd" \
    && ! has "--use-distributed-optimizer" "$cmd" && ! has "--overlap-grad-reduce" "$cmd" && ! has "--overlap-param-gather" "$cmd" \
    && has "--micro-batch-size 1 --global-batch-size 8 " "$cmd" && has "--moe-token-dispatcher-type alltoall " "$cmd" \
    && ! has "--moe-router-fusion" "$cmd" && ! has "--cuda-graph-impl" "$cmd" && ! has "--overlap-moe-expert-parallel-comm" "$cmd" \
    && has "--freeze-all-but-router --moe-remoe-lambda-kl 0.45 --moe-remoe-lambda-reuse 0.2 --moe-remoe-lambda-smooth 0.05 --moe-remoe-lambda-lag 0.05 --moe-remoe-lambda-ws 0.01 " "$cmd" \
    && has "--moe-remoe-reuse-warmup-steps 400 --moe-remoe-loc-warmup-steps 800 --moe-remoe-track-metrics" "$cmd" \
    && has "^ scale    : 1 node x 8 GPU = DP 8, micro 1, grad-acc 1, global 8 x 8192" "$out" \
-   && has "^ init     : finetune from $REAL_PRE" "$out" && has "^ speed    : off" "$out"; then ok "remoe_qb dry-run"
+   && has "^ init     : finetune from $REAL_PRE" "$out" && has "^ speed    : off" "$out" && has "optimizer adam (router adam)" "$out"; then ok "remoe_qb dry-run"
 else bad "remoe_qb dry-run rc=$rc"; fi
 out=$(bash "$L" remoe_qb_ce --dry-run 2>&1); rc=$?; cmd=$(tail -1 <<< "$out")
 if [ $rc = 0 ] && has "--save $RUNS_ROOT/remoe_qb_ce/checkpoints " "$cmd" \

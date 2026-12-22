@@ -177,6 +177,10 @@ def test_document_ids_and_helpers():
         remoe.parse_lags("0,1")
     assert remoe.warmup_alpha(0, 400) == 0 and remoe.warmup_alpha(200, 400) == 0.5
     assert remoe.warmup_alpha(800, 400) == 1 and remoe.warmup_alpha(3, 0) == 1
+    with pytest.raises(RuntimeError, match="EOD id"):
+        remoe.set_microbatch_tokens(toks, None)
+    remoe.set_microbatch_tokens(None, None)  # clearing needs no EOD id
+    assert remoe.get_microbatch_doc_ids() is None
     ids = torch.tensor([[1, 3], [-1, 0]])
     assert remoe.routing_map_to_mask(ids, 4).tolist() == [
         [False, True, False, True], [True, False, False, False]

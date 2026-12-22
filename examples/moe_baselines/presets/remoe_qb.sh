@@ -54,7 +54,7 @@ PRESET_ADAM_BETA2=0.999
 PRESET_DIST_OPT=0
 PRESET_SPEED=off
 OPTIMIZER=adam
-ROUTER_OPT=muonh   # adam 옵티마이저에서는 의미 없음(--moe-router-skip-muon 안 붙임)
+ROUTER_OPT=adam    # 전체가 AdamW(OPTIMIZER=adam) — 요약 줄에 router adam 으로 보이게. --moe-router-skip-muon 은 Muon 이 없으니 무영향
 LR=5e-5
 MIN_LR=0
 NNODES=${NNODES:-1}
