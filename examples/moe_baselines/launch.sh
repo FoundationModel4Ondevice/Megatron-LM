@@ -67,6 +67,14 @@ MODEL_ARGS=(); MOE_ARGS=(); EXTRA_ARGS=(); PARAM_KEY=""
 # 프리셋이 정할 수 있는 것: EXIT_INTERVAL(본 런을 이 iteration 에서 저장 후 끝냄; 스케줄은 그대로 47,684 기준 — lory_warmup),
 #   REQUIRE_CKPT=1(체크포인트를 읽는 실행인데 CKPT_DIR 에 체크포인트가 없으면 시작하지 않음 — lory: 처음부터 학습 방지).
 EXIT_INTERVAL=""; REQUIRE_CKPT=0
+#   학습 후 단계(ReMoE 등)용 — 비우면 아래 기본값(100B 사전학습 스케줄)과 같다. env 로는 못 바꾸고 프리셋만 정한다:
+#   PRESET_TRAIN_ITERS·PRESET_WARMUP_ITERS·PRESET_LR_DECAY_STYLE·PRESET_WEIGHT_DECAY·PRESET_ADAM_BETA2,
+#   PRESET_DIST_OPT=0(--use-distributed-optimizer·--overlap-param-gather·--overlap-grad-reduce 를 뺀다),
+#   PRESET_PRETRAINED_CKPT(--pretrained-checkpoint: 런 체크포인트 폴더가 비었을 때만 이 폴더에서 finetune 로드 —
+#     가중치만, iteration 0. 저장은 언제나 이 런의 CKPT_DIR. 아래 "체크포인트 폴더 가드"),
+#   PRESET_NO_RESUME=1(CKPT_DIR 에 체크포인트가 있으면 시작하지 않음), PRESET_TRAIN_DATA_SKIP_SAMPLES(--train-data-skip-samples).
+PRESET_TRAIN_ITERS=""; PRESET_WARMUP_ITERS=""; PRESET_LR_DECAY_STYLE=""; PRESET_WEIGHT_DECAY=""; PRESET_ADAM_BETA2=""
+PRESET_DIST_OPT=1; PRESET_PRETRAINED_CKPT=""; PRESET_NO_RESUME=0; PRESET_TRAIN_DATA_SKIP_SAMPLES=""
 #   PRESET_SPEED(off | graph | a2a | a2a_nocg | full): 속도 전용 설정 묶음(2b절). 기본 off(dense 등). env MOE_SPEED 가 있으면 그것을 쓴다(A/B smoke).
 PRESET_SPEED=off
 # shellcheck source=presets/dense.sh
@@ -116,8 +124,11 @@ GPUS_PER_NODE=${GPUS_PER_NODE:-8}
 [ "$LOCAL" = 1 ] && NNODES=1
 WORLD=$(( NNODES * GPUS_PER_NODE ))
 MICRO_BATCH=${MICRO_BATCH:-4}
-TRAIN_ITERS=47684          # 100B 토큰 = 47,684 step x 256 x 8192 (스케줄은 전체 길이 기준, smoke 도 같음)
-WARMUP_ITERS=2000
+TRAIN_ITERS=${PRESET_TRAIN_ITERS:-47684}   # 100B 토큰 = 47,684 step x 256 x 8192 (스케줄은 전체 길이 기준, smoke 도 같음)
+WARMUP_ITERS=${PRESET_WARMUP_ITERS:-2000}
+LR_DECAY_STYLE=${PRESET_LR_DECAY_STYLE:-cosine}
+WEIGHT_DECAY=${PRESET_WEIGHT_DECAY:-0.1}
+ADAM_BETA2=${PRESET_ADAM_BETA2:-0.95}
 LR=${LR:-5e-3}             # 레시피(route_prev_01) 값: MuonH 상대 step(Adam 쪽은 같은 수를 절대 lr 로 받는다).
 MIN_LR=${MIN_LR:-$(python3 -c "print('%g' % (float('${LR}') / 10))")}
 SEED=${SEED:-1}
@@ -130,6 +141,7 @@ fi
 GRAD_ACC=$(( GBS / (MICRO_BATCH * WORLD) ))
 
 RUN_NAME=${RUN_NAME:-$PRESET}
+RUN_NAME_BASE=$RUN_NAME
 [ "$SMOKE" != 0 ] && RUN_NAME="${RUN_NAME}_smoke"
 RUNS_ROOT=${RUNS_ROOT:-/groups/AI-LMM/users/taehwak.kwon/research/runs}
 RUN_DIR=$RUNS_ROOT/$RUN_NAME
@@ -137,6 +149,30 @@ STAMP=$(date +%y%m%d_%H%M%S)
 LOG=$RUN_DIR/logs/${STAMP}.log
 CKPT_DIR=$RUN_DIR/checkpoints
 TB_DIR=$RUN_DIR/tensorboard/$STAMP
+
+# 체크포인트 폴더 가드(PRESET_PRETRAINED_CKPT 프리셋 — ReMoE 등): 사전학습 런의 체크포인트를 절대 덮어쓰지 않는다.
+#   이 런의 RUN_DIR(smoke 면 _smoke 를 붙이기 전 이름의 폴더도)이 사전학습 런 폴더(체크포인트 폴더의 부모)와 같거나 그
+#   안/밖으로 겹치면, 또는 CKPT_DIR 이 사전학습 체크포인트 폴더와 겹치면 시작하지 않는다(--dry-run·--submit 포함, 어떤
+#   폴더도 만들기 전에).
+if [ -n "$PRESET_PRETRAINED_CKPT" ]; then
+  _pre_ck=$(realpath -m "$PRESET_PRETRAINED_CKPT"); _pre_run=$(dirname "$_pre_ck")
+  _ck=$(realpath -m "$CKPT_DIR"); _bad=""
+  case "$_ck/" in "$_pre_ck/"*) _bad="CKPT_DIR($_ck) 가 사전학습 체크포인트 폴더($_pre_ck) 안" ;; esac
+  [ -z "$_bad" ] && case "$_pre_ck/" in "$_ck/"*) _bad="사전학습 체크포인트($_pre_ck) 가 CKPT_DIR($_ck) 안" ;; esac
+  for _run in "$(realpath -m "$RUN_DIR")" "$(realpath -m "$RUNS_ROOT/$RUN_NAME_BASE")"; do
+    [ -z "$_bad" ] && case "$_run/" in "$_pre_run/"*) _bad="런 폴더($_run) 가 사전학습 런 폴더($_pre_run) 안" ;; esac
+    [ -z "$_bad" ] && case "$_pre_run/" in "$_run/"*) _bad="사전학습 런 폴더($_pre_run) 가 런 폴더($_run) 안" ;; esac
+  done
+  if [ -n "$_bad" ]; then
+    echo "[ERROR] 체크포인트 폴더 가드: $_bad — 사전학습 체크포인트를 덮어쓸 수 있어 시작하지 않는다(RUN_NAME 을 바꾼다)" >&2; exit 1
+  fi
+  if [ "$DRY_RUN" = 0 ] && [ ! -s "$_pre_ck/latest_checkpointed_iteration.txt" ]; then
+    echo "[ERROR] 사전학습 체크포인트 없음: $_pre_ck" >&2; exit 1
+  fi
+fi
+if [ "$PRESET_NO_RESUME" = 1 ] && [ -s "$CKPT_DIR/latest_checkpointed_iteration.txt" ]; then
+  echo "[ERROR] 프리셋 $PRESET 은 이어 돌리기를 지원하지 않는다(PRESET_NO_RESUME): $CKPT_DIR 에 체크포인트가 있다 — 새 RUN_NAME 으로" >&2; exit 1
+fi
 
 # --submit: 이 파일을 sbatch 로 올린다. 잡 안에서는 같은 인자(--submit·--dry-run 제외)로 srun 경로를 탄다.
 PARTITION=${PARTITION:-gpu-dit-queue}
@@ -175,6 +211,12 @@ case "$OPTIMIZER" in
   adam)  OPT_ARGS=(--optimizer adam --adam-eps 1e-8 --use-distributed-optimizer --overlap-param-gather) ;;
   *) echo "[ERROR] OPTIMIZER=$OPTIMIZER 지원 안 함(muonh|adam)" >&2; exit 1 ;;
 esac
+# PRESET_DIST_OPT=0: 분산 optimizer·param gather/grad reduce overlap 을 뺀다(파라미터 대부분이 얼어 있는 router-only 학습).
+GRAD_REDUCE_ARGS=(--overlap-grad-reduce)
+if [ "$PRESET_DIST_OPT" = 0 ]; then
+  _opt=(); for a in "${OPT_ARGS[@]}"; do case "$a" in --use-distributed-optimizer|--overlap-param-gather) ;; *) _opt+=("$a") ;; esac; done
+  OPT_ARGS=("${_opt[@]}"); GRAD_REDUCE_ARGS=()
+fi
 case "$ROUTER_OPT" in
   muonh) ;;
   adam) [ "${#MOE_ARGS[@]}" -gt 0 ] && OPT_ARGS+=(--moe-router-skip-muon) ;;
@@ -264,11 +306,11 @@ COMMON_TRAIN_ARGS=(
   --tensor-model-parallel-size 1 --pipeline-model-parallel-size 1
   --transformer-impl transformer_engine --bf16
   --micro-batch-size "$MICRO_BATCH" --global-batch-size "$GBS"
-  --train-iters "$TRAIN_ITERS" --lr-warmup-iters "$WARMUP_ITERS" --lr-decay-style cosine
+  --train-iters "$TRAIN_ITERS" --lr-warmup-iters "$WARMUP_ITERS" --lr-decay-style "$LR_DECAY_STYLE"
   --lr "$LR" --min-lr "$MIN_LR"
-  --adam-beta1 0.9 --adam-beta2 0.95 --weight-decay 0.1 --clip-grad 1.0
+  --adam-beta1 0.9 --adam-beta2 "$ADAM_BETA2" --weight-decay "$WEIGHT_DECAY" --clip-grad 1.0
   "${OPT_ARGS[@]}"
-  --overlap-grad-reduce
+  "${GRAD_REDUCE_ARGS[@]}"
   --seed "$SEED"
   --eval-iters 0 --eval-interval 1000
   --log-interval 1 --log-throughput --tensorboard-dir "$TB_DIR"
@@ -287,6 +329,13 @@ else
             --use-checkpoint-opt_param-scheduler)
   if [ -n "$EXIT_INTERVAL" ]; then RUN_ARGS+=(--exit-interval "$EXIT_INTERVAL"); fi
 fi
+# PRESET_PRETRAINED_CKPT: 런 폴더가 비었으면 사전학습 체크포인트에서 finetune 로드(가중치만). smoke 도 같은 가중치에서 시작한다
+#   (smoke 는 --load/--save 가 없으므로 언제나 사전학습 체크포인트를 읽는다 — 무작위 초기화로 돌지 않게).
+if [ -n "$PRESET_PRETRAINED_CKPT" ]; then
+  RUN_ARGS+=(--pretrained-checkpoint "$PRESET_PRETRAINED_CKPT")
+  [ "$SMOKE" != 0 ] && [ "${SMOKE_CKPT:-0}" != 1 ] && RUN_ARGS+=(--ckpt-format torch_dist)
+fi
+[ -n "$PRESET_TRAIN_DATA_SKIP_SAMPLES" ] && RUN_ARGS+=(--train-data-skip-samples "$PRESET_TRAIN_DATA_SKIP_SAMPLES")
 if [ "$REQUIRE_CKPT" = 1 ] && { [ "$SMOKE" = 0 ] || [ "${SMOKE_CKPT:-0}" = 1 ]; } \
    && [ ! -s "$CKPT_DIR/latest_checkpointed_iteration.txt" ]; then
   if [ "$DRY_RUN" = 1 ]; then echo "[WARN] 체크포인트 없음(dry-run 이라 계속): $CKPT_DIR" >&2
@@ -326,11 +375,14 @@ else
 fi
 export CUDA_DEVICE_MAX_CONNECTIONS=$CDMC
 
+SUMMARY_EXTRA=""
+[ -n "$PRESET_PRETRAINED_CKPT" ] && SUMMARY_EXTRA+=$'\n'" init     : finetune from ${PRESET_PRETRAINED_CKPT} (weights only, iteration 0 when ${CKPT_DIR} is empty)"
+[ -n "$PRESET_TRAIN_DATA_SKIP_SAMPLES" ] && SUMMARY_EXTRA+=$'\n'" data skip: first ${PRESET_TRAIN_DATA_SKIP_SAMPLES} samples of the blended train set"
 cat <<EOF
 ================================================================================
  run      : $RUN_NAME (preset $PRESET$([ "$SMOKE" != 0 ] && echo ", smoke $SMOKE step" || true))  mode $([ "$LOCAL" = 1 ] && echo local || echo srun)
  scale    : ${NNODES} node x ${GPUS_PER_NODE} GPU = DP ${WORLD}, micro ${MICRO_BATCH}, grad-acc ${GRAD_ACC}, global ${GBS} x ${SEQ}
- schedule : ${TRAIN_ITERS} iters, warmup ${WARMUP_ITERS}, cosine ${LR} -> ${MIN_LR}, optimizer ${OPTIMIZER} (router ${ROUTER_OPT}), arch ${ARCH_HOOK_ARGS[*]:-off}
+ schedule : ${TRAIN_ITERS} iters, warmup ${WARMUP_ITERS}, ${LR_DECAY_STYLE} ${LR} -> ${MIN_LR}, optimizer ${OPTIMIZER} (router ${ROUTER_OPT}), arch ${ARCH_HOOK_ARGS[*]:-off}${SUMMARY_EXTRA}
  data     : ${SIM_DATA_LIST}
  alloc    : PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-<unset>}
  speed    : ${SPEED} (CUDA_DEVICE_MAX_CONNECTIONS=${CDMC}${SPEED_ENV[*]:+ ${SPEED_ENV[*]}})
