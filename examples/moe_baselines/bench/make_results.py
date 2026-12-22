@@ -22,7 +22,7 @@ COLS = [
      'exact_match,flexible-extract', 0.0),
     ('PIQA (0s, acc_norm)', 'piqa_0shot', 'piqa', 'acc_norm,none', 'acc,none', 50.0),
     ('LAMBADA (0s, acc)', 'lambada_openai_0shot', 'lambada_openai', 'acc,none', 'perplexity,none', 0.0),
-    ('SciQ (0s, acc_norm)', 'sciq_0shot', 'sciq', 'acc_norm,none', 'acc,none', 25.0),
+    ('SciQ (0s, acc)', 'sciq_0shot', 'sciq', 'acc,none', 'acc_norm,none', 25.0),
     ('WebQS (1s, EM)', 'webqs_1shot', 'webqs', 'exact_match,none', None, 0.0),
 ]
 
