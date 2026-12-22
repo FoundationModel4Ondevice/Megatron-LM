@@ -13,7 +13,8 @@ Trace (npz written by route_trace.save_trace):
   pred     uint8 [W, L, T, K]  optional, LES lookahead prediction for MoE layer l at token t (made from
                                the previous layer's MoE input), top-K by biased score; 255 = none
   top1_g   uint8 [W, L, T]     optional, argmax of the normalised gate distribution g (StickyMoE SR)
-  tokens   int32 [W, T]        input token ids (BOS = 128000 marks a document start)
+  top1_b   uint8 [W, L, T]     optional, argmax of the biased selection score (the actual top-1)
+  tokens  int32 [W, T]        input token ids (BOS = 128000 marks a document start)
   meta     json string         num_experts, topk, unit/total/routed params, ...
 
 Conventions (one rule for every method):
@@ -573,7 +574,8 @@ def simulate(trace: dict, grid: Sequence[int] = (4, 8, 16, 32), les_k: Sequence[
                       eor_per_layer=[float(1 - v / k) for v in nfe.sum(0) / max(pairs.sum(), 1)])
     # StickyMoE metrics: top-1 SR and LRU C=2 top-1 CHR
     sticky = {}
-    for name, top1 in (('sel_slot0', sel[..., 0]), ('g_argmax', trace.get('top1_g'))):
+    for name, top1 in (('sel_slot0', sel[..., 0]), ('g_argmax', trace.get('top1_g')),
+                       ('biased_argmax', trace.get('top1_b'))):
         if top1 is None:
             continue
         sw = np.zeros((W, L), np.int64)
@@ -688,7 +690,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     tr = load_trace(a.trace)
     if a.windows:
-        for key in ('sel', 'pred', 'top1_g', 'tokens'):
+        for key in ('sel', 'pred', 'top1_g', 'top1_b', 'tokens'):
             if key in tr:
                 tr[key] = tr[key][: a.windows]
     expected = None

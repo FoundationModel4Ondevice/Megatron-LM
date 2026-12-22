@@ -1,0 +1,368 @@
+"""CPU tests: routing-trace recorder (examples/moe_baselines/bench/route_trace.py).
+
+Pure tensor functions, and the RouteRecorder hooks on a toy model whose routers are real ``TopKRouter``
+objects (constructed without process groups; ``Router.gating`` patched to a CPU linear because the real
+one moves the weight to CUDA). The real-router / real-checkpoint path is the GPU check in
+research/eval/MEASUREMENT.md.
+
+Needs torch + megatron importable (Python >= 3.11), no GPU:
+  CUDA_VISIBLE_DEVICES= PYTHONPATH=$PWD python -m pytest examples/moe_baselines/tests/test_route_trace.py -q
+(container: research/runs/tools/ctest.sh with the working directory/PYTHONPATH of this worktree).
+"""
+import os
+import sys
+import types
+
+import numpy as np
+import pytest
+import torch
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, '..', 'bench'))
+import route_trace as rt  # noqa: E402
+
+NONE = rt.NONE
+
+
+# ---------------------------------------------------------------------------------------------
+# pure functions
+# ---------------------------------------------------------------------------------------------
+def test_selected_experts_bool_map_and_shared_only_rows():
+    E, k = 8, 2
+    probs = torch.zeros(4, E)
+    rmap = torch.zeros(4, E, dtype=torch.bool)
+    probs[0, 3], probs[0, 5] = 0.3, 0.7
+    rmap[0, [3, 5]] = True
+    probs[1, 1], probs[1, 0] = 0.6, 0.4
+    rmap[1, [0, 1]] = True
+    rmap[2, [6, 7]] = True  # shared-only row: fake round-robin map with zero probs
+    out = rt.selected_experts(probs, rmap, k)
+    assert out.dtype == torch.uint8
+    assert out[0].tolist() == [5, 3]  # by gate weight
+    assert out[1].tolist() == [1, 0]
+    assert out[2].tolist() == [NONE, NONE] and out[3].tolist() == [NONE, NONE]
+    bad = probs.clone()
+    bad[0, 3] = 0.0  # one of two selected experts has zero weight
+    with pytest.raises(RuntimeError, match='expected 0 or 2'):
+        rt.selected_experts(bad, rmap, k)
+
+
+def test_selected_experts_compact_indices():
+    idx = torch.tensor([[4, 1], [2, 7], [0, 1]])
+    probs = torch.tensor([[0.2, 0.8], [0.5, 0.5], [0.0, 0.0]])
+    out = rt.selected_experts(probs, idx, 2)
+    assert out[0].tolist() == [1, 4]
+    assert sorted(out[1].tolist()) == [2, 7]
+    assert out[2].tolist() == [NONE, NONE]
+
+
+def test_selection_scores_topk_and_normalized():
+    g = torch.Generator().manual_seed(0)
+    logits = torch.randn(50, 16, generator=g)
+    bias = torch.randn(16, generator=g) * 0.1
+    ref = (torch.sigmoid(logits) + bias).topk(4, -1).indices
+    assert torch.equal(rt.topk_select(logits, 'sigmoid', bias, 4), ref)
+    refl = (logits + bias).topk(4, -1).indices
+    assert torch.equal(rt.topk_select(logits, 'sigmoid', bias, 4, 'logit'), refl)
+    gs = rt.normalized_scores(logits, 'sigmoid')
+    torch.testing.assert_close(gs.sum(-1), torch.ones(50))
+    torch.testing.assert_close(gs, torch.sigmoid(logits) / torch.sigmoid(logits).sum(-1, keepdim=True))
+    s, pairs, sw, a = rt.consistency_stats(gs)
+    assert pairs == 49
+    assert s == pytest.approx(float(((gs[1:] - gs[:-1]) ** 2).sum()), rel=1e-6)
+    assert sw == int((gs.argmax(-1)[1:] != gs.argmax(-1)[:-1]).sum())
+    const = torch.full((10, 4), 0.25)
+    assert rt.consistency_stats(const)[:3] == (0.0, 9, 0)
+
+
+def test_same_set_check():
+    T, C, k = 64, 16, 2
+    anchor = (torch.arange(T) // C) * C - 1  # chunk_anchor_positions(T, C, lead=0)
+    sel = torch.full((T, k), NONE, dtype=torch.uint8)
+    for c in range(1, T // C):
+        sel[c * C:(c + 1) * C] = torch.tensor([c, c + 10], dtype=torch.uint8)
+    sel[C + 3] = torch.tensor([c + 10 for c in [1]] + [1], dtype=torch.uint8)  # same set, other order
+    rt.same_set_check(sel, anchor, 'ok')
+    bad = sel.clone()
+    bad[2 * C + 5, 0] = 33
+    with pytest.raises(AssertionError, match='differs'):
+        rt.same_set_check(bad, anchor, 'bad')
+    bad = sel.clone()
+    bad[0] = torch.tensor([1, 2], dtype=torch.uint8)  # shared-only chunk with experts
+    with pytest.raises(AssertionError, match='shared-only'):
+        rt.same_set_check(bad, anchor, 'bad')
+
+
+def test_same_set_check_marker_route_prev():
+    """Marker route-prev anchors (chunk_router.marker_route_prev_anchors): marker m+1 must use the set of
+    chunk m (both route from marker m); marker 0 none."""
+    cr = pytest.importorskip('megatron.core.transformer.moe.chunk_router')
+    C, M = 4, 3
+    R = C * M
+    is_marker = torch.zeros(1, R + M, dtype=torch.bool)
+    is_marker[0, R:] = True  # stored last
+    before = torch.arange(M) * C
+    anchors = cr.marker_route_prev_anchors(is_marker, before, R)[:, 0]
+    sets = {R + m: torch.tensor([m, m + 20], dtype=torch.uint8) for m in range(M)}  # set routed from marker m
+    sel = torch.stack([sets[int(a)] if a >= 0 else torch.tensor([NONE, NONE], dtype=torch.uint8)
+                       for a in anchors])
+    rt.same_set_check(sel, anchors, 'markers')
+    assert sel[R].tolist() == [NONE, NONE]  # marker 0
+    assert torch.equal(sel[R + 1], sel[0]) and torch.equal(sel[R + 2], sel[C])  # marker m+1 == chunk m
+
+
+def test_rms_norm_and_windows():
+    g = torch.Generator().manual_seed(1)
+    x = torch.randn(5, 1, 32, generator=g).to(torch.bfloat16)
+    w = torch.randn(32, generator=g)
+    y = rt.rms_norm(x, w, 1e-5)
+    xf = x.float()
+    ref = xf / torch.sqrt((xf * xf).mean(-1, keepdim=True) + 1e-5) * w
+    torch.testing.assert_close(y.float(), ref.to(torch.bfloat16).float())
+    torch.testing.assert_close(rt.rms_norm(x, w - 1, 1e-5, zero_centered=True).float(), y.float())
+    assert rt.window_rows(1205, 128)[0] == 0 and rt.window_rows(1205, 128)[-1] == 1204
+    assert len(rt.window_rows(1205, 128)) == 128
+    assert rt.window_rows(10, 0) == list(range(10)) == rt.window_rows(10, 50)
+
+
+# ---------------------------------------------------------------------------------------------
+# recorder on a toy model with real TopKRouter objects
+# ---------------------------------------------------------------------------------------------
+H, E, K, S = 16, 8, 2, 40
+
+
+class IdentityOp(torch.nn.Module):  # name matches megatron's IdentityOp
+    def forward(self, x):
+        return x
+
+
+class FakeRMSNorm(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.rand(H) + 0.5)
+        self.eps = 1e-5
+
+    def forward(self, x):
+        return rt.rms_norm(x, self.weight, self.eps)
+
+
+class FakeLayerNormLinear(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.layer_norm_weight = torch.nn.Parameter(torch.rand(H) + 0.5)
+        self.weight = torch.nn.Parameter(torch.randn(H, H))  # the linear weight (must not be used as norm)
+        self.eps = 1e-5
+        self.normalization = 'RMSNorm'
+
+
+class DenseMLP(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear_fc1 = FakeLayerNormLinear()
+
+    def forward(self, h):
+        return torch.zeros_like(h)
+
+
+def make_router(topkrouter_cls, cls_name=None, chunk=None):
+    from megatron.core.transformer.moe.router import TopKRouter
+
+    cls = topkrouter_cls if cls_name is None else type(cls_name, (TopKRouter,), {})
+    r = cls.__new__(cls)
+    torch.nn.Module.__init__(r)
+    r.weight = torch.nn.Parameter(torch.randn(E, H) * 0.5)
+    r.bias = None
+    r.config = types.SimpleNamespace(moe_router_topk=K, num_moe_experts=E, moe_router_dtype='fp32',
+                                     layernorm_epsilon=1e-5, moe_stepped_segment_size=4)
+    r.register_buffer('expert_bias', torch.randn(E) * 0.05)
+    r.score_function = 'sigmoid'
+    r.qb_bias_space = 'score'
+    r.topk = K
+    if chunk is not None:
+        r.external_anchors, r.chunk_size, r.chunk_lead = False, chunk, 0
+
+    def forward(self, input, padding_mask=None, input_ids=None, packed_seq_params=None):
+        logits = torch.nn.functional.linear(input.float(), self.weight.float()).reshape(-1, E)
+        if chunk is not None:  # route every chunk from its anchor; chunk 0 shared-only
+            anchor = (torch.arange(logits.shape[0]) // chunk) * chunk - 1
+            logits = logits[anchor.clamp(min=0)]
+        idx = rt.topk_select(logits, 'sigmoid', self.expert_bias, K)
+        rmap = torch.zeros(logits.shape, dtype=torch.bool).scatter_(1, idx, True)
+        g = torch.sigmoid(logits) * rmap
+        probs = g / g.sum(-1, keepdim=True)
+        if chunk is not None:
+            so = (anchor < 0)[:, None]
+            probs = probs.masked_fill(so, 0.0)
+            rr = torch.zeros_like(rmap)
+            rr[:, :K] = True  # fake map for shared-only rows
+            rmap = torch.where(so, rr, rmap)
+        return probs, rmap
+
+    r.forward = types.MethodType(forward, r)
+    return r
+
+
+class MoEMLP(torch.nn.Module):
+    def __init__(self, router):
+        super().__init__()
+        self.router = router
+
+    def forward(self, x):
+        self.router(x, None)
+        return torch.zeros_like(x)
+
+
+class Layer(torch.nn.Module):
+    def __init__(self, mlp, norm):
+        super().__init__()
+        self.pre_mlp_layernorm = norm
+        self.mlp = mlp
+
+    def forward(self, h):
+        return h + 0.1 * torch.tanh(h) + self.mlp(self.pre_mlp_layernorm(h))
+
+
+class Decoder(torch.nn.Module):
+    def __init__(self, layers):
+        super().__init__()
+        self.layers = torch.nn.ModuleList(layers)
+
+    def forward(self, h):
+        for l in self.layers:
+            h = l(h)
+        return h
+
+
+class Toy(torch.nn.Module):
+    def __init__(self, layers):
+        super().__init__()
+        self.decoder = Decoder(layers)
+
+    def forward(self, h):
+        return self.decoder(h)
+
+
+@pytest.fixture
+def cpu_gating(monkeypatch):
+    router_mod = pytest.importorskip('megatron.core.transformer.moe.router')
+
+    def gating(self, input):
+        return torch.nn.functional.linear(input.float(), self.weight.float())
+
+    monkeypatch.setattr(router_mod.Router, 'gating', gating)
+    return router_mod.TopKRouter
+
+
+def _inputs_per_layer(model, h):
+    """Real hidden at the MLP input of every layer (for the reference predictions)."""
+    acts = {}
+    hs = []
+    for i, l in enumerate(model.decoder.layers):
+        hs.append(h)
+        acts[i] = l.pre_mlp_layernorm(h)
+        h = l(h)
+    return hs, acts
+
+
+def test_recorder_token_model_les_stats_and_selfcheck(cpu_gating):
+    TopKRouter = cpu_gating
+    torch.manual_seed(0)
+    routers = [make_router(TopKRouter) for _ in range(3)]
+    model = Toy([Layer(DenseMLP(), IdentityOp())] + [Layer(MoEMLP(r), FakeRMSNorm()) for r in routers])
+    rec = rt.RouteRecorder(model, les_k=3).attach()
+    assert rec.L == 3 and rec.layer_numbers == [1, 2, 3] and rec.les_k == 3
+    h = torch.randn(S, 1, H)
+    rec.arm()
+    model(h)
+    out = rec.finish(None)
+    hs, acts = _inputs_per_layer(model, h)
+    for i, r in enumerate(routers):
+        x = acts[i + 1]
+        lg = torch.nn.functional.linear(x.float(), r.weight).reshape(-1, E)
+        ref = rt.topk_select(lg, 'sigmoid', r.expert_bias, K)
+        assert (np.sort(out['sel'][i], 1) == np.sort(ref.numpy(), 1)).all()
+        # LES: layer i predicted from the previous layer's MoE input (layer 0: dense input, manual norm)
+        if i == 0:
+            fc1 = model.decoder.layers[0].mlp.linear_fc1
+            xp = rt.rms_norm(hs[0], fc1.layer_norm_weight, 1e-5)
+        else:
+            xp = acts[i]
+        lp = torch.nn.functional.linear(xp.float(), r.weight).reshape(-1, E)
+        assert (out['pred'][i] == rt.topk_select(lp, 'sigmoid', r.expert_bias, 3).numpy()).all()
+        g = rt.normalized_scores(lg, 'sigmoid')
+        s, pairs, sw, a = rt.consistency_stats(g)
+        assert out['lcons_sum'][i] == pytest.approx(s, rel=1e-6) and out['switch_g'][i] == sw
+        assert (out['top1_g'][i] == a.numpy()).all()
+        assert (out['top1_b'][i] == ref[:, 0].numpy()).all()
+    assert out['pairs'] == S - 1
+    assert min(out['selfcheck']) == 1.0
+    assert all(nc is not None and nc[1] == 1.0 for nc in out['normcheck'])
+    # unarmed forwards are not recorded; a second router call in one armed forward is an error
+    model(h)
+    rec.arm()
+    model(h)
+    with pytest.raises(RuntimeError, match='twice'):
+        routers[0](acts[1], None)
+    rec.disarm()
+    # marker-style real-row mapping: finish picks the given storage rows in order
+    rec.arm()
+    model(h)
+    real = torch.arange(S - 1, -1, -2)
+    out2 = rec.finish(real)
+    assert (out2['sel'][:, :] == out['sel'][:, real.numpy()]).all()
+    rec.detach()
+    assert not any(r._forward_hooks for r in routers)
+
+
+def test_recorder_chunk_router_layout_check(cpu_gating):
+    TopKRouter = cpu_gating
+    torch.manual_seed(1)
+    routers = [make_router(TopKRouter, 'ChunkTopKRouter', chunk=8) for _ in range(2)]
+    model = Toy([Layer(DenseMLP(), IdentityOp())] + [Layer(MoEMLP(r), FakeRMSNorm()) for r in routers])
+    rec = rt.RouteRecorder(model, les_k=4).attach()
+    assert rec.les_k == 0 and 'disabled' in rec.les_note  # LES only for token routers
+    rec.arm()
+    model(torch.randn(S, 1, H))
+    out = rec.finish(None)
+    assert out['layout_checked'] == 2
+    assert (out['sel'][:, :8] == NONE).all() and (out['sel'][:, 8:] != NONE).all()
+    assert 'lcons_sum' not in out and 'pred' not in out
+    # a router that breaks chunk constancy is caught
+    orig = routers[1].forward
+
+    def broken(self, input, *a, **kw):
+        probs, rmap = orig(input, *a, **kw)
+        rmap, probs = rmap.clone(), probs.clone()
+        row = 9
+        e_old = int(rmap[row].nonzero()[0])
+        e_new = int((~rmap[row]).nonzero()[0])
+        rmap[row, e_old], rmap[row, e_new] = False, True
+        probs[row, e_new], probs[row, e_old] = probs[row, e_old], 0.0
+        return probs, rmap
+
+    routers[1].forward = types.MethodType(broken, routers[1])
+    rec.arm()
+    with pytest.raises(AssertionError, match='differs'):
+        model(torch.randn(S, 1, H))
+    rec.detach()
+
+
+def test_save_trace_roundtrip(tmp_path):
+    cs = pytest.importorskip('cache_sim')
+    W, L, T, k = 2, 3, 64, 2
+    rng = np.random.default_rng(0)
+    wins = []
+    for w in range(W):
+        sel = np.stack([np.sort(np.stack([rng.choice(8, k, replace=False) for _ in range(T)]), 1)
+                        for _ in range(L)]).astype(np.uint8)
+        wins.append(dict(sel=sel, top1_g=sel[..., 0], top1_b=sel[..., 0], tokens=np.full(T, 5, np.int32),
+                         nll=np.ones(T, np.float32), loss_mask=np.ones(T, bool), start=np.int64(w * T),
+                         lcons_sum=np.ones(L), switch_g=np.ones(L, np.int64), pairs=np.int64(T - 1)))
+    meta = dict(num_moe_layers=L, num_experts=8, topk=k, unit_params=cs.UNIT_768,
+                total_params=100 + L * 8 * cs.UNIT_768, routed_params=L * 8 * cs.UNIT_768)
+    p = str(tmp_path / 'x.npz')
+    rt.save_trace(p, wins, meta)
+    tr = cs.load_trace(p)
+    assert tr['sel'].shape == (W, L, T, k) and tr['meta']['topk'] == k and 'pred' not in tr
+    res = cs.simulate(tr, grid=(2, 4), les_k=())
+    assert res['grid'][0]['lru']['peak_resident_params'] == 100 + L * k * cs.UNIT_768

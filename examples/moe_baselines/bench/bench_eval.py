@@ -11,6 +11,10 @@ in ``--bench-modes`` (comma list):
            continuation (True) and a perturbed one (False); generate vs loglikelihood agreement.
   lmeval   lm-evaluation-harness tasks (--bench-tasks "task:shots,..."), scored by scorer.py
            through pretrain_gpt.forward_step.
+  routetrace  routing trace for the swap / DRAM-residency measurement (route_trace.py, cache_sim.py,
+           research/eval/MEASUREMENT.md): --bench-trace-windows evenly spaced rows of the PG19 stream
+           (the pg19 mode's row grid) are traced; with --bench-trace-full-nll 1 every row is scored and
+           the stream loss is compared with <bench-out>/pg19.json. One GPU, EP 1, no CUDA graphs.
 
 Results go to --bench-out (rank 0 writes).
 """
@@ -52,6 +56,19 @@ def add_bench_args(parser):
     g.add_argument('--bench-gen-rows', type=int, default=64)
     g.add_argument('--bench-pg19-manifest', type=str, default=None)
     g.add_argument('--bench-tag', type=str, default='')
+    g.add_argument('--bench-trace-manifest', type=str, default=None,
+                   help='routetrace stream (default: --bench-pg19-manifest)')
+    g.add_argument('--bench-trace-subset', type=str, default=None,
+                   help='manifest subset to trace (default: the only one)')
+    g.add_argument('--bench-trace-windows', type=int, default=128,
+                   help='evenly spaced rows to trace (<= 0: all rows)')
+    g.add_argument('--bench-trace-full-nll', type=int, default=1,
+                   help='1: score every row of the stream (NLL check against --bench-trace-ref)')
+    g.add_argument('--bench-trace-ref', type=str, default=None,
+                   help='stream-scorer json to compare the loss with (default <bench-out>/pg19.json)')
+    g.add_argument('--bench-trace-tol', type=float, default=1e-4)
+    g.add_argument('--bench-les-k', type=int, default=8,
+                   help='LES lookahead prediction width recorded (token routers only; 0 = off)')
     return parser
 
 
@@ -174,6 +191,156 @@ def selftest(args, scorer, lm):
     return res
 
 
+def _git_commit():
+    import subprocess
+
+    try:
+        c = subprocess.run(['git', '-C', REPO, 'rev-parse', '--short', 'HEAD'], capture_output=True,
+                           text=True, check=True).stdout.strip()
+        dirty = subprocess.run(['git', '-C', REPO, 'diff', '--quiet']).returncode != 0
+        return c + ('-dirty' if dirty else '')
+    except Exception:  # noqa: BLE001
+        return 'unknown'
+
+
+def run_routetrace(args, model, scorer, iteration):
+    """Trace the routed experts of evenly spaced stream rows (route_trace.py) and score the stream.
+
+    Writes <bench-out>/routing/<name>.npz (cache_sim.py input) and <bench-out>/routetrace_<name>.json
+    (NLL check, StickyMoE calibration statistics, recorder self-checks). Exits non-zero after writing
+    if a check fails."""
+    import numpy as np
+
+    import megatron.training.paloma_eval as pe
+    from route_trace import RouteRecorder, model_param_counts, save_trace, window_rows
+
+    if dist.get_world_size() != 1 or args.expert_model_parallel_size != 1:
+        raise SystemExit('[routetrace] runs on one GPU at EP 1 (NPROC=1 EP=1)')
+    if (getattr(args, 'cuda_graph_impl', None) or 'none') != 'none':
+        raise SystemExit('[routetrace] CUDA graphs skip the router hooks: run with --cuda-graph-impl none')
+    manifest = args.bench_trace_manifest or args.bench_pg19_manifest
+    if not manifest:
+        raise SystemExit('[routetrace] needs --bench-trace-manifest or --bench-pg19-manifest')
+    entries = pe.load_manifest(manifest, args.bench_trace_subset)
+    if len(entries) != 1:
+        raise SystemExit(f'[routetrace] {manifest}: pick one subset (--bench-trace-subset), have '
+                         f'{[e["name"] for e in entries]}')
+    e = entries[0]
+    name = args.bench_tag or e['name']
+    S = args.seq_length
+    rows = pe.plan_rows(e['tokens'], S)
+    chosen = window_rows(len(rows), args.bench_trace_windows)
+    chosen_set = set(chosen)
+    run_rows = range(len(rows)) if args.bench_trace_full_nll else chosen
+    inner = model[0]
+    rec = RouteRecorder(inner, les_k=args.bench_les_k).attach()
+    counts = model_param_counts(inner, get_model_config(inner))
+    print_rank_0(f'[routetrace] {name}: {len(rows)} rows of {S}, tracing {len(chosen)}, scoring '
+                 f'{len(run_rows)}; {rec.L} MoE layers {sorted(set(rec.kinds))}, k={rec.k}, '
+                 f'LES K={rec.les_k} {rec.les_note or ""}; params {counts}')
+    wins = []
+    nll_sum, scored = 0.0, 0
+    t0 = time.time()
+    for n, r in enumerate(run_rows):
+        batch = pe.make_batch(e['stream'], [rows[r]], S, e['eod'])
+        traced = r in chosen_set
+        if traced:
+            rec.arm()
+        nll, _ = scorer.forward(batch['tokens'], batch['labels'], batch['loss_mask'])
+        m = batch['loss_mask'][0].to(device=nll.device, dtype=torch.float64)
+        nll_sum += float((nll[0].double() * m).sum())
+        scored += int(m.sum())
+        if traced:
+            real = None
+            if scorer.marker_interval:
+                from megatron.core.transformer.marker_attention import get_marker_layout
+
+                real = (~get_marker_layout().is_marker[0]).nonzero().squeeze(1)
+            w = rec.finish(real)
+            if rec.L and w['sel'].shape[1] != S:
+                raise RuntimeError(f"trace has {w['sel'].shape[1]} real rows, expected {S}")
+            w.update(start=np.int64(rows[r][0]), tokens=batch['tokens'][0].numpy().astype(np.int32),
+                     nll=nll[0].float().cpu().numpy(), loss_mask=batch['loss_mask'][0].numpy() > 0)
+            wins.append(w)
+        if (n + 1) % 100 == 0:
+            print_rank_0(f'[routetrace] {n + 1}/{len(run_rows)} rows, {time.time() - t0:.0f}s')
+    rec.detach()
+    seconds = time.time() - t0
+
+    # --- summary ---------------------------------------------------------------------------------
+    summ = dict(name=name, manifest=manifest, iteration=iteration, load=args.load, commit=_git_commit(),
+                seq_length=S, rows=len(rows), traced_rows=chosen, scored_rows=len(run_rows),
+                num_moe_layers=rec.L, router_kinds=sorted(set(rec.kinds)), layer_numbers=getattr(rec, 'layer_numbers', []),
+                topk=rec.k, num_experts=rec.E, les_k=rec.les_k, les_note=rec.les_note, seconds=seconds, **counts)
+    loss = nll_sum / scored
+    tr_nll = np.concatenate([w['nll'][w['loss_mask']] for w in wins]).astype(np.float64)
+    summ['traced_windows_loss'] = float(tr_nll.mean())
+    check = dict(stream_loss=loss, scored_targets=scored)
+    failures = []
+    if args.bench_trace_full_nll:
+        check['manifest_scored_targets'] = e['scored_targets']
+        if scored != e['scored_targets']:
+            failures.append(f"scored {scored} targets, manifest {e['scored_targets']}")
+        ref_path = args.bench_trace_ref or os.path.join(args.bench_out, f"{e['name']}.json")
+        if os.path.exists(ref_path):
+            with open(ref_path) as f:
+                ref = json.load(f)
+            key = f"paloma/{e['name']}/loss"
+            if key in ref:
+                check.update(ref=ref_path, ref_loss=ref[key], abs_diff=abs(loss - ref[key]))
+                if check['abs_diff'] > args.bench_trace_tol:
+                    failures.append(f"stream loss {loss:.6f} != {ref_path} {ref[key]:.6f}")
+        else:
+            check['ref'] = f'{ref_path} not found (no comparison)'
+    summ['nll_check'] = check
+    if rec.L:
+        summ['layout_checked_routers_per_window'] = sorted({w['layout_checked'] for w in wins})
+        if wins and 'selfcheck' in wins[0]:
+            sc = np.array([w['selfcheck'] for w in wins])  # [W, L]
+            summ['selection_selfcheck_min_per_layer'] = sc.min(0).tolist()
+            if sc.min() < 0.999:
+                failures.append(f'recomputed selection disagrees with the router (min agreement {sc.min():.5f})')
+            nc = [[x for x in w['normcheck'] if x is not None] for w in wins]
+            if nc and nc[0]:
+                arr = np.array(nc)  # [W, L', 2]
+                summ['rmsnorm_check'] = dict(max_abs_diff=float(arr[..., 0].max()),
+                                             min_topk_agreement=float(arr[..., 1].min()))
+                if arr[..., 1].min() < 0.99:
+                    failures.append(f'manual RMSNorm top-k agreement {arr[..., 1].min():.4f} < 0.99')
+        if wins and 'lcons_sum' in wins[0]:
+            lc = np.stack([w['lcons_sum'] for w in wins]).sum(0)
+            pairs = float(sum(int(w['pairs']) for w in wins))
+            sw = np.stack([w['switch_g'] for w in wins]).sum(0)
+            per_layer = lc / pairs
+            mean_l = float(per_layer.mean())
+            ce = summ['traced_windows_loss']
+            summ['sticky_calibration'] = dict(
+                g='normalised ' + str(getattr(rec.routers[0], 'score_function', '?')),
+                l_cons_per_layer=per_layer.tolist(), l_cons_layer_mean=mean_l,
+                sr_g_per_layer=(sw / pairs).tolist(), sr_g_mean=float((sw / pairs).mean()), ce=ce,
+                note='sticky loss = lambda * mean_l L_cons (coefficient lambda / num_moe_layers per layer)',
+                lambda_for_fraction_of_ce={str(fr): (fr * ce / mean_l if mean_l > 0 else None)
+                                           for fr in (0.001, 0.01, 0.1)})
+    summ['failures'] = failures
+    meta = dict(num_moe_layers=rec.L, num_experts=rec.E, topk=rec.k, les_k=rec.les_k,
+                router_kinds=summ['router_kinds'], layer_numbers=summ['layer_numbers'], seq_length=S,
+                chunk_marker_interval=getattr(args, 'chunk_marker_interval', 0) or 0,
+                moe_chunk_size=getattr(args, 'moe_chunk_size', None),
+                moe_stepped_segment_size=getattr(args, 'moe_stepped_segment_size', None)
+                if getattr(args, 'moe_stepped', False) else None,
+                iteration=iteration, load=args.load, manifest=manifest, subset=e['name'],
+                rows=len(rows), traced_rows=chosen, commit=summ['commit'], **counts)
+    os.makedirs(os.path.join(args.bench_out, 'routing'), exist_ok=True)
+    path = os.path.join(args.bench_out, 'routing', f'{name}.npz')
+    save_trace(path, wins, meta)
+    summ['trace'] = path
+    write_json(os.path.join(args.bench_out, f'routetrace_{name}.json'), summ)
+    print_rank_0(f'[routetrace] {json.dumps({k: summ[k] for k in ("nll_check", "failures", "traced_windows_loss")})}')
+    if failures:
+        raise SystemExit(f'[routetrace] checks failed: {failures}')
+    return summ
+
+
 def _patch_multi_target_fewshot():
     """lm-eval 0.4.13 bug: a few-shot example whose target is a list of choice *indices*
     (webqs: every accepted answer) reaches build_qa_turn as ``a=[0, ...]`` and ``a[0]`` is an int,
@@ -260,13 +427,15 @@ def main():
     write_json(os.path.join(args.bench_out, 'load_info.json'), info)
     modes = args.bench_modes.split(',')
     scorer = lm = None
-    if {'selftest', 'lmeval', 'probe'} & set(modes):
-        from megatron_lm import MegatronLM
+    if {'selftest', 'lmeval', 'probe', 'routetrace'} & set(modes):
         from scorer import Scorer
 
         vocab = get_attr_wrapped_model(model[0], 'vocab_size')
         scorer = Scorer(model, forward_step, fb, pgc, args, vocab_size=min(vocab, 128256),
                         max_tokens=args.bench_max_tokens, max_len=args.seq_length)
+    if {'selftest', 'lmeval', 'probe'} & set(modes):
+        from megatron_lm import MegatronLM
+
         lm = MegatronLM(scorer, args.tokenizer_model, gen_rows=args.bench_gen_rows)
     for mode in modes:
         if mode == 'paloma':
@@ -279,6 +448,8 @@ def main():
             selftest(args, scorer, lm)
         elif mode == 'lmeval':
             run_lmeval(args, scorer, lm)
+        elif mode == 'routetrace':
+            run_routetrace(args, model, scorer, iteration)
         else:
             raise SystemExit(f'unknown mode {mode}')
     dist.barrier()
