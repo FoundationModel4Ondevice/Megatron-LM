@@ -11,7 +11,7 @@
 #   --local   : srun 없이 지금 셸(컨테이너 안)에서 torchrun 1노드로 띄운다. GPU 개발 잡 smoke 용:
 #                 GPUS=8 research/runs/tools/gtest.sh env SIM_DATA_LIST=<리허설 sim.tsv> bash examples/moe_baselines/launch.sh token --smoke 50 --local
 #   --submit  : 로그인 노드에서 본 런 제출. 자기 자신을 sbatch 로 PARTITION 에 NNODES 노드로 올린다(아래 srun 경로로 실행됨).
-#                 PARTITION=gpu-dit-queue(기본; --exclude=gpu-dit-queue-st-p5-node-2 자동). gpu-aisystem-queue 에는 제출하지 않는다
+#                 PARTITION=gpu-dit-queue(기본; --exclude=gpu-dit-queue-st-p5-node-2 자동). gpu-aisystem-queue 는 우선권이 없어 PREEMPT_GUARD 와 함께만 쓴다
 #                 예) bash examples/moe_baselines/launch.sh token --submit
 #   --dry-run : 계산값과 최종 명령만 출력(--submit 과 함께 주면 sbatch 명령).
 #
@@ -349,6 +349,20 @@ fi
 # 5. 띄우고 파라미터 수 검사
 # ---------------------------------------------------------------------------------------------
 mkdir -p "$RUN_DIR/logs" "$TB_DIR"
+# 우선권 없는 파티션 양보(PREEMPT_GUARD=<runs/tools/job_guard.sh>): 남의 잡이 노드를 기다리면 이 잡이 스스로 취소한다(12-22 사용자,
+#   gpu-aisystem-queue). 학습 전에 자기 시험(squeue·sacct·scancel 이 배치 노드에서 되는지)을 통과해야 시작하고, 실패하면 학습하지 않는다.
+#   감시는 데이터 복사·이미지 준비 동안에도 돈다. 루프는 자기 프로세스 그룹(setsid)이라 끝날 때 그룹째 정리한다.
+GUARD_PID=""
+if [ -n "${PREEMPT_GUARD:-}" ] && [ "$LOCAL" = 0 ]; then
+  if ! bash "$PREEMPT_GUARD" "$RUN_DIR" --selftest; then
+    echo "[ERROR] PREEMPT_GUARD 자기 시험 실패($RUN_DIR/logs/guard.log) — 감시 없이 학습하지 않는다" | tee -a "$LOG"; exit 1
+  fi
+  setsid bash "$PREEMPT_GUARD" "$RUN_DIR" &
+  GUARD_PID=$!
+  echo "[guard] 양보 감시 시작 pid $GUARD_PID ($PREEMPT_GUARD)" | tee -a "$LOG"
+fi
+stop_guard() { [ -n "$GUARD_PID" ] && { kill -TERM -- "-$GUARD_PID" 2>/dev/null || kill "$GUARD_PID" 2>/dev/null || true; }; return 0; }
+trap stop_guard EXIT   # 마지막 이관까지 감시를 유지하고(그 사이 양보하면 다음 잡이 이어 올린다) 스크립트가 끝날 때 정리
 if [ "$LOCAL" = 0 ] && [ "${SKIP_ENSURE_SQSH:-0}" != 1 ]; then
   # 노드마다 한 번, 컨테이너 밖에서: 로컬 NVMe 에 이미지가 없으면 받아 둔다(fwe-simbatch post.sbatch 와 같은 방식).
   # shellcheck disable=SC2086
@@ -415,7 +429,7 @@ stop_training() {
   for _ in $(seq 60); do kill -0 "$TRAIN_PID" 2>/dev/null || return 0; sleep 1; done
   kill -KILL "$TRAIN_PID" 2>/dev/null || true
 }
-trap 'stop_offload; stop_training; exit 130' INT TERM
+trap 'stop_guard; stop_offload; stop_training; exit 130' INT TERM
 
 set +e
 python3 "$HERE/tools/check_params.py" --preset "$PARAM_KEY" --log "$LOG" --wait "$PARAM_WAIT" --pid "$TRAIN_PID" \
