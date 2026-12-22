@@ -199,6 +199,19 @@ def _patch_multi_target_fewshot():
     setattr(cls, 'build_qa_turn', patched)
 
 
+def probe(args, scorer, lm):
+    """Diagnostic: one fixed request scored alone at several padded lengths."""
+    ctx = lm.enc("The capital of France is Paris. The capital of Germany is")
+    cont = [20437, 13, 578, 6864, 315, 279]
+    old = scorer.multiple
+    out = {}
+    for mult in (64, 128, 256, 2048, 8192):
+        scorer.multiple = mult
+        out[mult] = scorer.loglikelihood([(ctx, cont)])[0][0]
+    scorer.multiple = old
+    print_rank_0(f'[bench probe] {json.dumps(out)}')
+
+
 def run_lmeval(args, scorer, lm):
     import lm_eval
     from lm_eval.utils import handle_non_serializable
@@ -247,7 +260,7 @@ def main():
     write_json(os.path.join(args.bench_out, 'load_info.json'), info)
     modes = args.bench_modes.split(',')
     scorer = lm = None
-    if 'selftest' in modes or 'lmeval' in modes:
+    if {'selftest', 'lmeval', 'probe'} & set(modes):
         from megatron_lm import MegatronLM
         from scorer import Scorer
 
@@ -260,6 +273,8 @@ def main():
             run_paloma(args, model, config, fb, pgc, iteration, args.paloma_manifest, 'paloma')
         elif mode == 'pg19':
             run_paloma(args, model, config, fb, pgc, iteration, args.bench_pg19_manifest, 'pg19')
+        elif mode == 'probe':
+            probe(args, scorer, lm)
         elif mode == 'selftest':
             selftest(args, scorer, lm)
         elif mode == 'lmeval':

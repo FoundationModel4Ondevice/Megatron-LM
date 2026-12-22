@@ -7,7 +7,8 @@ the per-position argmax (for lm-eval's ``is_greedy`` and for greedy generation).
 
 Conventions
 * Every sequence is ``BOS + tokens`` (training documents start with BOS 128000).
-* Right padding with EOD; padded positions are never read (causal attention, dropless routing).
+* Right padding with EOD to a multiple of 128; padded positions are never read (causal attention,
+  dropless routing).
 * With markers, outputs are mapped back to real-token order with the micro-batch's marker layout
   (``is_marker``), so scores always refer to the same real targets for every model.
 * All ranks run the same number of forwards (expert-parallel dispatch is a collective): work is
@@ -45,7 +46,10 @@ class Scorer:
         self.max_len = max_len
         interval = getattr(args, 'chunk_marker_interval', 0) or 0
         self.marker_interval = interval
-        self.multiple = 64 if not interval else math.lcm(64, interval)
+        # Rows are right-padded to a multiple of 128: at a padded length of 64 the attention kernel
+        # TE selects gives different numerics (dense: 0.03 nats over 6 tokens vs any length >= 128,
+        # which all agree bitwise), so 128 is the minimum.
+        self.multiple = 128 if not interval else math.lcm(128, interval)
         self.step = partial(forward_step, loss_func=self._loss)
         self._nll: Optional[torch.Tensor] = None
         self._argmax: Optional[torch.Tensor] = None
