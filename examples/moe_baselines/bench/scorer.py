@@ -14,6 +14,9 @@ Conventions
 * All ranks run the same number of forwards (expert-parallel dispatch is a collective): work is
   dealt round-robin and ranks without work run a fully-masked dummy row. TP = PP = CP = 1, so every
   rank is a data-parallel replica of the dense part and WORLD is the lockstep group.
+  NOTE (2026-12-22): only EP 1 is validated for lm-eval scoring. At EP 4 (token_qb) short-request
+  scores drifted (selftest (a) |diff| 0.03; ARC-C per-choice up to 0.5 nats vs EP 1), cause not found.
+  Paloma-style 8192 rows agree at EP 4.
 """
 from __future__ import annotations
 
@@ -46,9 +49,9 @@ class Scorer:
         self.max_len = max_len
         interval = getattr(args, 'chunk_marker_interval', 0) or 0
         self.marker_interval = interval
-        # Rows are right-padded to a multiple of 128: at a padded length of 64 the attention kernel
-        # TE selects gives different numerics (dense: 0.03 nats over 6 tokens vs any length >= 128,
-        # which all agree bitwise), so 128 is the minimum.
+        # Rows are right-padded to a multiple of 128: at a padded length of 64 the same request scored
+        # differently (dense: 0.03 nats over 6 tokens, and not the same value in two processes; cause
+        # not identified), while lengths 128/256/2048/8192 agree bitwise across runs.
         self.multiple = 128 if not interval else math.lcm(128, interval)
         self.step = partial(forward_step, loss_func=self._loss)
         self._nll: Optional[torch.Tensor] = None

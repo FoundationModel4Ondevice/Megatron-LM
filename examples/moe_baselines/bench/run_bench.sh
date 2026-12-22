@@ -4,7 +4,7 @@
 #   run_bench.sh <run> <modes> [extra bench args...]
 #     <run>   : run name under RUNS_ROOT (dense | token_qb | ...)
 #     <modes> : comma list of paloma,pg19,selftest,lmeval (bench_eval.py)
-#   env: NPROC (GPUs, default 1), EP (expert parallel, default 1), GPU_LIST (CUDA_VISIBLE_DEVICES),
+#   env: NPROC (GPUs, default 1), EP (expert parallel, default 1; lm-eval is validated at EP 1 only — see scorer.py), GPU_LIST (CUDA_VISIBLE_DEVICES),
 #        CKPT_STEP (default latest), OUT (default research/eval/results/<run>), MASTER_PORT.
 #   e.g. GPUS=8 research/runs/tools/gtest.sh env NPROC=4 GPU_LIST=0,1,2,3 \
 #          bash examples/moe_baselines/bench/run_bench.sh token_qb paloma
