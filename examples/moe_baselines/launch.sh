@@ -404,7 +404,12 @@ mkdir -p "$RUN_DIR/logs" "$TB_DIR"
 # 우선권 없는 파티션 양보(PREEMPT_GUARD=<runs/tools/job_guard.sh>): 남의 잡이 노드를 기다리면 이 잡이 스스로 취소한다(12-22 사용자,
 #   gpu-aisystem-queue). 학습 전에 자기 시험(squeue·sacct·scancel 이 배치 노드에서 되는지)을 통과해야 시작하고, 실패하면 학습하지 않는다.
 #   감시는 데이터 복사·이미지 준비 동안에도 돈다. 루프는 자기 프로세스 그룹(setsid)이라 끝날 때 그룹째 정리한다.
-GUARD_PID=""
+# 같은 런 폴더에 잡이 둘 붙지 않게(같은 체크포인트·S3 접두어에 동시에 쓰면 망가짐) 잡 동안 잠근다(/groups 는 Lustre flock 마운트).
+if [ "$LOCAL" = 0 ]; then
+  exec 8>"$RUN_DIR/logs/run.lock"
+  flock -n 8 || { echo "[ERROR] 다른 잡이 이미 $RUN_DIR 를 쓰고 있다(run.lock) — 시작하지 않는다" | tee -a "$LOG"; exit 1; }
+fi
+GUARD_PID=""; WATCHDOG_PID=""
 if [ -n "${PREEMPT_GUARD:-}" ] && [ "$LOCAL" = 0 ]; then
   if ! bash "$PREEMPT_GUARD" "$RUN_DIR" --selftest; then
     echo "[ERROR] PREEMPT_GUARD 자기 시험 실패($RUN_DIR/logs/guard.log) — 감시 없이 학습하지 않는다" | tee -a "$LOG"; exit 1
@@ -412,8 +417,20 @@ if [ -n "${PREEMPT_GUARD:-}" ] && [ "$LOCAL" = 0 ]; then
   setsid bash "$PREEMPT_GUARD" "$RUN_DIR" &
   GUARD_PID=$!
   echo "[guard] 양보 감시 시작 pid $GUARD_PID ($PREEMPT_GUARD)" | tee -a "$LOG"
+  # 감시가 죽으면(rc 2: 대기열을 계속 못 읽음, 또는 kill) 감시 없이 돌지 않도록 이 스크립트에 TERM 을 보내 학습을 멈춘다.
+  #   표지(preempted_)를 남겨 resubmit_loop.sh 가 나중에 이어 학습하게 한다.
+  ( trap 'exit 0' TERM INT   # scancel(사용자·양보)로 함께 TERM 을 받으면 표지 없이 조용히 끝낸다
+    while kill -0 "$GUARD_PID" 2>/dev/null; do sleep 15; done
+    echo "[guard] 양보 감시가 끝남 — 감시 없이 학습하지 않으므로 중단한다" | tee -a "$LOG"
+    echo "$(date -u +%FT%TZ) watchdog: guard exited" > "$RUN_DIR/logs/preempted_${SLURM_JOB_ID}"
+    kill -TERM $$ ) &
+  WATCHDOG_PID=$!
 fi
-stop_guard() { [ -n "$GUARD_PID" ] && { kill -TERM -- "-$GUARD_PID" 2>/dev/null || kill "$GUARD_PID" 2>/dev/null || true; }; return 0; }
+stop_guard() {
+  [ -n "$WATCHDOG_PID" ] && { kill "$WATCHDOG_PID" 2>/dev/null || true; }
+  [ -n "$GUARD_PID" ] && { kill -TERM -- "-$GUARD_PID" 2>/dev/null || kill "$GUARD_PID" 2>/dev/null || true; }
+  return 0
+}
 trap stop_guard EXIT   # 마지막 이관까지 감시를 유지하고(그 사이 양보하면 다음 잡이 이어 올린다) 스크립트가 끝날 때 정리
 if [ "$LOCAL" = 0 ] && [ "${SKIP_ENSURE_SQSH:-0}" != 1 ]; then
   # 노드마다 한 번, 컨테이너 밖에서: 로컬 NVMe 에 이미지가 없으면 받아 둔다(fwe-simbatch post.sbatch 와 같은 방식).
@@ -497,6 +514,9 @@ fi
 wait "$TRAIN_PID"
 RC=$?
 set -e
+# 학습 종료 표지: 이 뒤(마지막 이관)에 양보로 취소돼도 resubmit_loop.sh 가 다시 제출하지 않게(완료·오류 모두).
+#   양보로 학습 도중 끝나면 TERM trap 이 먼저 exit 하므로 이 줄에 오지 않는다.
+[ "$LOCAL" = 0 ] && echo "$RC" > "$RUN_DIR/logs/train_rc_${SLURM_JOB_ID}"
 stop_offload
 # 마지막 pass 한 번 더(마지막 체크포인트까지 올림). 2노드를 붙잡지 않게 OFFLOAD_FINAL_TIMEOUT 초(기본 1800)로 묶는다:
 #   도구가 --max-seconds 로 스스로 멈추고(aws 호출마다 남은 시간만), 그래도 안 끝나면 OFFLOAD_FINAL_GRACE 초(기본 120) 뒤
