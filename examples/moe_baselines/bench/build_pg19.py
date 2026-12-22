@@ -5,7 +5,7 @@
 
 Input: the 100 PG19 test books (official deepmind-gutenberg files ``test/<id>.txt``, listed in
 deepmind/pg19 ``data/test_files.txt``), read as UTF-8 text unchanged. They are written in list
-order to ``<raw>/pg19/val/test.jsonl.gz`` (one book = one document, field "text") and built with
+order (text mode, CRLF -> LF like the HF deepmind/pg19 loader) to ``<raw>/pg19/val/test.jsonl.gz`` (one book = one document, field "text") and built with
 build_paloma.build_subset: document = BOS + encode(text) + EOD, int32, one stream; manifest with
 tokens, utf8_bytes and scored_targets (training --eod-mask-loss rule). The stream is scored by
 megatron/training/paloma_eval.py: non-overlapping rows of seq_length (8192) across book boundaries.
@@ -32,7 +32,7 @@ def main():
     os.makedirs(os.path.join(raw, 'pg19', 'val'), exist_ok=True)
     with gzip.open(os.path.join(raw, 'pg19', 'val', 'test.jsonl.gz'), 'wt', encoding='utf-8') as f:
         for n in names:
-            with open(os.path.join(a.books, os.path.basename(n)), encoding='utf-8', newline='') as b:
+            with open(os.path.join(a.books, os.path.basename(n)), encoding='utf-8') as b:  # text mode: CRLF -> LF, as deepmind/pg19 pg19.py reads
                 f.write(json.dumps({'id': n, 'text': b.read()}) + '\n')
     print(f'[build_pg19] {len(names)} books')
     return build_paloma.main(['--raw', raw, '--out', a.out, '--tokenizer', a.tokenizer, '--subsets', 'pg19'])

@@ -21,7 +21,7 @@ mkdir -p "$OUT"
 mapfile -t MARGS < <(python3 "$HERE/eval_args.py" "$RUNS_ROOT/$RUN" --ep "$EP" --world "$NPROC" ${CKPT_STEP:+--ckpt-step $CKPT_STEP})
 export PYTHONPATH=$REPO:$EVAL_ROOT/pylibs:/groups/AI-LMM/users/taehwak.kwon/research/runs/pylibs
 export HF_HOME=$EVAL_ROOT/hf_cache HF_DATASETS_OFFLINE=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
-export TOKENIZERS_PARALLELISM=false
+export TOKENIZERS_PARALLELISM=false PYTHONUNBUFFERED=1
 export CUDA_DEVICE_MAX_CONNECTIONS=1
 export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
 echo "[run_bench] $RUN modes=$MODES nproc=$NPROC ep=$EP out=$OUT commit=$(git -C "$REPO" rev-parse --short HEAD)$(git -C "$REPO" diff --quiet || echo -dirty)"

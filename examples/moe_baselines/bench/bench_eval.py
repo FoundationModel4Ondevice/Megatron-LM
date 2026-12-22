@@ -171,10 +171,41 @@ def selftest(args, scorer, lm):
     return res
 
 
+def _patch_multi_target_fewshot():
+    """lm-eval 0.4.13 bug: a few-shot example whose target is a list of choice *indices*
+    (webqs: every accepted answer) reaches build_qa_turn as ``a=[0, ...]`` and ``a[0]`` is an int,
+    so any webqs run with num_fewshot > 0 asserts. Map it to the text of its first choice, as older
+    lm-eval did (target list -> first target -> choice text). Only list-of-int targets with choices
+    are touched."""
+    import inspect
+
+    from lm_eval.api import task as T
+
+    cls = T.ConfigurableTask if hasattr(T.ConfigurableTask, 'build_qa_turn') else T.Task
+    orig = cls.build_qa_turn
+    params = list(inspect.signature(orig).parameters)
+
+    def patched(*a, **kw):
+        bound = inspect.signature(orig).bind(*a, **kw)
+        ans, ch = bound.arguments.get('a'), bound.arguments.get('c')
+        if isinstance(ans, list) and ans and isinstance(ans[0], int) and ch:
+            bound.arguments['a'] = ch[ans[0]]
+        return orig(*bound.args, **bound.kwargs)
+
+    assert 'a' in params and 'c' in params, params
+    setattr(cls, 'build_qa_turn', patched)
+
+
 def run_lmeval(args, scorer, lm):
     import lm_eval
     from lm_eval.utils import handle_non_serializable
 
+    from lm_eval.tasks import TaskManager
+
+    _patch_multi_target_fewshot()
+    t0 = time.time()
+    tm = TaskManager()  # index the task yamls once (slow on Lustre)
+    print_rank_0(f'[bench lmeval] task index built in {time.time() - t0:.0f}s')
     summary = {}
     for spec in [s for s in args.bench_tasks.split(',') if s]:
         task, shots = spec.split(':')
@@ -183,13 +214,13 @@ def run_lmeval(args, scorer, lm):
         res = lm_eval.simple_evaluate(
             model=lm, tasks=[task], num_fewshot=int(shots), limit=args.bench_limit,
             log_samples=True, random_seed=0, numpy_random_seed=1234, torch_random_seed=1234,
-            fewshot_random_seed=1234,
+            fewshot_random_seed=1234, task_manager=tm,
         )
         sec = time.time() - t0
         if dist.get_rank() == 0:
             samples = res.pop('samples', {})
-            res['bench'] = dict(seconds=sec, forwards=scorer.forwards - f0,
-                                dummy_forwards=scorer.dummy_forwards - d0, world=scorer.world,
+            res['bench'] = dict(seconds=sec, rank0_forwards=scorer.forwards - f0,
+                                rank0_dummy_forwards=scorer.dummy_forwards - d0, world=scorer.world,
                                 truncated=getattr(scorer, 'truncated', 0))
             os.makedirs(args.bench_out, exist_ok=True)
             with open(os.path.join(args.bench_out, f'lmeval_{task}_{shots}shot.json'), 'w') as f:

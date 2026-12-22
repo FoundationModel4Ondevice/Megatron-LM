@@ -163,7 +163,7 @@ class Scorer:
             nll, am = self.forward(tok, lab, msk)
             m = msk.cuda().bool()
             labc = lab.cuda()
-            ll = -(nll * m).sum(1).double().cpu().tolist()
+            ll = (-(nll * m).sum(1)).double().cpu().tolist()
             greedy = ((am == labc) | ~m).all(1).cpu().tolist()
             for r, i in enumerate(idx):
                 local[i] = (ll[r], bool(greedy[r]))

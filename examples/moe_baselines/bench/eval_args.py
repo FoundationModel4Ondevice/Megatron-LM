@@ -37,7 +37,7 @@ DROP_WITH_VALUE = {
 }
 # Boolean flags that are dropped.
 DROP_FLAG = {
-    '--moe-router-fusion', '--overlap-moe-expert-parallel-comm', '--overlap-param-gather',
+    '--overlap-moe-expert-parallel-comm', '--overlap-param-gather',
     '--overlap-grad-reduce', '--log-throughput', '--moe-log-expert-load', '--moe-per-layer-logging',
     '--manual-gc', '--use-checkpoint-opt_param-scheduler', '--no-paloma-at-start',
     '--delay-wgrad-compute', '--moe-shared-expert-overlap',
