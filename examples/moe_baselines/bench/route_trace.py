@@ -309,6 +309,9 @@ class RouteRecorder:
                     if anchor is not None:
                         same_set_check(sel, anchor, f'router {i} ({type(module).__name__})')
                         self.buf['layout_checked'] += 1
+                    elif not self.token_router[i]:
+                        raise RuntimeError(f'router {i}: no chunk-constancy rule for {type(module).__name__} '
+                                           '(add it to RouteRecorder._anchors)')
                 if self.token_router[i]:
                     lg = self._router_logits(module, x)
                     bias_space = getattr(module, 'qb_bias_space', 'score')

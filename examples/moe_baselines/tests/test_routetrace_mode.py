@@ -78,7 +78,7 @@ def _args(tmp_path, manifest, **kw):
     a = types.SimpleNamespace(
         expert_model_parallel_size=1, cuda_graph_impl='none', bench_trace_manifest=manifest,
         bench_pg19_manifest=None, bench_trace_subset=None, bench_trace_windows=5, bench_trace_full_nll=1,
-        bench_trace_ref=None, bench_trace_tol=1e-6, bench_les_k=3, seq_length=S, bench_tag='',
+        bench_trace_ref=None, bench_trace_tol=1e-6, bench_trace_allow_no_ref=0, bench_les_k=3, seq_length=S, bench_tag='',
         bench_out=str(tmp_path / 'out'), load='/x/runs/toy/checkpoints', chunk_marker_interval=0)
     a.__dict__.update(kw)
     return a
@@ -148,7 +148,11 @@ def test_routetrace_dense(tmp_path, cpu_gating):
     toy = Toy([Layer(DenseMLP(), IdentityOp()), Layer(DenseMLP(), IdentityOp())])
     toy.config = types.SimpleNamespace(hidden_size=1280, moe_ffn_hidden_size=None, gated_linear_unit=True)
     os.makedirs(tmp_path / 'out')
-    summ = bench_eval.run_routetrace(_args(tmp_path, manifest), [toy], FakeScorer([toy]), 1)
+    # full-NLL run without a reference loss: a failure unless waived
+    with pytest.raises(SystemExit, match='no reference loss'):
+        bench_eval.run_routetrace(_args(tmp_path, manifest), [toy], FakeScorer([toy]), 1)
+    summ = bench_eval.run_routetrace(_args(tmp_path, manifest, bench_trace_allow_no_ref=1), [toy],
+                                     FakeScorer([toy]), 1)
     assert summ['num_moe_layers'] == 0 and summ['failures'] == []
     tr = cs.load_trace(str(tmp_path / 'out' / 'routing' / 'pg19.npz'))
     assert 'sel' not in tr and tr['nll'].shape == (5, S)

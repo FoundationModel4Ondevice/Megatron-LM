@@ -164,7 +164,14 @@ class DenseMLP(torch.nn.Module):
         return torch.zeros_like(h)
 
 
-def make_router(topkrouter_cls, cls_name=None, chunk=None):
+def make_router(topkrouter_cls, cls_name=None, chunk=None, segment=None):
+    """A real TopKRouter object (no process groups) whose forward mirrors the real routing with the real
+    pure functions: moe_utils.topk_routing_with_score_function (token), chunk_router pooling at the anchor +
+    round_robin_routing_map with zero probs for shared-only rows (chunk), stepped.compute_stepped_routing /
+    stepped_layer_route with routed scale 0.25 (Stepped; the segment's first token stands in for the generator)."""
+    from megatron.core.transformer.moe import stepped as st
+    from megatron.core.transformer.moe.chunk_router import chunk_anchor_positions, round_robin_routing_map
+    from megatron.core.transformer.moe.moe_utils import topk_routing_with_score_function
     from megatron.core.transformer.moe.router import TopKRouter
 
     cls = topkrouter_cls if cls_name is None else type(cls_name, (TopKRouter,), {})
@@ -180,22 +187,26 @@ def make_router(topkrouter_cls, cls_name=None, chunk=None):
     r.topk = K
     if chunk is not None:
         r.external_anchors, r.chunk_size, r.chunk_lead = False, chunk, 0
+    if segment is not None:
+        r.config.moe_stepped_segment_size = segment
 
     def forward(self, input, padding_mask=None, input_ids=None, packed_seq_params=None):
         logits = torch.nn.functional.linear(input.float(), self.weight.float()).reshape(-1, E)
+        n = logits.shape[0]
+        if segment is not None:
+            seg_logits = logits[::segment].reshape(n // segment, 1, 1, E)
+            routing = st.compute_stepped_routing(seg_logits, K, 0.1, segment)
+            probs, rmap, _, _ = st.stepped_layer_route(routing, 0, E, 0.25)
+            return probs.detach(), rmap
         if chunk is not None:  # route every chunk from its anchor; chunk 0 shared-only
-            anchor = (torch.arange(logits.shape[0]) // chunk) * chunk - 1
+            anchor = chunk_anchor_positions(n, chunk, 0)
             logits = logits[anchor.clamp(min=0)]
-        idx = rt.topk_select(logits, 'sigmoid', self.expert_bias, K)
-        rmap = torch.zeros(logits.shape, dtype=torch.bool).scatter_(1, idx, True)
-        g = torch.sigmoid(logits) * rmap
-        probs = g / g.sum(-1, keepdim=True)
+        probs, rmap = topk_routing_with_score_function(
+            logits, K, score_function='sigmoid', expert_bias=self.expert_bias, fused=False)
         if chunk is not None:
             so = (anchor < 0)[:, None]
             probs = probs.masked_fill(so, 0.0)
-            rr = torch.zeros_like(rmap)
-            rr[:, :K] = True  # fake map for shared-only rows
-            rmap = torch.where(so, rr, rmap)
+            rmap = torch.where(so, round_robin_routing_map(n, E, K, logits.device), rmap)
         return probs, rmap
 
     r.forward = types.MethodType(forward, r)
@@ -366,3 +377,65 @@ def test_save_trace_roundtrip(tmp_path):
     assert tr['sel'].shape == (W, L, T, k) and tr['meta']['topk'] == k and 'pred' not in tr
     res = cs.simulate(tr, grid=(2, 4), les_k=())
     assert res['grid'][0]['lru']['peak_resident_params'] == 100 + L * k * cs.UNIT_768
+
+
+def test_selected_experts_on_real_routing_functions():
+    """Real router outputs (CPU): token top-k with QB bias, chunk shared-only rows, Stepped hard map."""
+    mu = pytest.importorskip('megatron.core.transformer.moe.moe_utils')
+    cr = pytest.importorskip('megatron.core.transformer.moe.chunk_router')
+    st = pytest.importorskip('megatron.core.transformer.moe.stepped')
+    g = torch.Generator().manual_seed(3)
+    logits = torch.randn(64, 16, generator=g)
+    bias = torch.randn(16, generator=g) * 0.2
+    probs, rmap = mu.topk_routing_with_score_function(logits, 4, score_function='sigmoid', expert_bias=bias,
+                                                      fused=False)
+    sel = rt.selected_experts(probs, rmap, 4)
+    ref = rt.topk_select(logits, 'sigmoid', bias, 4)
+    assert torch.equal(sel.long().sort(1).values, ref.sort(1).values)
+    # slot 0 = largest gate weight = largest unbiased sigmoid among the selected
+    assert torch.equal(sel[:, 0].long(), torch.where(rmap, torch.sigmoid(logits), -1.0).argmax(1))
+    # shared-only rows: real round-robin map with zero probs -> no expert
+    so = torch.zeros(64, dtype=torch.bool)
+    so[:16] = True
+    p2 = probs.masked_fill(so[:, None], 0.0)
+    m2 = torch.where(so[:, None], cr.round_robin_routing_map(64, 16, 4, 'cpu'), rmap)
+    sel2 = rt.selected_experts(p2, m2, 4)
+    assert (sel2[:16] == NONE).all() and torch.equal(sel2[16:], sel[16:])
+    # Stepped: forward probs exactly routed_scale on the selected experts (all tied), constant per segment
+    seg = 8
+    routing = st.compute_stepped_routing(torch.randn(8, 1, 2, 16, generator=g), 4, 0.1, seg)
+    for layer in range(2):
+        p, m, _, _ = st.stepped_layer_route(routing, layer, 16, 0.25)
+        s3 = rt.selected_experts(p.detach(), m, 4)
+        assert (s3 != NONE).all()
+        rt.same_set_check(s3, (torch.arange(64) // seg) * seg, 'stepped')
+        got = torch.zeros(64, 16, dtype=torch.bool).scatter_(1, s3.long(), True)
+        assert torch.equal(got, m)
+
+
+def test_recorder_stepped_router(cpu_gating):
+    TopKRouter = cpu_gating
+    torch.manual_seed(2)
+    routers = [make_router(TopKRouter, 'SteppedRouter', segment=4) for _ in range(2)]
+    model = Toy([Layer(DenseMLP(), IdentityOp())] + [Layer(MoEMLP(r), FakeRMSNorm()) for r in routers])
+    rec = rt.RouteRecorder(model, les_k=4).attach()
+    assert rec.les_k == 0 and rec.kinds == ['SteppedRouter', 'SteppedRouter']
+    rec.arm()
+    model(torch.randn(S, 1, H))
+    out = rec.finish(None)
+    assert out['layout_checked'] == 2 and (out['sel'] != NONE).all()
+    for l in range(2):
+        for s0 in range(0, S, 4):
+            assert (np.sort(out['sel'][l, s0:s0 + 4], 1) == np.sort(out['sel'][l, s0], 0)).all()
+    rec.detach()
+
+
+def test_recorder_unknown_router_kind_fails_closed(cpu_gating):
+    TopKRouter = cpu_gating
+    r = make_router(TopKRouter, 'SomeNewRouter')
+    model = Toy([Layer(DenseMLP(), IdentityOp()), Layer(MoEMLP(r), FakeRMSNorm())])
+    rec = rt.RouteRecorder(model).attach()
+    rec.arm()
+    with pytest.raises(RuntimeError, match='no chunk-constancy rule'):
+        model(torch.randn(S, 1, H))
+    rec.detach()

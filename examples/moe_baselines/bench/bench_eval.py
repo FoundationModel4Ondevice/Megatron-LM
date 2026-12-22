@@ -67,6 +67,8 @@ def add_bench_args(parser):
     g.add_argument('--bench-trace-ref', type=str, default=None,
                    help='stream-scorer json to compare the loss with (default <bench-out>/pg19.json)')
     g.add_argument('--bench-trace-tol', type=float, default=1e-4)
+    g.add_argument('--bench-trace-allow-no-ref', type=int, default=0,
+                   help='1: a missing reference loss is not a failure (full-NLL run without a pg19 result)')
     g.add_argument('--bench-les-k', type=int, default=8,
                    help='LES lookahead prediction width recorded (token routers only; 0 = off)')
     return parser
@@ -290,11 +292,19 @@ def run_routetrace(args, model, scorer, iteration):
                 check.update(ref=ref_path, ref_loss=ref[key], abs_diff=abs(loss - ref[key]))
                 if check['abs_diff'] > args.bench_trace_tol:
                     failures.append(f"stream loss {loss:.6f} != {ref_path} {ref[key]:.6f}")
+            else:
+                check['ref'] = f'{ref_path} has no {key} (no comparison)'
         else:
             check['ref'] = f'{ref_path} not found (no comparison)'
+        if 'ref_loss' not in check and not args.bench_trace_allow_no_ref:
+            failures.append(f"no reference loss: {check['ref']} (run the pg19 mode first, or "
+                            '--bench-trace-allow-no-ref 1)')
     summ['nll_check'] = check
     if rec.L:
         summ['layout_checked_routers_per_window'] = sorted({w['layout_checked'] for w in wins})
+        n_chunk = sum(1 for t in rec.token_router if not t)
+        if any(w['layout_checked'] < n_chunk for w in wins):
+            failures.append(f'chunk-constancy checked on fewer than the {n_chunk} chunk/stepped routers')
         if wins and 'selfcheck' in wins[0]:
             sc = np.array([w['selfcheck'] for w in wins])  # [W, L]
             summ['selection_selfcheck_min_per_layer'] = sc.min(0).tolist()
