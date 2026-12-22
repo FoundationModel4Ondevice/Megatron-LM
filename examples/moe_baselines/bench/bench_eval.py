@@ -102,14 +102,17 @@ def write_json(path, obj):
 def run_paloma(args, model, config, fb, pgc, iteration, manifest, tag):
     import megatron.training.paloma_eval as pe
 
-    args.paloma_manifest = manifest
-    args.paloma_subsets = None
+    saved = (args.paloma_manifest, args.paloma_subsets)
+    args.paloma_manifest, args.paloma_subsets = manifest, None
     pe._SUBSETS = None
     t0 = time.time()
-    out = pe.evaluate_paloma(forward_step, model, config, iteration, fb, pg_collection=pgc)
+    try:
+        out = pe.evaluate_paloma(forward_step, model, config, iteration, fb, pg_collection=pgc)
+    finally:
+        args.paloma_manifest, args.paloma_subsets = saved
+        pe._SUBSETS = None
     for m in model:
         m.eval()
-    pe._SUBSETS = None
     out['manifest'] = manifest
     out['seconds'] = time.time() - t0
     write_json(os.path.join(args.bench_out, f'{tag}.json'), out)
