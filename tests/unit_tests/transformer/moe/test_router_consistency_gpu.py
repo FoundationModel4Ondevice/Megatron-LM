@@ -2,8 +2,13 @@
 """StickyMoE consistency loss through TopKRouter on one GPU, incl. the TE fused QB router
 (--moe-router-fusion, used by token_qb / sticky_qb PRESET_SPEED=full):
 
-    GPUS=1 research/runs/tools/gtest.sh python -m pytest \
-        tests/unit_tests/transformer/moe/test_router_consistency_gpu.py -q
+    B2=/groups/AI-LMM/users/taehwak.kwon/research/Megatron-LM-b2
+    GPUS=1 research/runs/tools/gtest.sh env \
+        PYTHONPATH=$B2:/groups/AI-LMM/users/taehwak.kwon/research/runs/pylibs \
+        bash -c "cd $B2 && python -m pytest tests/unit_tests/transformer/moe/test_router_consistency_gpu.py -q"
+
+(gtest.sh / ctest.sh default to research/Megatron-LM, which does not have this flag.)
+With flex + fused routing the router returns compact [N, topk] probs; the probe follows probs.shape.
 
 The pure functions and the unfused CPU router are tested in test_router_consistency.py.
 """
@@ -35,7 +40,7 @@ def model_parallel():
     Utils.destroy_model_parallel()
 
 
-def _router(coeff, fusion, w, b):
+def _router(coeff, fusion, w, b, dispatcher):
     cfg = TransformerConfig(
         num_layers=3, hidden_size=H, num_attention_heads=4, num_moe_experts=E,
         moe_ffn_hidden_size=16, use_cpu_initialization=True, moe_router_topk=K,
@@ -44,6 +49,7 @@ def _router(coeff, fusion, w, b):
         moe_router_quantile_balancing_estimation_scope="global_batch",
         moe_router_qb_num_bins=1000, moe_aux_loss_coeff=0.0, moe_router_score_function="sigmoid",
         moe_router_fusion=fusion, moe_router_consistency_loss_coeff=coeff,
+        moe_token_dispatcher_type=dispatcher,
     )
     r = TopKRouter(cfg, pg_collection=ProcessGroupCollection.use_mpu_process_groups()).cuda()
     r.set_layer_number(2)
@@ -60,8 +66,9 @@ def _ref_loss(x, w):
     return (p[:, 1:] - p[:, :-1]).pow(2).sum(-1).mean()
 
 
+@pytest.mark.parametrize("dispatcher", ["alltoall", "flex"])
 @pytest.mark.parametrize("fusion", [False, True], ids=["unfused", "router_fusion"])
-def test_consistency_loss_fused_and_unfused(model_parallel, fusion):
+def test_consistency_loss_fused_and_unfused(model_parallel, fusion, dispatcher):
     if fusion and not fused_topk_with_score_function_supports_qb:
         pytest.skip("TE without fused QB")
     lam = 0.3
@@ -69,12 +76,14 @@ def test_consistency_loss_fused_and_unfused(model_parallel, fusion):
     w = torch.randn(E, H, device="cuda", generator=g) * 0.5
     b = torch.randn(E, device="cuda", generator=g) * 0.05
     x0 = torch.randn(S, B, H, device="cuda", generator=g)
-    probe = torch.randn(S * B, E, device="cuda", generator=g)
 
     def run(coeff):
-        r = _router(coeff, fusion, w, b)
+        r = _router(coeff, fusion, w, b, dispatcher)
         x = x0.clone().requires_grad_(True)
         probs, rmap = r(x)
+        # [S*B, E], or compact [S*B, topk] for flex + fused dense routing; same probe both runs
+        gp = torch.Generator(device="cuda").manual_seed(1)
+        probe = torch.randn(probs.shape, device="cuda", generator=gp)
         (probs * probe).sum().backward()
         return probs.detach(), rmap, r.weight.grad.clone(), x.grad.clone(), r.qb_histogram.clone()
 

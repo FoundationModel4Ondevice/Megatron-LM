@@ -138,6 +138,8 @@ def test_count_moe_layers():
     assert rc.count_moe_layers([0] * 6 + [1] * 18, 24) == 18
     assert rc.count_moe_layers(None, 4) == 4
     assert rc.count_moe_layers(2, 5) == 3
+    with pytest.raises(TypeError):
+        rc.count_moe_layers("[0]*1+[1]*23", 24)  # unparsed CLI string must not be miscounted
 
 
 # ---------------------------------------------------------------------------------------------
@@ -156,6 +158,13 @@ def _cfg(**kw):
     )
     base.update(kw)
     return TransformerConfig(**base)
+
+
+def test_config_accepts_token_qb_full_speed_flags():
+    """sticky_qb runs token_qb PRESET_SPEED=full: flex dispatcher + router fusion + EP overlap."""
+    cfg = _cfg(moe_router_consistency_loss_coeff=0.1, moe_token_dispatcher_type="flex",
+               moe_router_fusion=True)
+    assert cfg.moe_router_consistency_loss_coeff == 0.1
 
 
 def test_config_default_off_and_validation():

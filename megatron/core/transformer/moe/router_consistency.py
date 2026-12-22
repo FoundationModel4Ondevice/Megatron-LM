@@ -57,6 +57,10 @@ def raw_router_scores(logits: torch.Tensor, score_function: str) -> torch.Tensor
 
 def count_moe_layers(moe_layer_freq: Union[None, int, Sequence[int]], num_layers: int) -> int:
     """Number of MoE layers of the main stack (same rule as training.py MoE logging)."""
+    if isinstance(moe_layer_freq, str):
+        raise TypeError(
+            f"moe_layer_freq must be parsed to an int or a list, got the string {moe_layer_freq!r}"
+        )
     if moe_layer_freq is None:
         return num_layers
     if isinstance(moe_layer_freq, int):
