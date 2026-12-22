@@ -1199,9 +1199,11 @@ class TopKRouter(Router):
         return logits
 
     def snapshot_remoe_reference(self) -> None:
-        """Freeze the current gate as the ReMoE reference router theta_gate^0 (FP32 copy)."""
-        self.remoe_ref_weight = self.weight.detach().float().clone()
-        self.remoe_ref_bias = None if self.bias is None else self.bias.detach().float().clone()
+        """Freeze the current gate as the ReMoE reference router theta_gate^0: an exact copy in the
+        parameter dtype, so the reference logits go through the same GEMM as gating() (TE's
+        general_gemm rejects an FP32 weight with a BF16 input)."""
+        self.remoe_ref_weight = self.weight.detach().clone()
+        self.remoe_ref_bias = None if self.bias is None else self.bias.detach().clone()
 
     def apply_remoe_loss(
         self,
@@ -1268,8 +1270,9 @@ class TopKRouter(Router):
                         "the pretrained checkpoint is loaded."
                     )
                 with torch.no_grad():
+                    # same weight dtype and router dtype as gating() -> bitwise equal at the snapshot
                     ref_logits = router_gating_linear(
-                        input, self.remoe_ref_weight, self.remoe_ref_bias, torch.float32
+                        input, self.remoe_ref_weight, self.remoe_ref_bias, logits.dtype
                     )
                     logp_ref = routing_log_probs(
                         ref_logits.reshape(seq_length, bsz, num_experts), score_function
