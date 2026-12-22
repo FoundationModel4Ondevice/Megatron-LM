@@ -3612,6 +3612,8 @@ def _moe_loss_metric_names(*moe_configs) -> list[str]:
         track_names.append("global_load_balancing_loss")
     if any(config.moe_z_loss_coeff is not None for config in moe_configs):
         track_names.append("z_loss")
+    if any(getattr(config, "moe_router_consistency_loss_coeff", 0) for config in moe_configs):
+        track_names.append("consistency_loss")
     return track_names
 
 

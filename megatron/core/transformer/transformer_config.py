@@ -1209,6 +1209,15 @@ class TransformerConfig(ModelParallelConfig):
     moe_z_loss_coeff: Optional[float] = None  # 1e-3 would be a good start value for z-loss
     """Scaling coefficient for the z-loss. A starting value of 1e-3 is recommended."""
 
+    moe_router_consistency_loss_coeff: float = 0.0
+    """StickyMoE routing-consistency loss (Sticky Routing, arXiv 2607.08780) coefficient lambda.
+    0 disables it. When > 0, each TopKRouter adds, in training,
+    (lambda / num_moe_layers) * mean_{adjacent pairs in a sequence} ||g_t - g_{t-1}||^2, with g the
+    normalized score distribution of the raw logits (normalized sigmoid, or softmax), so the sum
+    over layers is lambda * (layer mean), as in the paper. See moe/router_consistency.py.
+    Needs whole local sequences (no context parallelism, no sequence parallelism) and plain
+    per-token routers (not chunk / Stepped / Lory routing, no MTP)."""
+
     moe_input_jitter_eps: Optional[float] = None
     """Add noise to the input tensor by applying jitter with a specified epsilon value."""
 
@@ -2494,6 +2503,37 @@ class TransformerConfig(ModelParallelConfig):
             problems.append("overlap_moe_expert_parallel_comm is not supported")
         if problems:
             raise ValueError("Stepped MoE (moe_stepped) config error: " + "; ".join(problems))
+
+    def _validate_moe_router_consistency(self) -> None:
+        """Raise ValueError if the StickyMoE consistency loss is set with an unsupported feature."""
+        coeff = self.moe_router_consistency_loss_coeff
+        if coeff is None or coeff == 0:
+            return
+        problems = []
+        if coeff < 0:
+            problems.append("moe_router_consistency_loss_coeff must be >= 0")
+        if self.num_moe_experts is None:
+            problems.append("needs num_moe_experts")
+        # The loss differences adjacent tokens of a sequence: every rank must hold whole sequences.
+        if self.context_parallel_size > 1:
+            problems.append("context parallelism is not supported (sequences split across ranks)")
+        if self.sequence_parallel:
+            problems.append("sequence parallelism is not supported (sequences split across ranks)")
+        if self.moe_chunk_size is not None:
+            problems.append("chunk routing (moe_chunk_size) is not supported")
+        if self.moe_stepped:
+            problems.append("Stepped MoE (moe_stepped) is not supported")
+        if self.moe_lory:
+            problems.append("Lory (moe_lory) is not supported")
+        if self.moe_num_hash_layers > 0:
+            problems.append("hash routing layers are not supported")
+        if self.mtp_num_layers:
+            problems.append("MTP is not supported (the layer mean counts main-stack MoE layers)")
+        if problems:
+            raise ValueError(
+                "StickyMoE consistency loss (moe_router_consistency_loss_coeff) config error: "
+                + "; ".join(problems)
+            )
 
     def _validate_moe_lory(self) -> None:
         """Raise ValueError if moe_lory is set with a feature Lory does not support."""
@@ -3850,6 +3890,7 @@ class TransformerConfig(ModelParallelConfig):
         self._validate_moe_chunk_routing()
         self._validate_moe_stepped()
         self._validate_moe_lory()
+        self._validate_moe_router_consistency()
 
         if self.moe_expert_capacity_factor is not None:
             if self.moe_expert_capacity_factor < 0:

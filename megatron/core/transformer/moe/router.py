@@ -44,6 +44,10 @@ from megatron.core.transformer.moe.moe_utils import (
     topk_routing_with_score_function,
     z_loss_func,
 )
+from megatron.core.transformer.moe.router_consistency import (
+    consistency_loss,
+    count_moe_layers,
+)
 from megatron.core.transformer.moe.router_diagnostics import build_router_diagnostics
 from megatron.core.transformer.moe.router_replay import RouterReplay
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -1119,6 +1123,67 @@ class TopKRouter(Router):
             )
         return logits
 
+    def apply_consistency_loss(
+        self,
+        logits: torch.Tensor,
+        seq_length: int,
+        bsz: int,
+        padding_mask: Optional[torch.Tensor] = None,
+        packed_seq_params: Optional[PackedSeqParams] = None,
+    ) -> torch.Tensor:
+        """StickyMoE routing-consistency loss (arXiv 2607.08780), attached like the z-loss.
+
+        ``logits`` are the raw router logits flattened from ``[seq_length, bsz, E]`` (row
+        ``s * bsz + b``); they are viewed back to ``[S, B, E]`` and differenced along the
+        sequence axis only (never across batch rows). The per-layer term is
+        ``coeff / num_moe_layers * L_cons^l`` so the layer sum is ``coeff * mean_l L_cons^l``.
+        The forward value of ``logits`` is unchanged (MoEAuxLossAutoScaler), so QB / fused
+        routing and the K3 histogram see identical inputs.
+
+        Args:
+            logits: flattened raw logits ``[seq_length * bsz, E]`` (no expert bias).
+            padding_mask: flattened ``[seq_length * bsz]`` bool mask, True = padding.
+        """
+        coeff = self.config.moe_router_consistency_loss_coeff
+        if not coeff or not self.training or not torch.is_grad_enabled():
+            return logits
+        if self.cp_group.size() > 1 or (self.config.sequence_parallel and self.tp_group.size() > 1):
+            raise NotImplementedError(
+                "moe_router_consistency_loss_coeff needs whole local sequences: no context or "
+                "sequence parallelism."
+            )
+        qkv_format = getattr(packed_seq_params, "qkv_format", None)
+        if packed_seq_params is not None and qkv_format == "thd":
+            raise NotImplementedError(
+                "moe_router_consistency_loss_coeff does not support packed (THD) sequences."
+            )
+        num_moe_layers = count_moe_layers(self.config.moe_layer_freq, self.config.num_layers)
+        logits_sbe = logits.view(seq_length, bsz, self.config.num_moe_experts)
+        pm = padding_mask.view(seq_length, bsz) if padding_mask is not None else None
+        cons = consistency_loss(logits_sbe, self.score_function, padding_mask=pm, layout="sbe")
+        scaled = cons * (coeff / num_moe_layers)
+        if self.calculate_per_token_loss:
+            # Same normalization as apply_z_loss (see the derivation there).
+            num_local_tokens = (
+                (~padding_mask).sum() if padding_mask is not None else logits.shape[0]
+            )
+            logits = MoEAuxLossAutoScaler.apply(logits, scaled * num_local_tokens)
+        else:
+            logits = MoEAuxLossAutoScaler.apply(logits, scaled)
+
+        num_layers = self.config.num_layers
+        if self.config.mtp_num_layers is not None:
+            num_layers += self.config.mtp_num_layers
+        # Unscaled per-layer L_cons; the tracker averages over MoE layers -> the paper's L_cons.
+        get_moe_metrics_tracker().record(
+            "consistency_loss",
+            cons.detach(),
+            self._get_metric_layer_number(),
+            num_layers,
+            avg_group=self.tp_dp_cp_group,
+        )
+        return logits
+
     def apply_input_jitter(self, input: torch.Tensor):
         """Add noise to the input tensor.
         Refer to https://arxiv.org/abs/2101.03961.
@@ -1386,6 +1451,10 @@ class TopKRouter(Router):
 
         # Apply Z-Loss
         logits = self.apply_z_loss(logits, padding_mask=padding_mask)
+        # StickyMoE consistency loss on the raw logits (before any routing path, incl. fused QB)
+        logits = self.apply_consistency_loss(
+            logits, seq_length, bsz, padding_mask=padding_mask, packed_seq_params=packed_seq_params
+        )
 
         # Calculate probs and routing_map for token dispatching
         topk_indices_dtype = self._dense_route_indices_dtype()
