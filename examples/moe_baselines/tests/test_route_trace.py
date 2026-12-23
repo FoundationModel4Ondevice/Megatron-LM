@@ -136,32 +136,54 @@ class IdentityOp(torch.nn.Module):  # name matches megatron's IdentityOp
         return x
 
 
+def _ref_rmsnorm(x, gain, eps):
+    """Reference RMSNorm written independently of route_trace.rms_norm (fp64, then the input dtype)."""
+    xd = x.double()
+    return (xd / torch.sqrt(xd.square().mean(-1, keepdim=True) + eps) * gain.double()).to(x.dtype)
+
+
 class FakeRMSNorm(torch.nn.Module):
-    def __init__(self):
+    """Stand-in for TE RMSNorm (attributes weight / eps / zero_centered_gamma), own formula."""
+
+    def __init__(self, zero_centered=False):
         super().__init__()
         self.weight = torch.nn.Parameter(torch.rand(H) + 0.5)
         self.eps = 1e-5
+        self.zero_centered_gamma = zero_centered
 
     def forward(self, x):
-        return rt.rms_norm(x, self.weight, self.eps)
+        return _ref_rmsnorm(x, self.weight + (1.0 if self.zero_centered_gamma else 0.0), self.eps)
 
 
 class FakeLayerNormLinear(torch.nn.Module):
-    def __init__(self):
+    """Stand-in for a TE LayerNormLinear with fused RMSNorm (attribute names as in TE / Megatron's wrapper):
+    returns (linear(norm(x)), None). ``true_zero_centered`` is what the forward really does, the attribute
+    ``zero_centered_gamma`` what it reports (a mismatch emulates a misread norm)."""
+
+    def __init__(self, zero_centered=False, true_zero_centered=None, out=H):
         super().__init__()
         self.layer_norm_weight = torch.nn.Parameter(torch.rand(H) + 0.5)
-        self.weight = torch.nn.Parameter(torch.randn(H, H))  # the linear weight (must not be used as norm)
+        self.weight = torch.nn.Parameter(torch.randn(out, H))  # the linear weight (must not be used as norm)
         self.eps = 1e-5
         self.normalization = 'RMSNorm'
+        self.zero_centered_gamma = zero_centered
+        self.true_zero_centered = zero_centered if true_zero_centered is None else true_zero_centered
+
+    def norm_out(self, x):
+        return _ref_rmsnorm(x, self.layer_norm_weight + (1.0 if self.true_zero_centered else 0.0), self.eps)
+
+    def forward(self, x):
+        return torch.nn.functional.linear(self.norm_out(x), self.weight), None
 
 
 class DenseMLP(torch.nn.Module):
-    def __init__(self):
+    def __init__(self, **kw):
         super().__init__()
-        self.linear_fc1 = FakeLayerNormLinear()
+        self.linear_fc1 = FakeLayerNormLinear(**kw)
 
     def forward(self, h):
-        return torch.zeros_like(h)
+        y, _ = self.linear_fc1(h)
+        return 0.0 * y[..., :h.shape[-1]]
 
 
 def make_router(topkrouter_cls, cls_name=None, chunk=None, segment=None):
@@ -294,8 +316,7 @@ def test_recorder_token_model_les_stats_and_selfcheck(cpu_gating):
         assert (np.sort(out['sel'][i], 1) == np.sort(ref.numpy(), 1)).all()
         # LES: layer i predicted from the previous layer's MoE input (layer 0: dense input, manual norm)
         if i == 0:
-            fc1 = model.decoder.layers[0].mlp.linear_fc1
-            xp = rt.rms_norm(hs[0], fc1.layer_norm_weight, 1e-5)
+            xp = model.decoder.layers[0].mlp.linear_fc1.norm_out(hs[0])  # the fused module's own norm
         else:
             xp = acts[i]
         lp = torch.nn.functional.linear(xp.float(), r.weight).reshape(-1, E)
@@ -308,6 +329,7 @@ def test_recorder_token_model_les_stats_and_selfcheck(cpu_gating):
     assert out['pairs'] == S - 1
     assert min(out['selfcheck']) == 1.0
     assert all(nc is not None and nc[1] == 1.0 for nc in out['normcheck'])
+    assert out['densecheck']['kind'] == 'fused' and out['densecheck']['rel_err'] < 1e-5
     # unarmed forwards are not recorded; a second router call in one armed forward is an error
     model(h)
     rec.arm()
@@ -439,3 +461,82 @@ def test_recorder_unknown_router_kind_fails_closed(cpu_gating):
     with pytest.raises(RuntimeError, match='no chunk-constancy rule'):
         model(torch.randn(S, 1, H))
     rec.detach()
+
+
+# ---------------------------------------------------------------------------------------------
+# LES first-MoE-layer predictor: manual RMSNorm vs the dense layer's fused LayerNormLinear
+# ---------------------------------------------------------------------------------------------
+_CFG = types.SimpleNamespace(layernorm_epsilon=1e-5, layernorm_zero_centered_gamma=False)
+
+
+@pytest.mark.parametrize('zc', [False, True])
+def test_fused_norm_linear_check(zc):
+    torch.manual_seed(3)
+    fc1 = FakeLayerNormLinear(zero_centered=zc, out=3 * H)
+    with torch.no_grad():
+        fc1.layer_norm_weight.mul_(0.2)  # gains away from 1 so that a +1 mismatch is visible
+    h = torch.randn(S, 1, H)
+    ok = rt.fused_norm_linear_check(h, fc1, fc1(h), _CFG)
+    assert ok['kind'] == 'fused' and ok['rel_err'] < 1e-5
+    # bf16 module: the input is cast to the norm dtype as the TE wrapper does; error stays at bf16 level
+    fb = FakeLayerNormLinear(zero_centered=zc, out=3 * H).to(torch.bfloat16)
+    assert rt.fused_norm_linear_check(h.float(), fb, fb(h.to(torch.bfloat16)), _CFG)['rel_err'] < 1e-2
+    # the module really uses (1 + w) but reports zero_centered_gamma the other way (or vice versa)
+    bad = FakeLayerNormLinear(zero_centered=zc, true_zero_centered=not zc, out=3 * H)
+    with torch.no_grad():
+        bad.layer_norm_weight.mul_(0.2)
+    assert rt.fused_norm_linear_check(h, bad, bad(h), _CFG)['rel_err'] > 0.2
+    # a different gain inside the module than the one read from layer_norm_weight
+    gain = FakeLayerNormLinear(zero_centered=zc, out=3 * H)
+    y = gain(h)
+    with torch.no_grad():
+        gain.layer_norm_weight.copy_(torch.rand(H) + 0.5)
+    assert rt.fused_norm_linear_check(h, gain, y, _CFG)['rel_err'] > 0.05
+
+
+def test_fused_norm_requires_layer_norm_weight():
+    class NoGain(torch.nn.Module):  # LayerNormLinear-like module without a layer_norm_weight
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.randn(H, H))
+            self.normalization = 'RMSNorm'
+
+    m = NoGain()
+    h = torch.randn(S, 1, H)
+    with pytest.raises(ValueError, match='layer_norm_weight'):
+        rt.fused_norm_linear_check(h, m, torch.nn.functional.linear(h, m.weight), _CFG)
+    with pytest.raises(ValueError, match='layer_norm_weight'):
+        rt._norm_params(m, _CFG, fused=True)
+    assert rt._norm_params(m, _CFG)[0] is m.weight  # standalone norms keep reading .weight
+
+
+def test_recorder_les_first_layer_checks(cpu_gating):
+    TopKRouter = cpu_gating
+    torch.manual_seed(4)
+    routers = [make_router(TopKRouter) for _ in range(2)]
+    # a misread fused norm (reported zero_centered_gamma does not match the forward) is recorded as a large error
+    dense = DenseMLP(zero_centered=False, true_zero_centered=True)
+    with torch.no_grad():
+        dense.linear_fc1.layer_norm_weight.mul_(0.2)
+    model = Toy([Layer(dense, IdentityOp())] + [Layer(MoEMLP(r), FakeRMSNorm()) for r in routers])
+    rec = rt.RouteRecorder(model, les_k=2).attach()
+    rec.arm()
+    model(torch.randn(S, 1, H))
+    out = rec.finish(None)
+    assert out['densecheck']['kind'] == 'fused' and out['densecheck']['rel_err'] > 0.2
+    rec.detach()
+    # standalone pre-MLP norm on the dense layer: the MLP input is the real norm output, nothing to check
+    model2 = Toy([Layer(DenseMLP(), FakeRMSNorm())] + [Layer(MoEMLP(r), FakeRMSNorm()) for r in routers])
+    rec2 = rt.RouteRecorder(model2, les_k=2).attach()
+    rec2.arm()
+    model2(torch.randn(S, 1, H))
+    assert rec2.finish(None)['densecheck'] == {'kind': 'standalone'}
+    rec2.detach()
+    # LES needs a layer before the first MoE layer and adjacent MoE layers
+    with pytest.raises(ValueError, match='no layer before'):
+        rt.RouteRecorder(Toy([Layer(MoEMLP(r), FakeRMSNorm()) for r in routers]), les_k=2).attach()
+    gap = Toy([Layer(DenseMLP(), IdentityOp()), Layer(MoEMLP(routers[0]), FakeRMSNorm()),
+               Layer(DenseMLP(), IdentityOp()), Layer(MoEMLP(routers[1]), FakeRMSNorm())])
+    with pytest.raises(ValueError, match='adjacent'):
+        rt.RouteRecorder(gap, les_k=2).attach()
+    rt.RouteRecorder(gap, les_k=0).attach().detach()  # without LES the layout is fine

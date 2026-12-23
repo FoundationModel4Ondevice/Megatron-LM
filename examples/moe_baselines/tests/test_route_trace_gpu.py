@@ -7,7 +7,9 @@ unfused TE router, and ChunkTopKRouter), one GPU:
 (gtest.sh defaults to research/Megatron-LM as working directory: run it from / pass this worktree.)
 Checks: the recorded sets equal the router's own routing map; the selection recomputed from the router's
 input/weight/bias agrees (self-check 1.0) on the fused TE path too; chunk-constancy holds and the
-shared-only chunk records no expert; LES predictions are recorded for every MoE layer.
+shared-only chunk records no expert; LES predictions are recorded for every MoE layer; the manual RMSNorm used
+for the first MoE layer's LES prediction matches a real TE LayerNormLinear (its layernorm output and, through
+route_trace.fused_norm_linear_check, its linear output), with and without zero-centered gamma.
 """
 import os
 import sys
@@ -114,3 +116,54 @@ def test_chunk_router(model_parallel):
     out = rec.finish(None)
     assert out['layout_checked'] == 2
     assert (out['sel'][:, :16] == rt.NONE).all() and (out['sel'][:, 16:] != rt.NONE).all()
+
+
+@pytest.mark.parametrize('zc', [False, True])
+def test_manual_rmsnorm_vs_te_layernorm_linear(model_parallel, zc, capsys):
+    """M1 review Important #1: the first MoE layer's LES predictor input is rt.rms_norm(h, fc1.layer_norm_weight,
+    fc1.eps, fc1.zero_centered_gamma) on the dense layer's fused TE LayerNormLinear. Compare it with TE itself."""
+    import transformer_engine.pytorch as te
+
+    import route_trace as rt
+    from megatron.core.extensions.transformer_engine import TELayerNormColumnParallelLinear
+    from megatron.core.transformer.transformer_config import TransformerConfig
+
+    Hh, F, N, Ee = 256, 512, 2048, 64
+    g = torch.Generator(device='cuda').manual_seed(7)
+    x = torch.randn(N, 1, Hh, device='cuda', generator=g).to(torch.bfloat16) * 3
+    gain = (torch.rand(Hh, device='cuda', generator=g) * 0.4 + (0.0 if zc else 0.8)).to(torch.bfloat16)
+
+    # (1) TE's own layernorm output
+    ln = te.LayerNormLinear(Hh, F, normalization='RMSNorm', bias=False, eps=1e-5, params_dtype=torch.bfloat16,
+                            return_layernorm_output=True, zero_centered_gamma=zc).cuda()
+    with torch.no_grad():
+        ln.layer_norm_weight.copy_(gain)
+        y, ln_out = ln(x)
+    w, eps, zc_read = rt._norm_params(ln, None, fused=True)
+    assert zc_read == zc and eps == pytest.approx(1e-5)
+    xm = rt.rms_norm(x, w, eps, zc_read)
+    d = (xm.float() - ln_out.float()).abs()
+    rel = float((xm.float() - ln_out.float()).norm() / ln_out.float().norm())
+    router = torch.randn(Ee, Hh, device='cuda', generator=g)
+    bias = torch.randn(Ee, device='cuda', generator=g) * 0.05
+    t_m = rt.topk_select(xm.float().reshape(N, Hh) @ router.t(), 'sigmoid', bias, 8).sort(1).values
+    t_te = rt.topk_select(ln_out.float().reshape(N, Hh) @ router.t(), 'sigmoid', bias, 8).sort(1).values
+    agree = float((t_m == t_te).all(1).float().mean())
+    chk_te = rt.fused_norm_linear_check(x, ln, (y, None), None)
+
+    # (2) Megatron's wrapper (the module class of the dense layer's linear_fc1)
+    cfg = TransformerConfig(num_layers=1, hidden_size=Hh, num_attention_heads=4, normalization='RMSNorm',
+                            layernorm_zero_centered_gamma=zc, layernorm_epsilon=1e-5, add_bias_linear=False,
+                            params_dtype=torch.bfloat16, bf16=True, use_cpu_initialization=False)
+    fc1 = TELayerNormColumnParallelLinear(Hh, F, config=cfg, init_method=lambda t: torch.nn.init.normal_(t, std=0.02),
+                                          gather_output=False, bias=False, skip_bias_add=False,
+                                          is_expert=False).cuda()
+    with torch.no_grad():
+        fc1.layer_norm_weight.copy_(gain)
+        out = fc1(x)
+    chk_mc = rt.fused_norm_linear_check(x, fc1, out, cfg)
+    with capsys.disabled():
+        print(f'\n[les-norm zc={zc}] layernorm out: rel {rel:.3e} max|d| {float(d.max()):.3e}; top-8 agreement {agree:.5f}; '
+              f'fc1 check TE {chk_te}; Megatron wrapper {chk_mc}')
+    assert rel < 1e-2 and agree >= 0.99
+    assert chk_te['rel_err'] < 0.02 and chk_mc['rel_err'] < 0.02

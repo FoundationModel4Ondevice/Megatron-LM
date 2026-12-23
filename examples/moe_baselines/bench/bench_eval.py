@@ -71,6 +71,9 @@ def add_bench_args(parser):
                    help='1: a missing reference loss is not a failure (full-NLL run without a pg19 result)')
     g.add_argument('--bench-les-k', type=int, default=8,
                    help='LES lookahead prediction width recorded (token routers only; 0 = off)')
+    g.add_argument('--bench-les-norm-tol', type=float, default=0.02,
+                   help='max relative error of linear(manual RMSNorm(h)) vs the dense layer\'s fused TE '
+                        'LayerNormLinear output (first MoE layer\'s LES predictor input; calibrate on GPU)')
     return parser
 
 
@@ -317,6 +320,22 @@ def run_routetrace(args, model, scorer, iteration):
                                              min_topk_agreement=float(arr[..., 1].min()))
                 if arr[..., 1].min() < 0.99:
                     failures.append(f'manual RMSNorm top-k agreement {arr[..., 1].min():.4f} < 0.99')
+        if rec.les_k:
+            # first MoE layer's LES predictor input = manual RMSNorm with the dense layer's fused norm weight:
+            # checked against the real fused module on every traced window (route_trace.fused_norm_linear_check)
+            dc = [w.get('densecheck') for w in wins]
+            tol = getattr(args, 'bench_les_norm_tol', 0.02)
+            if not dc or any(d is None for d in dc):
+                failures.append('LES first-MoE-layer predictor: fused-norm check missing on '
+                                f'{sum(d is None for d in dc)}/{len(dc)} windows')
+            else:
+                rel = [d['rel_err'] for d in dc if d.get('kind') == 'fused']
+                summ['les_first_layer_norm_check'] = dict(
+                    kind=dc[0]['kind'], tol=tol, max_rel_err=max(rel) if rel else None,
+                    max_abs_diff=max(d['max_abs'] for d in dc if d.get('kind') == 'fused') if rel else None)
+                if rel and max(rel) > tol:
+                    failures.append(f'LES first-MoE-layer predictor: manual RMSNorm vs fused LayerNormLinear '
+                                    f'relative error {max(rel):.4g} > {tol}')
         if wins and 'lcons_sum' in wins[0]:
             lc = np.stack([w['lcons_sum'] for w in wins]).sum(0)
             pairs = float(sum(int(w['pairs']) for w in wins))

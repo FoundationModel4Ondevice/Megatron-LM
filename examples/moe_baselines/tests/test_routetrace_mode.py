@@ -117,6 +117,8 @@ def test_routetrace_mode(tmp_path, cpu_gating):
     assert summ['failures'] == [] and summ['nll_check']['abs_diff'] < 1e-6
     assert summ['nll_check']['scored_targets'] == summ['nll_check']['manifest_scored_targets']
     assert summ['selection_selfcheck_min_per_layer'] == [1.0, 1.0, 1.0]
+    lc = summ['les_first_layer_norm_check']
+    assert lc['kind'] == 'fused' and lc['max_rel_err'] < 1e-5 and lc['tol'] == 0.02
     sc = summ['sticky_calibration']
     assert len(sc['l_cons_per_layer']) == 3 and sc['l_cons_layer_mean'] > 0
     lam = sc['lambda_for_fraction_of_ce']['0.01']
@@ -158,3 +160,21 @@ def test_routetrace_dense(tmp_path, cpu_gating):
     assert 'sel' not in tr and tr['nll'].shape == (5, S)
     res = cs.simulate(tr)
     assert res['dense']['loads_per_token'] == 0.0 and res['dense']['resident_params'] == summ['total_params']
+
+
+def test_routetrace_les_first_layer_gate(tmp_path, cpu_gating):
+    """The first MoE layer's LES predictor check fails the run when it is out of tolerance or did not run."""
+    manifest, stream = _manifest(tmp_path)
+    model = _model(cpu_gating)
+    os.makedirs(tmp_path / 'out')
+    (tmp_path / 'out' / 'pg19.json').write_text(json.dumps({'paloma/pg19/loss': _expected_loss(stream)}))
+    with pytest.raises(SystemExit, match='relative error'):
+        bench_eval.run_routetrace(_args(tmp_path, manifest, bench_les_norm_tol=-1.0), model, FakeScorer(model), 1)
+    # a dense MLP that bypasses its fused fc1 module: the check never runs -> failure
+    dense = model[0].decoder.layers[0].mlp
+    dense.forward = lambda h: torch.zeros_like(h)
+    with pytest.raises(SystemExit, match='fused-norm check missing'):
+        bench_eval.run_routetrace(_args(tmp_path, manifest), model, FakeScorer(model), 1)
+    # LES off: no check required
+    summ = bench_eval.run_routetrace(_args(tmp_path, manifest, bench_les_k=0), model, FakeScorer(model), 1)
+    assert summ['failures'] == [] and 'les_first_layer_norm_check' not in summ

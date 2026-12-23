@@ -21,8 +21,11 @@ Extra per-layer statistics (token routers only, real rows, adjacent pairs inside
 LES predictor (``les_k`` > 0, token routers only): the prediction for MoE layer i at token t is
 topK(sigmoid(W_router^i . x) + expert_bias^i) where x is the previous layer's MoE input (pre-MLP RMSNorm
 output). For the first MoE layer the previous layer is dense with its norm fused into TE LayerNormLinear,
-so x = RMSNorm(h, linear_fc1.layer_norm_weight) is recomputed; the same manual RMSNorm is checked on every
-MoE layer against its real pre-MLP norm output.
+so x = RMSNorm(h, linear_fc1.layer_norm_weight) is recomputed. That recomputation is checked on every traced
+window against the real fused module: linear(RMSNorm(h), linear_fc1.weight) must reproduce linear_fc1's own
+output (``fused_norm_linear_check``; bench_eval fails the run if the check is missing or above
+``--bench-les-norm-tol``). The same manual RMSNorm is also checked on every MoE layer against its real pre-MLP
+norm output (top-k agreement). LES needs adjacent MoE layers after at least one leading layer (asserted).
 
 Lory (LoryRouter is not a TopKRouter) is not traced: TODO, it is accounted analytically
 (cache_sim.lory_accounting).
@@ -167,13 +170,16 @@ def save_trace(path: str, wins: List[dict], meta: dict) -> None:
 # ------------------------------------------------------------------------------------------------
 # recorder (needs megatron; imported lazily)
 # ------------------------------------------------------------------------------------------------
-def _norm_params(mod, config):
+def _norm_params(mod, config, fused: bool = False):
     """(weight, eps, zero_centered) of a TE RMSNorm or of the norm fused into a TE LayerNormLinear
-    (``layer_norm_weight``; its ``weight`` is the linear weight)."""
+    (``fused=True``: ``layer_norm_weight`` is required; its ``weight`` is the linear weight and must never be
+    taken as the norm gain)."""
     norm_type = getattr(mod, 'normalization', 'RMSNorm')
     if norm_type != 'RMSNorm':
         raise ValueError(f'{type(mod).__name__}: normalization {norm_type}, only RMSNorm is supported')
     w = getattr(mod, 'layer_norm_weight', None)
+    if w is None and fused:
+        raise ValueError(f'{type(mod).__name__}: fused norm without layer_norm_weight')
     if w is None:
         w = getattr(mod, 'weight', None)
     eps = getattr(mod, 'eps', None)
@@ -181,6 +187,29 @@ def _norm_params(mod, config):
         eps = config.layernorm_epsilon
     zc = bool(getattr(mod, 'zero_centered_gamma', getattr(config, 'layernorm_zero_centered_gamma', False)))
     return w, float(eps), zc
+
+
+def fused_norm_linear_check(h: torch.Tensor, mod, out, config) -> dict:
+    """Check the manual RMSNorm used for the first MoE layer's LES prediction against a real fused
+    LayerNormLinear (TE ``linear_fc1`` of the dense layer): recompute ``linear(RMSNorm(h, layer_norm_weight),
+    weight)`` and compare it with the module's own output ``out`` (tensor or (tensor, bias) tuple).
+    Returns the relative Frobenius error and the max abs difference (fp32)."""
+    w, eps, zc = _norm_params(mod, config, fused=True)
+    if w.shape[-1] != h.shape[-1]:
+        raise ValueError(f'norm weight {tuple(w.shape)} vs hidden {tuple(h.shape)}')
+    y = out[0] if isinstance(out, (tuple, list)) else out
+    x = h.to(w.dtype) if h.dtype != w.dtype else h  # the TE wrapper casts its input to the norm dtype
+    xn = rms_norm(x, w, eps, zc)
+    ref = torch.nn.functional.linear(xn, mod.weight.to(xn.dtype))
+    b = getattr(mod, 'bias', None)
+    returned_bias = isinstance(out, (tuple, list)) and len(out) > 1 and out[1] is not None
+    if b is not None and b.numel() == ref.shape[-1] and not returned_bias:
+        ref = ref + b.to(ref.dtype)
+    if ref.shape != y.shape:
+        raise ValueError(f'recomputed fc1 output {tuple(ref.shape)} vs real {tuple(y.shape)}')
+    d = ref.float() - y.float()
+    return dict(kind='fused', rel_err=float(d.norm() / y.float().norm().clamp_min(1e-30)),
+                max_abs=float(d.abs().max()))
 
 
 class RouteRecorder:
@@ -232,6 +261,12 @@ class RouteRecorder:
 
     # --- hooks -------------------------------------------------------------------------------
     def attach(self):
+        if self.les_k:  # validate before any hook is registered
+            first = self.layer_numbers[0]
+            if first < 1 or first - 1 not in self.layers:
+                raise ValueError(f'LES: no layer before the first MoE layer {first}')
+            if self.layer_numbers != list(range(first, first + self.L)):
+                raise ValueError(f'LES: MoE layers must be adjacent, got {self.layer_numbers}')
         for i, r in enumerate(self.routers):
             self.handles.append(r.register_forward_hook(self._make_hook(i), with_kwargs=True))
             if self.token_router[i] and self.check:
@@ -242,6 +277,8 @@ class RouteRecorder:
         if self.les_k:
             prev = self.layers[self.layer_numbers[0] - 1]
             self.handles.append(prev.mlp.register_forward_pre_hook(self._dense_hook))
+            if type(prev.pre_mlp_layernorm).__name__ == 'IdentityOp':
+                self.handles.append(prev.mlp.linear_fc1.register_forward_hook(self._fc1_hook))
         return self
 
     def detach(self):
@@ -252,7 +289,7 @@ class RouteRecorder:
     def arm(self):
         self.armed = True
         self.buf: Dict = dict(sel={}, pred={}, top1_g={}, top1_b={}, lcons={}, selfcheck={}, normcheck={},
-                              prenorm={}, n_rows=None, layout_checked=0)
+                              prenorm={}, n_rows=None, layout_checked=0, densecheck=None)
 
     def disarm(self):
         self.armed = False
@@ -272,15 +309,22 @@ class RouteRecorder:
             return
         h = args[0]
         fc1 = module.linear_fc1
-        w, eps, zc = _norm_params(fc1, self.config)
+        w, eps, zc = _norm_params(fc1, self.config, fused=True)
         prev_layer = self.layers[self.layer_numbers[0] - 1]
         if type(prev_layer.pre_mlp_layernorm).__name__ == 'IdentityOp':
             if w is None:
                 raise RuntimeError('dense layer before the first MoE layer has neither a pre-MLP norm nor a fused one')
-            x = rms_norm(h, w, eps, zc)
-        else:  # mlp input is already normed
+            x = rms_norm(h.to(w.dtype) if h.dtype != w.dtype else h, w, eps, zc)
+        else:  # mlp input is already normed by the real (standalone) norm: exact, nothing to check
             x = h
+            self.buf['densecheck'] = dict(kind='standalone')
         self.buf['pred'][0] = self._predict(self.routers[0], x)
+
+    def _fc1_hook(self, module, args, output):
+        if not getattr(self, 'armed', False):
+            return
+        with torch.no_grad():
+            self.buf['densecheck'] = fused_norm_linear_check(args[0], module, output, self.config)
 
     def _make_norm_hook(self, i):
         def hook(module, args):
@@ -374,6 +418,7 @@ class RouteRecorder:
             if missing:
                 raise RuntimeError(f'no LES prediction for MoE layers {missing} (dense pre-hook not hit?)')
             out['pred'] = torch.stack([pick(b['pred'][i]) for i in range(self.L)]).cpu().numpy()
+            out['densecheck'] = b['densecheck']  # None = the fused-norm check did not run (bench_eval fails)
         if all(self.token_router):
             out['top1_b'] = torch.stack([pick(b['top1_b'][i]) for i in range(self.L)]).cpu().numpy()
             out['selfcheck'] = [b['selfcheck'][i] for i in range(self.L)]
