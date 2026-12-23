@@ -4,7 +4,8 @@ measured: it replays the real routing trace (route_trace.py npz) through a cache
 an async prefetch worker with stated device parameters. Same code for every method.
 
   python les_latency.py <trace.npz> --out lat.json [--grid 8,16,32] [--bw 1,2,5,10]
-                        [--t-layer-ms 0.1,0.3,1,3] [--windows 16] [--threads 32]
+                        [--t-layer-ms 0.1,0.3,1,3] [--windows 32] [--threads 32]
+                        [--io-regime overlap|bytes|both]
 
 Methods (rows):
   no_cache         no expert cache: every requested expert read every token, synchronously
@@ -15,7 +16,9 @@ Methods (rows):
                    no first-MoE-layer prediction
   om_off_K{K}      OM with the decode window off (no cross-token cache): the worker reads the top-K
                    prediction into the ping-pong tail; source-faithful stale residency filter
-                   (cache_sim._les_off_layers)
+                   (cache_sim._les_off_layers). Assumes OM shared_bank = on (slot tensors are views of
+                   one bank, OM llama-moe-slot.cpp:652-659): only then is a layer's map cleared per step
+                   (:2390 shared_bank && !window_mode)
   om_off_nofilter_K{K}  the same with that filter disabled (decomposition)
 
 Event model, per token t (batch 1, decode):
@@ -42,8 +45,21 @@ Event model, per token t (batch 1, decode):
 Storage device: ONE server of bandwidth BW (aggregate effective bandwidth of all preadv threads).
 Reads are served per expert, S_e / BW each. A demand batch waits for the prefetch expert currently in
 service (non-preemptive at expert granularity), then runs n * S_e / BW + tau; prefetch experts not
-started yet are pushed back behind it (demand priority). So when the prefetch stream saturates the
-device, time follows total bytes read (FK llama-moe-slot.cpp:94-96 reports this regime on devices).
+started yet are pushed back behind it (demand priority).
+I/O regimes (--io-regime overlap|bytes|both, default both; every row carries io_regime):
+  overlap  the event timeline above: prefetch reads overlap compute, demand reads are on the critical
+           path. The single device only gives time >= total bytes / BW (a lower bound); prefetch bytes
+           cost nothing while the device would otherwise be idle. This is the optimistic regime.
+  bytes    bandwidth-bound (les_prep.md: "prefetch and demand share BW and time follows total bytes"):
+           no read overlaps compute, ms/token = compute + (demand + prefetch reads) * S_e / BW
+           + tau * demand batches. FK llama-moe-slot.cpp:94-96 reports that on-device decode time
+           "tracks total bytes read, not critical-path bytes"; this row models that observation.
+           The read counts (incl. dropped arms and duplicate reads) come from the same overlap replay;
+           stall_ms is then all I/O time. For K = 0 (LRU, no-cache) both regimes are identical; for
+           LES bytes >= overlap (a demand batch waits at most for one in-service prefetch expert, which
+           is counted in the bytes). With tau = 0 and the same compute, LES is slower than LRU in this
+           regime exactly when it reads more bytes per token (it does at every point of our sweep).
+  Every row also carries io_ms (all reads * S_e / BW) and io_exceeds_compute (io_ms > compute_ms).
 Assumptions / simplifications (stated in the paper as "modeled"):
   * compute times are parameters (device compute for our model is unknown): per MoE layer t_layer is
     split t_attn = attn_frac * t_layer, t_moe = (1 - attn_frac) * t_layer; t_dense = t_head = t_layer
@@ -54,7 +70,8 @@ Assumptions / simplifications (stated in the paper as "modeled"):
   * expert bytes S_e: bf16 (2 bytes/param, 5.90 MB/expert for the 768-wide expert) and a Q4_K-equivalent
     (4.5 bits/param, 1.66 MB/expert); the non-expert weights are resident and not read.
 Sanity (tests/test_les_latency.py): BW -> infinity gives compute-bound time and the ideal-overlap counts
-of cache_sim exactly; zero compute gives bytes / BW for LRU and no-cache.
+of cache_sim exactly; zero compute gives bytes / BW for LRU and no-cache; the bytes regime equals the
+overlap regime for K = 0 and is >= it for LES.
 """
 from __future__ import annotations
 
@@ -77,8 +94,10 @@ MAXJ = cs.LES_MAX_DEPTH
 MODE_WINDOW = 0  # per-layer window of c + K slots (LRU when K = 0)
 MODE_OFF = 1     # decode window off, no cross-token cache (no-cache when K = 0)
 # accumulator slots
-A_TIME, A_COMPUTE, A_STALL, A_DEMAND, A_PF, A_DUP, A_ARMS, A_DROP, A_USEFUL, A_WASTED, A_LATE, A_DISC = range(12)
-NACC = 12
+A_TIME, A_COMPUTE, A_STALL, A_DEMAND, A_PF, A_DUP, A_ARMS, A_DROP, A_USEFUL, A_WASTED, A_LATE, A_DISC, \
+    A_BATCH = range(13)
+NACC = 13
+IO_REGIMES = ('overlap', 'bytes')
 
 
 @njit
@@ -307,6 +326,7 @@ def _lat_window(sel, pred, reset, mode, c, K, E, pf_protect, stale_filter, s_rea
                     busy_until = jdone[jn - 1]
                 acc[A_STALL] += end - now
                 acc[A_DEMAND] += n_miss
+                acc[A_BATCH] += 1
                 now = end
         now += t_head
         acc[A_COMPUTE] += t_head
@@ -364,11 +384,21 @@ def run_one(sel, pred, resets, spec: dict, E: int, s_read: float, tau: float, t_
     return acc
 
 
-def summarize(acc: np.ndarray, ntok: int, expert_bytes: float) -> dict:
+def summarize(acc: np.ndarray, ntok: int, expert_bytes: float, s_read: float = 0.0, tau: float = 0.0,
+              io_regime: str = 'overlap') -> dict:
+    """Per-token metrics of one replay under one I/O regime (module docstring). s_read = S_e / BW in ms."""
     per = acc / ntok
-    ms = per[A_TIME]
-    return dict(ms_per_token=float(ms), tok_s=float(1e3 / ms) if ms > 0 else float('inf'),
-                compute_ms=float(per[A_COMPUTE]), stall_ms=float(per[A_STALL]),
+    io_ms = (per[A_DEMAND] + per[A_PF]) * s_read
+    if io_regime == 'overlap':
+        ms, stall = per[A_TIME], per[A_STALL]
+    elif io_regime == 'bytes':
+        stall = io_ms + per[A_BATCH] * tau
+        ms = per[A_COMPUTE] + stall
+    else:
+        raise ValueError(io_regime)
+    return dict(io_regime=io_regime, ms_per_token=float(ms), tok_s=float(1e3 / ms) if ms > 0 else float('inf'),
+                compute_ms=float(per[A_COMPUTE]), stall_ms=float(stall), io_ms=float(io_ms),
+                io_exceeds_compute=bool(io_ms > per[A_COMPUTE]),
                 bytes_per_token_mb=float((per[A_DEMAND] + per[A_PF]) * expert_bytes / 1e6),
                 demand_reads=float(per[A_DEMAND]), prefetch_reads=float(per[A_PF]),
                 duplicate_reads=float(per[A_DUP]), arms=float(per[A_ARMS]), dropped_arms=float(per[A_DROP]),
@@ -378,7 +408,8 @@ def summarize(acc: np.ndarray, ntok: int, expert_bytes: float) -> dict:
 
 def sweep(trace: dict, grid=(8, 16, 32), bws=(1.0, 2.0, 5.0, 10.0), t_layers=(0.1, 0.3, 1.0, 3.0),
           attn_frac: float = 0.5, t_sync: float = 0.0875, tau: float = 0.0, expert_bytes=None,
-          les_k=(4,), om_k=(4, 8), off_k=(4, 8), windows: int = 0, threads: int = 1) -> dict:
+          les_k=(4,), om_k=(4, 8), off_k=(4, 8), windows: int = 0, threads: int = 1,
+          io_regimes=IO_REGIMES) -> dict:
     meta = trace['meta']
     sel = trace['sel']
     pred = trace.get('pred')
@@ -415,19 +446,20 @@ def sweep(trace: dict, grid=(8, 16, 32), bws=(1.0, 2.0, 5.0, 10.0), t_layers=(0.
         s_read = sb / (bw * 1e9) * 1e3 if bw > 0 else 0.0
         acc = run_one(sel, pred, resets, spec, E, s_read, tau, attn_frac * tl, (1 - attn_frac) * tl, t_sync,
                       tl, tl, preds_cache)
-        return dict(method=spec['method'], C=spec['C'], c=spec['c'], K=spec['K'], precision=prec,
-                    expert_bytes=sb, bw_gbs=bw, t_layer_ms=tl, **summarize(acc, ntok, sb))
+        return [dict(method=spec['method'], C=spec['C'], c=spec['c'], K=spec['K'], precision=prec,
+                     expert_bytes=sb, bw_gbs=bw, t_layer_ms=tl, **summarize(acc, ntok, sb, s_read, tau, reg))
+                for reg in io_regimes]
 
     t0 = time.time()
     if threads > 1:
         with ThreadPoolExecutor(threads) as ex:
-            rows = list(ex.map(work, jobs))
+            rows = [r for rs in ex.map(work, jobs) for r in rs]
     else:
-        rows = [work(j) for j in jobs]
+        rows = [r for j in jobs for r in work(j)]
     return dict(label='modeled', windows=W, tokens_per_window=T, num_moe_layers=L, topk=k,
                 params=dict(attn_frac=attn_frac, t_sync_ms=t_sync, io_latency_ms=tau,
                             t_dense_ms='= t_layer', t_head_ms='= t_layer', expert_bytes=expert_bytes,
-                            bw_gbs=list(bws), t_layer_ms=list(t_layers)),
+                            bw_gbs=list(bws), t_layer_ms=list(t_layers), io_regimes=list(io_regimes)),
                 methods=[{k_: v for k_, v in s.items()} for s in specs], rows=rows,
                 sec=round(time.time() - t0, 1), numba=cs.HAVE_NUMBA)
 
@@ -445,14 +477,17 @@ def main(argv=None):
     ap.add_argument('--fk-k', default='4')
     ap.add_argument('--om-k', default='4,8')
     ap.add_argument('--off-k', default='4,8')
-    ap.add_argument('--windows', type=int, default=16, help='first N windows (0 = all)')
+    ap.add_argument('--windows', type=int, default=32, help='first N windows (0 = all)')
+    ap.add_argument('--io-regime', default='both', choices=('overlap', 'bytes', 'both'),
+                    help='overlap: prefetch overlaps compute; bytes: time = compute + all bytes / BW')
     ap.add_argument('--threads', type=int, default=16)
     a = ap.parse_args(argv)
     ints = lambda s: [int(x) for x in s.split(',') if x]  # noqa: E731
     floats = lambda s: [float(x) for x in s.split(',') if x]  # noqa: E731
     res = sweep(cs.load_trace(a.trace), grid=ints(a.grid), bws=floats(a.bw), t_layers=floats(a.t_layer_ms),
                 attn_frac=a.attn_frac, t_sync=a.t_sync_ms, tau=a.io_latency_ms, les_k=ints(a.fk_k),
-                om_k=ints(a.om_k), off_k=ints(a.off_k), windows=a.windows, threads=a.threads)
+                om_k=ints(a.om_k), off_k=ints(a.off_k), windows=a.windows, threads=a.threads,
+                io_regimes=IO_REGIMES if a.io_regime == 'both' else (a.io_regime,))
     with open(a.out + '.tmp', 'w') as f:
         json.dump(res, f, indent=1)
     os.replace(a.out + '.tmp', a.out)

@@ -201,7 +201,8 @@ def test_sweep_and_cli(tmp_path):
     tr = trace(W=2, T=300, seed=3)
     res = ll.sweep(tr, grid=(8,), bws=(2.0, 1e12), t_layers=(0.5,), windows=1, threads=2)
     assert res['label'] == 'modeled'
-    rows = {(r['method'], r['precision'], r['bw_gbs']): r for r in res['rows']}
+    assert {r['io_regime'] for r in res['rows']} == {'overlap', 'bytes'}
+    rows = {(r['method'], r['precision'], r['bw_gbs']): r for r in res['rows'] if r['io_regime'] == 'overlap'}
     nc = rows[('no_cache', 'bf16', 2.0)]
     # no cache: every requested expert read, bytes per token = L * k * S_e
     assert nc['demand_reads'] == pytest.approx(4 * 4)
@@ -217,3 +218,36 @@ def test_sweep_and_cli(tmp_path):
     d = json.load(open(out))
     assert {r['method'] for r in d['rows']} == {'no_cache', 'lru_C8', 'fk_C8_K4', 'om_C8_K4', 'om_off_K4',
                                                  'om_off_K8', 'om_off_nofilter_K4', 'om_off_nofilter_K8'}
+    assert {r['io_regime'] for r in d['rows']} == {'overlap', 'bytes'} and len(d['rows']) == 2 * 2 * 8  # precisions x regimes
+    ll.main([str(path), '--out', str(out), '--grid', '8', '--bw', '5', '--t-layer-ms', '1', '--windows', '1',
+             '--threads', '1', '--io-regime', 'bytes'])
+    assert {r['io_regime'] for r in json.load(open(out))['rows']} == {'bytes'}
+
+
+def test_bytes_regime():
+    """Bandwidth-bound regime (FK llama-moe-slot.cpp:94-96): time = compute + all reads * S_e / BW
+    + tau per demand batch. Equal to the overlap timeline for K = 0, never faster than it for LES, and
+    LES (more bytes than LRU at the same C here) is slower than LRU."""
+    tr = trace(seed=4)
+    W, L, T = tr['sel'].shape[:3]
+    s_read, tau = 0.4, 0.01
+    comp = dict(t_attn=0.3, t_moe=0.3, t_sync=0.05, t_dense=0.6, t_head=0.6)
+    ms = {}
+    for sp in specs():
+        acc = run(ll._lat_window, tr, sp, s_read=s_read, tau=tau, **comp)
+        ov = ll.summarize(acc, W * T, 1e6, s_read, tau, 'overlap')
+        by = ll.summarize(acc, W * T, 1e6, s_read, tau, 'bytes')
+        reads = (acc[ll.A_DEMAND] + acc[ll.A_PF]) / (W * T)
+        assert by['ms_per_token'] == pytest.approx(ov['compute_ms'] + reads * s_read
+                                                   + acc[ll.A_BATCH] / (W * T) * tau)
+        assert by['io_ms'] == pytest.approx(ov['io_ms']) and by['io_ms'] == pytest.approx(reads * s_read)
+        if sp['K'] == 0:
+            assert by['ms_per_token'] == pytest.approx(ov['ms_per_token'])
+        else:
+            assert by['ms_per_token'] >= ov['ms_per_token'] - 1e-9, sp['method']
+        ms[sp['method']] = (ov['ms_per_token'], by['ms_per_token'], reads)
+    for C in (8, 16):
+        lru, fk = ms[f'lru_C{C}'], ms[f'fk_C{C}_K4']
+        assert fk[2] > lru[2] and fk[1] > lru[1]
+    with pytest.raises(ValueError):
+        ll.summarize(acc, 1, 1.0, 0.1, 0.0, 'other')
