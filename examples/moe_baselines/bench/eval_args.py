@@ -17,6 +17,10 @@ model-defining argument after ``pretrain_gpt.py`` and replaces the training-only
   built; the evaluator feeds its own batches through ``pretrain_gpt.forward_step``).
 * Paloma: ``--paloma-manifest`` from ``--manifest`` (default: the run's own), interval 1 (needed by
   argument validation only; nothing trains).
+* training-only flags of the baselines-2 runs (StickyMoE consistency loss, ReMoE router fine-tune:
+  losses, router-only freeze, fine-tune load and data skip) are dropped: this worktree's parser does not
+  know them and they do not change the forward (the losses return early unless training with grad
+  enabled; the checkpoint holds the same tensors).
 
 Prints one argument per line (NUL-free) for ``mapfile``.
 """
@@ -34,13 +38,18 @@ DROP_WITH_VALUE = {
     '--eval-iters', '--distributed-timeout-minutes', '--manual-gc-interval', '--exit-interval',
     '--paloma-subsets', '--paloma-micro-batch-size', '--wandb-project', '--wandb-exp-name',
     '--ckpt-step', '--moe-flex-dispatcher-backend', '--log-interval',
+    # baselines-2 (StickyMoE / ReMoE): training-only
+    '--moe-router-consistency-loss-coeff', '--train-data-skip-samples', '--pretrained-checkpoint',
 }
+# Prefixes of training-only flags (with or without a value): ReMoE losses / schedules / metrics.
+DROP_PREFIX = ('--moe-remoe-', '--no-moe-remoe-')
 # Boolean flags that are dropped.
 DROP_FLAG = {
     '--overlap-moe-expert-parallel-comm', '--overlap-param-gather',
     '--overlap-grad-reduce', '--log-throughput', '--moe-log-expert-load', '--moe-per-layer-logging',
     '--manual-gc', '--use-checkpoint-opt_param-scheduler', '--no-paloma-at-start',
     '--delay-wgrad-compute', '--moe-shared-expert-overlap',
+    '--freeze-all-but-router', '--finetune',
 }
 
 
@@ -74,6 +83,9 @@ def build(run_dir, ep, world, ckpt_step, manifest):
             continue
         if t in DROP_FLAG:
             i += 1
+            continue
+        if t.startswith(DROP_PREFIX):
+            i += 2 if has_val else 1
             continue
         out.append(t)
         if has_val:
