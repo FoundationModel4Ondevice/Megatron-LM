@@ -395,8 +395,9 @@ def _les_off_layers(sel, pred, reset, K, num_experts, stale_filter, crit, pf_loa
     2103-2125): no cross-token expert cache. SHARED BANK ASSUMED: OM clears a layer's map at the start
     of its own process() only if shared_bank && !window_mode (OM llama-moe-slot.cpp:2390-2391);
     shared_bank is on when the slot tensors are views of one bank (:652-659). Without a shared bank the
-    map is never cleared, residency persists across tokens, and neither this model nor the stale filter
-    below applies. With it, every MoE layer's map is cleared per step; the lookahead worker reads the top-K
+    per-step clear does not run (the other clears are only at park :2120 and at window entry
+    :2365-2368), so the layer map carries across tokens: that case is NOT modelled here (nor is the stale
+    filter below). With it, every MoE layer's map is cleared per step; the lookahead worker reads the top-K
     prediction for layer l (armed at layer l-1, after its demand reads) into a ping-pong tail of the
     shared bank (:117-119, bank_base :138) and process(l) takes them as free hits if requested (take()
     :326-344, :2425-2440). Everything else requested is read on the critical path.
@@ -718,7 +719,8 @@ def _les_grid_point(sel, pred, resets, s, k, E, steady_from, les_k, variants, no
 
 OM_OFF_ASSUMES = ('shared bank: OM shared_bank = on (slot tensors are views of one bank, '
                   'llama-moe-slot.cpp:652-659), so each layer map is cleared per step '
-                  '(:2390 shared_bank && !window_mode); without it residency persists across tokens')
+                  '(:2390 shared_bank && !window_mode); without it that clear does not run and the map '
+                  'carries across tokens (not modelled)')
 
 
 def les_window_off(sel, pred, resets, k, E, les_off_k, ntok, p) -> dict:
