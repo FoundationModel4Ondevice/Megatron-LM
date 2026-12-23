@@ -134,7 +134,9 @@ def test_routetrace_mode(tmp_path, cpu_gating):
                       routed_params=3 * 8 * cs.UNIT_768)
     res = cs.simulate(tr, grid=(2, 4), les_k=(2, 3), steady_from=8)
     assert res['grid'][0]['lru']['loads']['per_token'] > 0
-    assert 'K3' in res['grid'][2]['les']
+    les4 = res['grid'][2]['les']  # slots 4, top-k 2: K = 3 > k is OM-only, c = 1 < k is clamped to 2
+    assert 'fk_K3' not in les4 and les4['om_K3']['clamped'] and les4['om_K3']['c'] == 2
+    assert les4['fk_K2']['c'] == 2 and not les4['fk_K2']['clamped']
     # traced subset only, mismatching reference -> SystemExit after writing the outputs
     (tmp_path / 'out' / 'pg19.json').write_text(json.dumps({'paloma/pg19/loss': ref + 1.0}))
     with pytest.raises(SystemExit, match='checks failed'):
