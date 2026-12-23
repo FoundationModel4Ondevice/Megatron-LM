@@ -19,7 +19,7 @@ Methods (rows):
                    (cache_sim._les_off_layers). Assumes OM shared_bank = on (slot tensors are views of
                    one bank, OM llama-moe-slot.cpp:652-659): only then is a layer's map cleared per step
                    (:2390 shared_bank && !window_mode)
-  om_off_nofilter_K{K}  the same with that filter disabled (decomposition)
+  om_off_nofilter_K{K}  the same with that filter disabled (decomposition; same shared-bank assumption)
 
 Event model, per token t (batch 1, decode):
   1. dense block + embedding: t_dense compute, split like a MoE layer: attention part, then (FK only)
@@ -356,9 +356,9 @@ def method_specs(k: int, grid: Sequence[int], les_k: Sequence[int] = (4,), om_k:
     for K in off_k:
         if K <= pred_width:
             rows.append(dict(method=f'om_off_K{K}', mode=MODE_OFF, c=0, K=K, pf_protect=0, no_first=True,
-                             stale=1, C=0))
+                             stale=1, C=0, assumes=cs.OM_OFF_ASSUMES))
             rows.append(dict(method=f'om_off_nofilter_K{K}', mode=MODE_OFF, c=0, K=K, pf_protect=0,
-                             no_first=True, stale=0, C=0))
+                             no_first=True, stale=0, C=0, assumes=cs.OM_OFF_ASSUMES))
     return rows
 
 
@@ -447,7 +447,8 @@ def sweep(trace: dict, grid=(8, 16, 32), bws=(1.0, 2.0, 5.0, 10.0), t_layers=(0.
         acc = run_one(sel, pred, resets, spec, E, s_read, tau, attn_frac * tl, (1 - attn_frac) * tl, t_sync,
                       tl, tl, preds_cache)
         return [dict(method=spec['method'], C=spec['C'], c=spec['c'], K=spec['K'], precision=prec,
-                     expert_bytes=sb, bw_gbs=bw, t_layer_ms=tl, **summarize(acc, ntok, sb, s_read, tau, reg))
+                     expert_bytes=sb, bw_gbs=bw, t_layer_ms=tl, **summarize(acc, ntok, sb, s_read, tau, reg),
+                     **({'assumes': spec['assumes']} if 'assumes' in spec else {}))
                 for reg in io_regimes]
 
     t0 = time.time()

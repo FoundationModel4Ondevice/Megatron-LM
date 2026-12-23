@@ -13,7 +13,8 @@ LES rows (grid[*].les, one per variant / c / K; the semantics are written to ``l
                    first-MoE-layer prediction, K <= 16
   om_evict_K{K}    OM prefetch eviction with the first-layer prediction (decomposition)
   Window c = slots - K. Only runtime configs are emitted: c <= 0 is the decode-window-off mode
-  (top-level ``les_window_off``: om_off_K{K}, om_off_nofilter_K{K}, plus the ``no_cache`` baseline);
+  (top-level ``les_window_off``: om_off_K{K}, om_off_nofilter_K{K}, plus the ``no_cache`` baseline;
+  the om_off rows assume OM shared_bank = on, see _les_off_layers);
   1 <= c < top-k is clamped up to top-k (``clamped``; the window then exceeds the budget).
 
 CPU only: numpy, numba if importable (otherwise the same kernels run as plain Python: fine for tests,
@@ -391,8 +392,11 @@ def _les_layers(sel, pred, reset, c, K, num_experts, steady_from,
 @njit
 def _les_off_layers(sel, pred, reset, K, num_experts, stale_filter, crit, pf_loads, pf_useful, pf_wasted):
     """OM LES with the decode window OFF (LLAMA_MOE_DECODE_WINDOW unset or <= 0; OM llama-model.cpp:
-    2103-2125): no cross-token expert cache. Every MoE layer's map is cleared at the start of its own
-    process() (shared bank, OM llama-moe-slot.cpp:2390-2391); the lookahead worker reads the top-K
+    2103-2125): no cross-token expert cache. SHARED BANK ASSUMED: OM clears a layer's map at the start
+    of its own process() only if shared_bank && !window_mode (OM llama-moe-slot.cpp:2390-2391);
+    shared_bank is on when the slot tensors are views of one bank (:652-659). Without a shared bank the
+    map is never cleared, residency persists across tokens, and neither this model nor the stale filter
+    below applies. With it, every MoE layer's map is cleared per step; the lookahead worker reads the top-K
     prediction for layer l (armed at layer l-1, after its demand reads) into a ping-pong tail of the
     shared bank (:117-119, bank_base :138) and process(l) takes them as free hits if requested (take()
     :326-344, :2425-2440). Everything else requested is read on the critical path.
@@ -712,6 +716,11 @@ def _les_grid_point(sel, pred, resets, s, k, E, steady_from, les_k, variants, no
     return les
 
 
+OM_OFF_ASSUMES = ('shared bank: OM shared_bank = on (slot tensors are views of one bank, '
+                  'llama-moe-slot.cpp:652-659), so each layer map is cleared per step '
+                  '(:2390 shared_bank && !window_mode); without it residency persists across tokens')
+
+
 def les_window_off(sel, pred, resets, k, E, les_off_k, ntok, p) -> dict:
     """No-cache baseline and OM window-off LES rows (independent of the slot budget)."""
     L = sel.shape[1]
@@ -727,7 +736,7 @@ def les_window_off(sel, pred, resets, k, E, les_off_k, ntok, p) -> dict:
             r = run_les_off(sel, pred, resets, K, E, stale)
             name = f'om_off_K{K}' if stale else f'om_off_nofilter_K{K}'
             out[name] = dict(variant='om_window_off', K=K, first_layer_pred=False, stale_filter=stale,
-                             bank_slots_min=k + 2 * K,
+                             assumes=OM_OFF_ASSUMES, bank_slots_min=k + 2 * K,
                              bank_gb_bf16=gb((k + 2 * K) * p['unit']),
                              **_les_metrics(r, ntok))
     return out

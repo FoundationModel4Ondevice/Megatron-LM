@@ -202,6 +202,7 @@ def test_sweep_and_cli(tmp_path):
     res = ll.sweep(tr, grid=(8,), bws=(2.0, 1e12), t_layers=(0.5,), windows=1, threads=2)
     assert res['label'] == 'modeled'
     assert {r['io_regime'] for r in res['rows']} == {'overlap', 'bytes'}
+    assert all(('shared_bank = on' in r.get('assumes', '')) == r['method'].startswith('om_off') for r in res['rows'])
     rows = {(r['method'], r['precision'], r['bw_gbs']): r for r in res['rows'] if r['io_regime'] == 'overlap'}
     nc = rows[('no_cache', 'bf16', 2.0)]
     # no cache: every requested expert read, bytes per token = L * k * S_e

@@ -652,6 +652,7 @@ def test_simulate_end_to_end(tmp_path):
     off = res['les_window_off']
     assert off['no_cache']['loads']['per_token'] == pytest.approx(L * k)
     assert set(off) == {'no_cache', 'om_off_K4', 'om_off_nofilter_K4', 'om_off_K8', 'om_off_nofilter_K8'}
+    assert all('shared_bank = on' in off[n]['assumes'] for n in off if n != 'no_cache')
     # perfect prefix of width 4, no stale filter: only the first MoE layer (never predicted in OM) misses
     assert off['om_off_nofilter_K4']['critical_misses']['per_token'] == pytest.approx(k)
     assert off['om_off_nofilter_K4']['critical_misses']['per_layer'][1:] == [0.0] * (L - 1)
