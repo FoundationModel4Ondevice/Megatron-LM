@@ -10,9 +10,10 @@
 #        FULL_NLL (1 = score every PG19 row and compare the loss with REF, default 1; a missing REF is a failure
 #        unless ALLOW_NO_REF=1),
 #        SIM (1 = run cache_sim.py after the trace, default 1), SIM_ARGS, PARAM_KEY (expected_params.json key to
-#        cross-check the parameter count, e.g. token | stepped | ours_6x18),
-#        LAT (1 = also run les_latency.py, the MODELED decode-latency sweep, on CPU after cache_sim; default 0),
-#        LAT_ARGS.
+#        cross-check the parameter count, e.g. token | stepped | ours_6x18).
+#   The MODELED decode-latency sweep (les_latency.py) is NOT run here: it is CPU-only and would hold the GPU
+#   allocation. Run it afterwards as a separate CPU step (command printed at the end; --windows 32, both
+#   I/O regimes: overlap and bandwidth-bound).
 #   cache_sim emits the LES rows for both upstream semantics (FK tc-mb@410b7f1, pure OM OpenBMB@a64932e),
 #   c >= top-k only, plus the OM window-off rows and the no-cache baseline (cache_sim.py docstring).
 #   e.g. GPUS=1 research/runs/tools/gtest.sh env GPU_LIST=0 \
@@ -40,12 +41,11 @@ if [ "${SIM:-1}" = 1 ] && python3 -c 'import numba' 2>/dev/null; then
   for RESET in window bos; do
     python3 "$HERE/cache_sim.py" "$TRACE" --reset "$RESET" "${XP[@]}" ${SIM_ARGS:-}
   done
-  if [ "${LAT:-0}" = 1 ]; then
-    python3 "$HERE/les_latency.py" "$TRACE" --out "$OUT/routing/pg19.latency_modeled.json" ${LAT_ARGS:-}
-  fi
 else
   # without numba the simulator is plain Python (slow): do not hold the GPU allocation for it
   echo "[run_routetrace] cache_sim skipped (SIM=${SIM:-1}, numba importable: $(python3 -c 'import numba' 2>/dev/null && echo yes || echo no))."
   echo "  run on CPU (numpy + numba): for r in window bos; do python3 $HERE/cache_sim.py $TRACE --reset \$r ${XP[*]} ${SIM_ARGS:-}; done"
 fi
 echo "[run_routetrace] done: $OUT/routetrace_pg19.json $OUT/routing/pg19.npz $OUT/routing/pg19.sim_{window,bos}.json"
+echo "  modeled latency (CPU step, numpy + numba, not in this GPU job):"
+echo "  python3 $HERE/les_latency.py $TRACE --out $OUT/routing/pg19.latency_modeled.json --windows 32 --threads 48"
