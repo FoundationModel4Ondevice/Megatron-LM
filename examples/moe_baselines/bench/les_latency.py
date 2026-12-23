@@ -19,8 +19,9 @@ Methods (rows):
   om_off_nofilter_K{K}  the same with that filter disabled (decomposition)
 
 Event model, per token t (batch 1, decode):
-  1. dense block + embedding: t_dense compute. FK only: the dense block's prediction for the first MoE
-     layer is armed now (FK hand-off).
+  1. dense block + embedding: t_dense compute, split like a MoE layer: attention part, then (FK only)
+     the dense block's prediction for the first MoE layer is armed (FK hand-off, computed from the
+     dense block's ffn_norm before its FFN, FK minicpm5-moe.cpp:486-495), then the dense FFN part.
   2. per MoE layer l:
      a. attention + router: t_attn compute.
      b. process(l): t_sync host overhead (OM llama-moe-slot.h:49, ~3.5 ms / 40 layers).
@@ -32,9 +33,10 @@ Event model, per token t (batch 1, decode):
         main path (duplicate read, OM :304-322); the late prefetch copy is discarded when it lands
         (publish_slot_in_window :870-878). Demand eviction: two-pass LRU (pass 0 keeps the prediction
         made for this layer), never a slot claimed by an in-flight prefetch.
-     d. arm(l+1): the prediction for l+1 is filtered by l+1's residency and armed only if the worker is
-        idle (drop-if-busy, OM arm() :352-395). The worker claims slots at arm time (prefetch eviction
-        per variant) and reads the experts back to back.
+     d. arm(l+1), right after layer l's demand reads (OM process() :2600-2629): the prediction for l+1 is
+        filtered by l+1's residency and armed only if the worker is idle (drop-if-busy, OM arm()
+        :352-395). The worker claims slots at arm time (prefetch eviction per variant) and reads the
+        experts back to back, overlapped with e. and with layer l+1's attention.
      e. expert compute: t_moe (fixed per layer; FFN of k routed + shared experts).
   3. head: t_head compute.
 Storage device: ONE server of bandwidth BW (aggregate effective bandwidth of all preadv threads).
@@ -44,7 +46,8 @@ started yet are pushed back behind it (demand priority). So when the prefetch st
 device, time follows total bytes read (FK llama-moe-slot.cpp:94-96 reports this regime on devices).
 Assumptions / simplifications (stated in the paper as "modeled"):
   * compute times are parameters (device compute for our model is unknown): per MoE layer t_layer is
-    split t_attn = attn_frac * t_layer, t_moe = (1 - attn_frac) * t_layer; t_dense = t_head = t_layer;
+    split t_attn = attn_frac * t_layer, t_moe = (1 - attn_frac) * t_layer; t_dense = t_head = t_layer
+    (the dense block split the same way around the FK hand-off);
   * no compute/IO contention beyond the shared device; IO threads only change the effective BW;
   * no MATMUL_SPLIT reordering (upstream default off), no prewarm, no speculative decoding, no prefill:
     caches start empty at every reset (window), like cache_sim --reset window;
@@ -81,6 +84,7 @@ NACC = 12
 @njit
 def _lat_window(sel, pred, reset, mode, c, K, E, pf_protect, stale_filter, s_read, tau,
                 t_attn, t_moe, t_sync, t_dense, t_head, acc):
+    # the dense block is split like a MoE layer: t_attn / (t_attn + t_moe) of it before the FK hand-off
     """One window. sel [L, T, k], pred [L, T, K] (already masked per variant). Times in ms.
     Accumulates into acc[NACC] (see A_*)."""
     L, T, k = sel.shape
@@ -115,8 +119,10 @@ def _lat_window(sel, pred, reset, mode, c, K, E, pf_protect, stale_filter, s_rea
             jn = 0
             jl = -1
             busy_until = -1.0
-        now += t_dense
-        acc[A_COMPUTE] += t_dense
+        tot = t_attn + t_moe
+        t_dense_pre = t_dense * (t_attn / tot) if tot > 0 else 0.0
+        now += t_dense_pre
+        acc[A_COMPUTE] += t_dense_pre
         for step in range(L + 1):
             # ---------------- arm(target) ----------------
             # step 0: FK dense hand-off (pred[0] is masked for OM); step l + 1: after layer l's demand
@@ -197,6 +203,10 @@ def _lat_window(sel, pred, reset, mode, c, K, E, pf_protect, stale_filter, s_rea
                                     unused[tgt, best] = False
                                 stamp[tgt, best] = -1
                                 size[tgt] -= 1
+            # after the arm: the dense FFN (step 0) or layer step-1's expert compute
+            dt = (t_dense - t_dense_pre) if step == 0 else t_moe
+            now += dt
+            acc[A_COMPUTE] += dt
             if step == L:
                 break
             # ---------------- layer l ----------------
@@ -298,8 +308,6 @@ def _lat_window(sel, pred, reset, mode, c, K, E, pf_protect, stale_filter, s_rea
                 acc[A_STALL] += end - now
                 acc[A_DEMAND] += n_miss
                 now = end
-            now += t_moe
-            acc[A_COMPUTE] += t_moe
         now += t_head
         acc[A_COMPUTE] += t_head
     # prefetched experts never demanded before the end

@@ -160,6 +160,29 @@ def test_window_off_late_job_is_not_used():
     assert acc[ll.A_LATE] == 0 and acc[ll.A_USEFUL] == 1 and acc[ll.A_DEMAND] == 1
 
 
+def test_prefetch_overlaps_the_previous_layers_expert_compute():
+    """The prefetch for layer l+1 is armed right after layer l's demand reads, so it overlaps layer l's
+    expert compute (t_moe) and layer l+1's attention: here it lands only thanks to t_moe."""
+    sel = np.array([[[1]], [[2]]], np.uint8)
+    pred = np.array([[[NONE]], [[2]]], np.uint8)
+    tr = dict(sel=sel[None], pred=pred[None], meta=dict(num_experts=8))
+    for spec in (dict(mode=ll.MODE_OFF, c=0, K=1, pf_protect=0, stale=1, no_first=True),
+                 dict(mode=ll.MODE_WINDOW, c=1, K=1, pf_protect=0, stale=0, no_first=True)):
+        # layer 0: attention to 0.2, demand read to 1.2, arm (prefetch 1.2 -> 2.2), experts to 2.2;
+        # layer 1: attention to 2.4 -> expert 2 has landed: free hit, no duplicate read
+        acc = run(ll._lat_window, tr, spec, s_read=1.0, t_attn=0.2, t_moe=1.0)
+        assert acc[ll.A_USEFUL] == 1 and acc[ll.A_DUP] == 0 and acc[ll.A_LATE] == 0, spec['mode']
+        assert acc[ll.A_DEMAND] == 1 and acc[ll.A_PF] == 1
+        assert acc[ll.A_TIME] == pytest.approx(3.4) and acc[ll.A_STALL] == pytest.approx(1.0)
+    # FK dense hand-off: armed after the dense block's attention share, before its FFN
+    spec = dict(mode=ll.MODE_WINDOW, c=1, K=1, pf_protect=1, stale=0, no_first=False)
+    pred0 = np.array([[[1]], [[NONE]]], np.uint8)
+    tr0 = dict(sel=sel[None], pred=pred0[None], meta=dict(num_experts=8))
+    # dense 2.0 ms split 1:1 (t_attn = t_moe): arm at 1.0, read 1.0 -> 2.0; layer 0 demand at 2.0 + 0.5
+    acc = run(ll._lat_window, tr0, spec, s_read=1.0, t_attn=0.5, t_moe=0.5, t_dense=2.0)
+    assert acc[ll.A_USEFUL] == 1 and acc[ll.A_DEMAND] == 1  # expert 2 of layer 1 is a demand read
+
+
 def test_window_unpublished_prefetch_is_read_twice():
     """Window mode: a requested expert whose prefetch has not landed is read again on the critical path
     (duplicate read); the late copy is discarded when it lands."""
