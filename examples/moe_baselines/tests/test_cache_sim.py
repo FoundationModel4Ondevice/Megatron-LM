@@ -128,14 +128,154 @@ def brute_opt(sel_l, slots):
     return best[0]
 
 
+# Verbatim copy of cache_sim._les_layers before the FK/OM variant option (bench-eval c0c8dc700), kept
+# as the FK regression reference (compiled with the same njit as the simulator).
+def _les_layers_prev(sel, pred, reset, c, K, num_experts, steady_from,
+                crit, pf_loads, pf_useful, pf_wasted, evicts, steady):
+    """LES (Lookahead Expert Scheduling) per layer: window of c + K slots, one LRU shared by cache and
+    prefetch. At token t, layer l: (1) prefetch the top-K prediction for (t, l) that is not resident
+    (inserted as MRU; eviction protects the prediction); (2) demand R: misses are critical-path loads;
+    eviction pass 0 skips R and the prediction, pass 1 only R. A prefetched expert evicted (or still
+    unused at the end/reset) before any demand hit is wasted. Returns the peak resident experts."""
+    L, T, k = sel.shape
+    cap = c + K
+    peak_sizes = np.zeros(T, np.int64)
+    for l in range(L):
+        stamp = np.full(num_experts, -1, np.int64)
+        pend = np.zeros(num_experts, np.bool_)
+        prot = np.full(num_experts, -1, np.int64)  # token at which the expert is predicted
+        size = 0
+        clock = 0
+        for t in range(T):
+            if reset[t]:
+                for e in range(num_experts):
+                    if stamp[e] >= 0 and pend[e]:
+                        pf_wasted[l] += 1
+                    stamp[e] = -1
+                    pend[e] = False
+                size = 0
+            # (1) prefetch
+            first = clock
+            for j in range(K):
+                e = pred[l, t, j]
+                if e == NONE:
+                    continue
+                prot[e] = t
+                if stamp[e] < 0:
+                    stamp[e] = clock
+                    clock += 1
+                    pend[e] = True
+                    pf_loads[l] += 1
+                    if t >= steady_from:
+                        steady[l] += 1
+                    size += 1
+            while size > cap:
+                best = -1
+                bstamp = 1 << 62
+                for e in range(num_experts):
+                    s = stamp[e]
+                    if s >= 0 and prot[e] != t and s < bstamp:
+                        bstamp = s
+                        best = e
+                if best < 0:  # cannot happen while cap >= K
+                    for e in range(num_experts):
+                        s = stamp[e]
+                        if s >= 0 and s < first and s < bstamp:
+                            bstamp = s
+                            best = e
+                if pend[best]:
+                    pf_wasted[l] += 1
+                    pend[best] = False
+                stamp[best] = -1
+                size -= 1
+                evicts[l] += 1
+            # (2) demand
+            first = clock
+            for j in range(k):
+                e = sel[l, t, j]
+                if e == NONE:
+                    continue
+                if stamp[e] < 0:
+                    crit[l] += 1
+                    if t >= steady_from:
+                        steady[l] += 1
+                    size += 1
+                elif pend[e]:
+                    pf_useful[l] += 1
+                pend[e] = False
+                stamp[e] = clock
+                clock += 1
+            while size > cap:
+                best = -1
+                bstamp = 1 << 62
+                for e in range(num_experts):
+                    s = stamp[e]
+                    if s >= 0 and s < first and prot[e] != t and s < bstamp:
+                        bstamp = s
+                        best = e
+                if best < 0:
+                    for e in range(num_experts):
+                        s = stamp[e]
+                        if s >= 0 and s < first and s < bstamp:
+                            bstamp = s
+                            best = e
+                if pend[best]:
+                    pf_wasted[l] += 1
+                    pend[best] = False
+                stamp[best] = -1
+                size -= 1
+                evicts[l] += 1
+            peak_sizes[t] += size
+        for e in range(num_experts):
+            if stamp[e] >= 0 and pend[e]:
+                pf_wasted[l] += 1
+    peak = 0
+    for t in range(T):
+        if peak_sizes[t] > peak:
+            peak = peak_sizes[t]
+    return peak
+
+
+
+_les_layers_prev = cs.njit(_les_layers_prev)
+
+
+def _py_les(pf_protect):
+    core = cs._les_core.py_func if cs.HAVE_NUMBA else cs._les_core
+
+    def les(sel, pred, reset, c, K, E, steady_from, *b):
+        return core(sel, pred, reset, c, K, E, steady_from, pf_protect, *b)
+    return les
+
+
+def _compiled_les(pf_protect):
+    def les(sel, pred, reset, c, K, E, steady_from, *b):
+        return cs._les_core(sel, pred, reset, c, K, E, steady_from, pf_protect, *b)
+    return les
+
+
 def kernels():
     """(name, lru, global, belady, les) for the compiled and the plain-Python kernels."""
     ks = [('compiled' if cs.HAVE_NUMBA else 'python',
            cs._lru_layers, cs._lru_global, cs._belady_layers, cs._les_layers)]
     if cs.HAVE_NUMBA:
         ks.append(('python', cs._lru_layers.py_func, cs._lru_global.py_func,
-                   cs._belady_layers.py_func, cs._les_layers.py_func))
+                   cs._belady_layers.py_func, _py_les(1)))
     return ks
+
+
+def les_kernels():
+    """(name, variant, les kernel with the FK signature) for both variants and both kernel paths."""
+    ks = []
+    for v, pfp in (('fk', 1), ('om', 0)):
+        ks.append((f"{'compiled' if cs.HAVE_NUMBA else 'python'}-{v}", v, _compiled_les(pfp)))
+        if cs.HAVE_NUMBA:
+            ks.append((f'python-{v}', v, _py_les(pfp)))
+    return ks
+
+
+LES_KERNELS = les_kernels()
+LES_IDS = [x[0] for x in LES_KERNELS]
 
 
 KERNELS = kernels()
@@ -297,6 +437,143 @@ def test_les_k0_is_lru_and_perfect_predictor(kern):
     assert useful.sum() == 0 and wasted.sum() == pf.sum() > 0
 
 
+@pytest.mark.parametrize('kern', LES_KERNELS, ids=LES_IDS)
+def test_les_k0_is_lru_both_variants(kern):
+    _, _, les = kern
+    rng = np.random.default_rng(14)
+    L, T, k, E = 3, 300, 4, 32
+    sel = local_trace(rng, L, T, k, E, p_keep=0.5)
+    reset = window_reset(T)
+    reset[150] = True
+    for slots in (4, 6, 12):
+        a = bufs(L)
+        cs._lru_layers(sel, reset, slots, E, 0, *a)
+        b = bufs(L, 6)
+        les(sel, np.full((L, T, 0), NONE, np.uint8), reset, slots, 0, E, 0, *b)
+        np.testing.assert_array_equal(b[0], a[0])
+        np.testing.assert_array_equal(b[4], a[1])
+        assert b[1].sum() == b[2].sum() == b[3].sum() == 0
+
+
+def test_les_fk_vs_om_eviction_hand_trace():
+    """k = 1, c = 1, K = 2 (window 3), experts A..E = 0..4:
+      t0 pred [A, B] -> prefetch A, B;            demand A: hit
+      t1 pred [C, D] -> prefetch C, D, overflow:  both variants evict B (oldest, not predicted/claimed)
+                                                  demand C: hit
+      t2 pred [A, E] -> A resident, prefetch E, overflow:
+           FK evicts D (oldest outside the prediction {A, E}) -> demand A hits
+           OM evicts A (oldest slot not claimed by this batch, no prediction protection) -> A is a
+           critical miss; the demand eviction then removes D (pass 0 keeps the predicted E)."""
+    A, B, C, D, E_ = 0, 1, 2, 3, 4
+    sel = np.array([[[A], [C], [A]]], np.uint8)
+    pred = np.array([[[A, B], [C, D], [A, E_]]], np.uint8)
+    reset = window_reset(3)
+    want = dict(fk=dict(crit=0, pf=5, useful=2, wasted=3, ev=2), om=dict(crit=1, pf=5, useful=2, wasted=3, ev=3))
+    for _, v, les in LES_KERNELS:
+        b = bufs(1, 6)
+        peak = les(sel, pred, reset, 1, 2, 8, 0, *b)
+        crit, pf, useful, wasted, ev, st = (int(x[0]) for x in b)
+        assert dict(crit=crit, pf=pf, useful=useful, wasted=wasted, ev=ev) == want[v], v
+        assert peak == 3
+    # the original kernel (FK) gives the same counts
+    b = bufs(1, 6)
+    _les_layers_prev(sel, pred, reset, 1, 2, 8, 0, *b)
+    assert [int(x[0]) for x in b[:5]] == [0, 5, 2, 3, 2]
+
+
+def test_les_fk_regression_vs_previous_kernel():
+    """FK numbers equal the kernel before the variant option, kernel level and through simulate()."""
+    rng = np.random.default_rng(21)
+    L, T, k, E = 4, 1500, 4, 64
+    sel = local_trace(rng, L, T, k, E, p_keep=0.6)
+    reset = window_reset(T)
+    reset[700] = True
+    # a noisy predictor: half the real next set plus random experts, width 8
+    pred = np.full((L, T, 8), NONE, np.uint8)
+    for l in range(L):
+        for t in range(T):
+            keep = [int(e) for e in sel[l, t] if rng.random() < 0.6]
+            while len(keep) < 8:
+                e = int(rng.integers(E))
+                if e not in keep:
+                    keep.append(e)
+            pred[l, t] = keep
+    for c, K in ((4, 4), (12, 4), (2, 2), (8, 8)):
+        a, b = bufs(L, 6), bufs(L, 6)
+        pa = _les_layers_prev(sel, np.ascontiguousarray(pred[:, :, :K]), reset, c, K, E, 100, *a)
+        pb = cs._les_layers(sel, np.ascontiguousarray(pred[:, :, :K]), reset, c, K, E, 100, *b)
+        assert pa == pb
+        for x, y in zip(a, b):
+            np.testing.assert_array_equal(x, y)
+        r = cs.run_les(sel[None], pred[None], reset[None], c, K, E, 100, 'fk', False)
+        for n, x in zip(('crit', 'pf_loads', 'pf_useful', 'pf_wasted', 'evicts', 'steady'), a):
+            np.testing.assert_array_equal(r[n][0], x)
+
+
+def test_les_perfect_predictor_both_variants():
+    """Prediction = the real set (K = k): FK never misses; OM can (a resident predicted expert is not
+    protected from the prefetch eviction) but never more than LRU at the same window."""
+    rng = np.random.default_rng(8)
+    L, T, k, E = 3, 600, 4, 32
+    sel = local_trace(rng, L, T, k, E, p_keep=0.5)
+    reset = window_reset(T)
+    for c in (4, 8):
+        fk, om, lru = bufs(L, 6), bufs(L, 6), bufs(L)
+        cs._les_core(sel, sel.copy(), reset, c, k, E, 0, 1, *fk)
+        cs._les_core(sel, sel.copy(), reset, c, k, E, 0, 0, *om)
+        cs._lru_layers(sel, reset, c + k, E, 0, *lru)
+        assert fk[0].sum() == 0 and fk[3].sum() == 0
+        assert om[0].sum() <= lru[0].sum()
+    # first-layer mask: only layer 0 loses its prediction (FK: its misses equal LRU at the window)
+    tr_pred = cs.les_pred(sel[None], k, no_first=True)[0]
+    assert (tr_pred[0] == NONE).all() and (tr_pred[1:] == sel[1:]).all()
+    b, lru = bufs(L, 6), bufs(L)
+    cs._les_core(sel, tr_pred, reset, 4, k, E, 0, 1, *b)
+    cs._lru_layers(sel, reset, 4 + k, E, 0, *lru)
+    assert b[0][0] == lru[0][0] and b[0][1:].sum() == 0
+
+
+def test_les_window_off_and_no_cache():
+    rng = np.random.default_rng(9)
+    L, T, k, E = 3, 400, 4, 32
+    sel = local_trace(rng, L, T, k, E, p_keep=0.6)
+    sel[1, 10:20, 3] = NONE  # rows with fewer experts
+    reset = window_reset(T)
+    reset[200] = True
+    kern = [cs._les_off_layers] + ([cs._les_off_layers.py_func] if cs.HAVE_NUMBA else [])
+    for f in kern:
+        # K = 0: no cache, every requested expert read
+        b = bufs(L)
+        f(sel, np.full((L, T, 0), NONE, np.uint8), reset, 0, E, 1, *b)
+        np.testing.assert_array_equal(b[0], (sel != NONE).sum(axis=(1, 2)))
+        assert b[1].sum() == 0
+        # perfect predictor without the stale filter: no critical miss, nothing wasted
+        b = bufs(L)
+        f(sel, sel.copy(), reset, k, E, 0, *b)
+        assert b[0].sum() == 0 and b[3].sum() == 0
+        np.testing.assert_array_equal(b[1], b[2])
+        # with the source's stale filter, experts the layer used at the previous token are not
+        # prefetched (its map still lists them) and are read on demand: |R_t & R_{t-1}| per step
+        b = bufs(L)
+        f(sel, sel.copy(), reset, k, E, 1, *b)
+        want = np.zeros(L, np.int64)
+        for l in range(L):
+            for t in range(T):
+                if reset[t]:
+                    continue
+                cur = {int(e) for e in sel[l, t] if e != NONE}
+                prv = {int(e) for e in sel[l, t - 1] if e != NONE}
+                want[l] += len(cur & prv)
+        np.testing.assert_array_equal(b[0], want)
+        np.testing.assert_array_equal(b[0] + b[2], (sel != NONE).sum(axis=(1, 2)))
+    # duplicate ids in a prediction are read once
+    s1 = np.array([[[1, 2]]], np.uint8)
+    p1 = np.array([[[1, 1, 3, NONE]]], np.uint8)
+    b = bufs(1)
+    cs._les_off_layers(s1, p1, window_reset(1), 4, 8, 1, *b)
+    assert [int(x[0]) for x in b] == [1, 2, 1, 1]
+
+
 def test_peak_resident_and_budget_grid():
     with open(EXPECTED) as f:
         exp = json.load(f)
@@ -349,7 +626,7 @@ def _synthetic_npz_trace(W=3, L=4, T=1024, k=4, E=64, nonrouted=413_846_784, wit
 
 def test_simulate_end_to_end(tmp_path):
     tr = _synthetic_npz_trace()
-    res = cs.simulate(tr, grid=(4, 8), les_k=(4, 8), steady_from=256)
+    res = cs.simulate(tr, grid=(4, 8, 12), les_k=(4, 8), steady_from=256)
     L, k = 4, 4
     pts = {(p['rule'], p['c_ref']): p for p in res['grid']}
     p4 = pts[('per_layer', 4)]
@@ -359,10 +636,32 @@ def test_simulate_end_to_end(tmp_path):
     assert p4['lru']['replacements']['per_token'] * W * T == pytest.approx(res['nfe']['per_token'] * pairs)
     assert p4['lru']['peak_resident_params'] == 413_846_784 + L * k * cs.UNIT_768
     assert p4['belady']['loads']['per_token'] <= p4['lru']['loads']['per_token'] + 1e-12
-    assert 'K8' not in p4['les'] and p4['les']['K4']['c'] == 0
-    assert p4['les']['K4']['critical_misses']['per_token'] == 0.0
+    # M1: only runtime configs (c >= k); c = 0 (0+4, 0+8) is the window-off mode, reported once
+    for p in res['grid']:
+        for name, d in p.get('les', {}).items():
+            assert d['c'] >= k and d['window'] == d['c'] + d['K']
+            assert d['clamped'] == (p['slots'] - d['K'] < k)
+            assert d['K'] <= k or d['variant'] == 'om'  # FK truncates the prediction to top-k
+    assert p4['les'] == {}
     p8 = pts[('per_layer', 8)]
-    assert p8['les']['K8']['c'] == 0 and p8['les']['K4']['c'] == 4
+    assert set(p8['les']) == {'fk_K4', 'fk_nofirst_K4', 'om_K4', 'om_evict_K4'}
+    assert p8['les']['fk_K4']['c'] == 4 and p8['les']['fk_K4']['critical_misses']['per_token'] == 0.0
+    assert p8['les']['om_K4']['first_layer_pred'] is False and p8['les']['om_evict_K4']['first_layer_pred']
+    p12 = pts[('per_layer', 12)]
+    assert p12['les']['om_K8']['c'] == 4 and 'fk_K8' not in p12['les']
+    off = res['les_window_off']
+    assert off['no_cache']['loads']['per_token'] == pytest.approx(L * k)
+    assert set(off) == {'no_cache', 'om_off_K4', 'om_off_nofilter_K4', 'om_off_K8', 'om_off_nofilter_K8'}
+    # perfect prefix of width 4, no stale filter: only the first MoE layer (never predicted in OM) misses
+    assert off['om_off_nofilter_K4']['critical_misses']['per_token'] == pytest.approx(k)
+    assert off['om_off_nofilter_K4']['critical_misses']['per_layer'][1:] == [0.0] * (L - 1)
+    # 1 <= c < k is clamped up to k (window then exceeds the budget): slots 6, K 4 -> c 4, window 8
+    rows = dict((n, d) for n, d in cs._les_grid_point(
+        tr['sel'], tr['pred'], np.stack([cs.reset_mask(None, T, 'window')] * W), 6, k, 64, 256, (4,), ('fk',),
+        False, np.full(W, T), np.full(W, T - 256), cs.model_params(tr['meta'])).items())
+    assert rows['fk_K4']['c'] == 4 and rows['fk_K4']['clamped'] and rows['fk_K4']['window'] == 8
+    fk_only = cs.simulate(tr, grid=(8,), les_k=(4, 8), steady_from=256, les_variants=('fk',), les_no_first=False)
+    assert set(fk_only['grid'][0]['les']) == {'fk_K4'} and set(fk_only['les_window_off']) == {'no_cache'}
     lo, hi = p8['lru']['loads']['ci95']
     assert lo <= p8['lru']['loads']['per_token'] <= hi
     assert set(res['sticky_metrics']) == {'sel_slot0', 'g_argmax'}

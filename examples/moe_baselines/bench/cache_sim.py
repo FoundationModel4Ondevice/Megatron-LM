@@ -3,6 +3,18 @@
 
   python cache_sim.py <trace.npz> [--out sim.json] [--grid 4,8,16,32] [--les-k 4,8] [--reset window|bos]
                       [--steady-from 512] [--expected-params expected_params.json --param-key token]
+                      [--les-variant fk|om|both] [--les-no-first 0|1] [--les-off-k 4,8]
+
+LES rows (grid[*].les, one per variant / c / K; the semantics are written to ``les_semantics``):
+  fk_K{K}          tc-mb/llama.cpp-omni@410b7f1 (FK): prefetch eviction protects the prediction, first
+                   MoE layer predicted from the dense block, K <= top-k (FK truncates the prediction)
+  fk_nofirst_K{K}  FK without the first-MoE-layer prediction (sensitivity, --les-no-first 1)
+  om_K{K}          OpenBMB/llama.cpp-omni@a64932e (OM, pure): oldest-unclaimed prefetch eviction AND no
+                   first-MoE-layer prediction, K <= 16
+  om_evict_K{K}    OM prefetch eviction with the first-layer prediction (decomposition)
+  Window c = slots - K. Only runtime configs are emitted: c <= 0 is the decode-window-off mode
+  (top-level ``les_window_off``: om_off_K{K}, om_off_nofilter_K{K}, plus the ``no_cache`` baseline);
+  1 <= c < top-k is clamped up to top-k (``clamped``; the window then exceeds the budget).
 
 CPU only: numpy, numba if importable (otherwise the same kernels run as plain Python: fine for tests,
 slow for a full 128 x 8192 trace). Protocol: research/eval/MEASUREMENT.md.
@@ -253,13 +265,21 @@ def _belady_layers(sel, reset, slots, num_experts, steady_from, loads, evicts, s
 
 
 @njit
-def _les_layers(sel, pred, reset, c, K, num_experts, steady_from,
-                crit, pf_loads, pf_useful, pf_wasted, evicts, steady):
+def _les_core(sel, pred, reset, c, K, num_experts, steady_from, pf_protect,
+              crit, pf_loads, pf_useful, pf_wasted, evicts, steady):
     """LES (Lookahead Expert Scheduling) per layer: window of c + K slots, one LRU shared by cache and
-    prefetch. At token t, layer l: (1) prefetch the top-K prediction for (t, l) that is not resident
-    (inserted as MRU; eviction protects the prediction); (2) demand R: misses are critical-path loads;
-    eviction pass 0 skips R and the prediction, pass 1 only R. A prefetched expert evicted (or still
-    unused at the end/reset) before any demand hit is wasted. Returns the peak resident experts."""
+    prefetch (upstream default LLAMA_MOE_PREFETCH_UNIFIED=1). At token t, layer l: (1) prefetch the
+    top-K prediction for (t, l) that is not resident (inserted as MRU); (2) demand R: misses are
+    critical-path loads; eviction pass 0 skips R and the prediction made for this layer ("keep"), pass 1
+    only R. A prefetched expert evicted (or still unused at the end/reset) before any demand hit is
+    wasted. Prefetch eviction (when the window overflows in (1)):
+      pf_protect = 1  FK (tc-mb/llama.cpp-omni@410b7f1 llama-moe-slot.cpp:1204-1245,1276-1294): the
+                      oldest slot not in the prediction set
+      pf_protect = 0  OM (OpenBMB/llama.cpp-omni@a64932e claim_slot_in_window, llama-moe-slot.cpp:
+                      821-866): the oldest slot not claimed by this prefetch batch, no prediction
+                      protection (a predicted but resident, old expert can be evicted)
+    Prefetches land before the layer runs (ideal overlap; les_latency.py models timing).
+    Returns the peak resident experts."""
     L, T, k = sel.shape
     cap = c + K
     peak_sizes = np.zeros(T, np.int64)
@@ -297,10 +317,11 @@ def _les_layers(sel, pred, reset, c, K, num_experts, steady_from,
                 bstamp = 1 << 62
                 for e in range(num_experts):
                     s = stamp[e]
-                    if s >= 0 and prot[e] != t and s < bstamp:
+                    ok = (prot[e] != t) if pf_protect else (s < first)
+                    if s >= 0 and ok and s < bstamp:
                         bstamp = s
                         best = e
-                if best < 0:  # cannot happen while cap >= K
+                if best < 0:  # FK: cannot happen while cap >= K
                     for e in range(num_experts):
                         s = stamp[e]
                         if s >= 0 and s < first and s < bstamp:
@@ -357,6 +378,65 @@ def _les_layers(sel, pred, reset, c, K, num_experts, steady_from,
         if peak_sizes[t] > peak:
             peak = peak_sizes[t]
     return peak
+
+
+@njit
+def _les_layers(sel, pred, reset, c, K, num_experts, steady_from,
+                crit, pf_loads, pf_useful, pf_wasted, evicts, steady):
+    """FK LES (prefetch eviction protects the prediction): the original kernel's signature."""
+    return _les_core(sel, pred, reset, c, K, num_experts, steady_from, 1,
+                     crit, pf_loads, pf_useful, pf_wasted, evicts, steady)
+
+
+@njit
+def _les_off_layers(sel, pred, reset, K, num_experts, stale_filter, crit, pf_loads, pf_useful, pf_wasted):
+    """OM LES with the decode window OFF (LLAMA_MOE_DECODE_WINDOW unset or <= 0; OM llama-model.cpp:
+    2103-2125): no cross-token expert cache. Every MoE layer's map is cleared at the start of its own
+    process() (shared bank, OM llama-moe-slot.cpp:2390-2391); the lookahead worker reads the top-K
+    prediction for layer l (armed at layer l-1, after its demand reads) into a ping-pong tail of the
+    shared bank (:117-119, bank_base :138) and process(l) takes them as free hits if requested (take()
+    :326-344, :2425-2440). Everything else requested is read on the critical path.
+    stale_filter = 1 replays the pre-arm residency filter as the source runs it (:2615-2623, no window
+    guard): it drops predicted experts that layer l's map still lists, i.e. layer l's experts of the
+    PREVIOUS token (the map is cleared only when layer l runs), so those are read on demand again.
+    stale_filter = 0 is the filter disabled (no-op), for decomposition.
+    K = 0 is the no-cache baseline (every requested expert read every token). Ideal overlap: every
+    armed prefetch completes before its layer runs (les_latency.py models drop-if-busy)."""
+    L, T, k = sel.shape
+    for l in range(L):
+        prev = np.zeros(num_experts, np.bool_)
+        inp = np.zeros(num_experts, np.bool_)
+        for t in range(T):
+            if reset[t]:
+                for e in range(num_experts):
+                    prev[e] = False
+            for e in range(num_experts):
+                inp[e] = False
+            npf = 0
+            for j in range(K):
+                e = pred[l, t, j]
+                if e == NONE or inp[e]:
+                    continue
+                if stale_filter and prev[e]:
+                    continue
+                inp[e] = True
+                npf += 1
+            pf_loads[l] += npf
+            for e in range(num_experts):
+                prev[e] = False
+            for j in range(k):
+                e = sel[l, t, j]
+                if e == NONE or prev[e]:
+                    continue
+                prev[e] = True
+                if inp[e]:
+                    pf_useful[l] += 1
+                else:
+                    crit[l] += 1
+            for e in range(num_experts):
+                if inp[e] and not prev[e]:
+                    pf_wasted[l] += 1
+    return 0
 
 
 @njit
@@ -514,18 +594,63 @@ def run_policy(policy: str, sel, resets, slots: int, num_experts: int, steady_fr
     return dict(loads=loads, evicts=ev, steady=st, cold=cold, peak=peaks)
 
 
-def run_les(sel, pred, resets, c: int, K: int, num_experts: int, steady_from: int):
+LES_VARIANTS = ('fk', 'om')
+LES_MAX_DEPTH = 16  # LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH upper bound (OM llama-moe-slot.cpp:121,186-194)
+
+
+def les_pred(pred, K: int, no_first: bool = False) -> np.ndarray:
+    """pred[..., :K] as a contiguous copy; ``no_first`` masks the first MoE layer's prediction (axis -3 =
+    layer), as OM (no dense->MoE hand-off; arm() rejects target layer < 1, llama-moe-slot.cpp:353,
+    2632-2633)."""
+    p = np.array(pred[..., :K], np.uint8, copy=True)
+    if no_first:
+        p[..., 0, :, :] = NONE
+    return p
+
+
+def les_window(s: int, K: int, k: int):
+    """Window split for a per-layer budget of ``s`` slots at depth K: c = s - K. Returns (c, clamped) or
+    (None, reason). c <= 0 is the window-off mode (its own rows, see run_les_off); 1 <= c < k is clamped
+    up to k as the runtime does (OM llama-model.cpp:2132-2137), so the window c + K then exceeds s."""
+    c = s - K
+    if c <= 0:
+        return None, f'c = {c} <= 0: decode window off (reported once under les_window_off)'
+    if c < k:
+        return k, True
+    return c, False
+
+
+def run_les(sel, pred, resets, c: int, K: int, num_experts: int, steady_from: int,
+            variant: str = 'fk', no_first: bool = False):
+    """``variant`` fk | om selects the prefetch eviction (see _les_core); ``no_first`` masks pred[:, 0]."""
+    if variant not in LES_VARIANTS:
+        raise ValueError(f'unknown LES variant {variant}')
     W, L = sel.shape[0], sel.shape[1]
     names = ('crit', 'pf_loads', 'pf_useful', 'pf_wasted', 'evicts', 'steady')
     out = {n: np.zeros((W, L), np.int64) for n in names}
     peaks = np.zeros(W, np.int64)
     for w in range(W):
         bufs = [np.zeros(L, np.int64) for _ in names]
-        peaks[w] = _les_layers(np.ascontiguousarray(sel[w]), np.ascontiguousarray(pred[w, :, :, :K]),
-                               resets[w], c, K, num_experts, steady_from, *bufs)
+        peaks[w] = _les_core(np.ascontiguousarray(sel[w]), les_pred(pred[w], K, no_first),
+                             resets[w], c, K, num_experts, steady_from, 1 if variant == 'fk' else 0, *bufs)
         for n, b in zip(names, bufs):
             out[n][w] = b
     out['peak'] = peaks
+    return out
+
+
+def run_les_off(sel, pred, resets, K: int, num_experts: int, stale_filter: bool = True):
+    """OM window-off LES (always without a first-layer prediction); K = 0 = no-cache baseline."""
+    W, L, T = sel.shape[:3]
+    names = ('crit', 'pf_loads', 'pf_useful', 'pf_wasted')
+    out = {n: np.zeros((W, L), np.int64) for n in names}
+    for w in range(W):
+        p = les_pred(pred[w], K, True) if K else np.full((L, T, 0), NONE, np.uint8)
+        bufs = [np.zeros(L, np.int64) for _ in names]
+        _les_off_layers(np.ascontiguousarray(sel[w]), p, resets[w], K, num_experts, 1 if stale_filter else 0,
+                        *bufs)
+        for n, b in zip(names, bufs):
+            out[n][w] = b
     return out
 
 
@@ -537,8 +662,81 @@ def _summ(x: np.ndarray, tokens: np.ndarray) -> dict:
                 ci95=bootstrap_ci(x.sum(1), tokens))
 
 
+def _les_metrics(r, ntok, nsteady=None, p=None) -> dict:
+    d = dict(total_loads=_summ(r['crit'] + r['pf_loads'], ntok),
+             critical_misses=_summ(r['crit'], ntok),
+             prefetch_loads=_summ(r['pf_loads'], ntok),
+             prefetch_useful=_summ(r['pf_useful'], ntok),
+             prefetch_wasted=_summ(r['pf_wasted'], ntok))
+    if nsteady is not None and 'steady' in r:
+        d['steady_loads'] = _summ(r['steady'], nsteady)
+    if p is not None and 'peak' in r:
+        peak_exp = int(r['peak'].max())
+        d.update(peak_resident_experts=peak_exp,
+                 peak_resident_params=int(p['nonrouted'] + peak_exp * p['unit']),
+                 peak_resident_gb_bf16=gb(p['nonrouted'] + peak_exp * p['unit']))
+    return d
+
+
+def les_rows(k: int, les_k: Sequence[int], variants: Sequence[str], no_first: bool, pred_width: int):
+    """(name, variant, K, first_layer_pred) of the windowed LES rows at one budget.
+      fk         FK semantics: prefetch eviction protects the prediction, the first MoE layer is
+                 predicted from the dense block (FK hand-off); FK truncates the prediction to the decode
+                 top-k (FK llama-moe-slot.cpp:2455-2462), so only K <= k.
+      fk_nofirst FK without the first-layer prediction (sensitivity, M3; ``no_first``).
+      om         pure OM: OM prefetch eviction AND no first-MoE-layer prediction; K <= 16.
+      om_evict   OM prefetch eviction with the FK first-layer prediction (decomposition row)."""
+    rows = []
+    for K in les_k:
+        if K < 1 or K > pred_width:
+            continue
+        if 'fk' in variants and K <= k:
+            rows.append((f'fk_K{K}', 'fk', K, True))
+            if no_first:
+                rows.append((f'fk_nofirst_K{K}', 'fk', K, False))
+        if 'om' in variants and K <= LES_MAX_DEPTH:
+            rows.append((f'om_K{K}', 'om', K, False))
+            rows.append((f'om_evict_K{K}', 'om', K, True))
+    return rows
+
+
+def _les_grid_point(sel, pred, resets, s, k, E, steady_from, les_k, variants, no_first, ntok, nsteady, p):
+    les = {}
+    for name, variant, K, first in les_rows(k, les_k, variants, no_first, pred.shape[-1]):
+        c, clamped = les_window(s, K, k)
+        base = dict(variant=variant, K=K, first_layer_pred=first, slots_budget=s)
+        if c is None:  # not a windowed runtime config: no row (window-off rows are reported once)
+            continue
+        r = run_les(sel, pred, resets, c, K, E, steady_from, variant, not first)
+        les[name] = dict(base, c=c, window=c + K, clamped=clamped, **_les_metrics(r, ntok, nsteady, p))
+    return les
+
+
+def les_window_off(sel, pred, resets, k, E, les_off_k, ntok, p) -> dict:
+    """No-cache baseline and OM window-off LES rows (independent of the slot budget)."""
+    L = sel.shape[1]
+    r = run_les_off(sel, pred, resets, 0, E)
+    out = dict(no_cache=dict(loads=_summ(r['crit'], ntok),
+                             note='every requested expert read every token (no expert cache, no prefetch)'))
+    if pred is None:
+        return out
+    for K in les_off_k:
+        if K < 1 or K > min(pred.shape[-1], LES_MAX_DEPTH):
+            continue
+        for stale in (True, False):
+            r = run_les_off(sel, pred, resets, K, E, stale)
+            name = f'om_off_K{K}' if stale else f'om_off_nofilter_K{K}'
+            out[name] = dict(variant='om_window_off', K=K, first_layer_pred=False, stale_filter=stale,
+                             bank_slots_min=k + 2 * K,
+                             bank_gb_bf16=gb((k + 2 * K) * p['unit']),
+                             **_les_metrics(r, ntok))
+    return out
+
+
 def simulate(trace: dict, grid: Sequence[int] = (4, 8, 16, 32), les_k: Sequence[int] = (4, 8),
              reset: str = 'window', steady_from: int = 512, policies=('lru', 'belady', 'global_lru'),
+             les_variants: Sequence[str] = LES_VARIANTS, les_no_first: bool = True,
+             les_off_k: Sequence[int] = (4, 8),
              expected: Optional[dict] = None, param_key: Optional[str] = None,
              ref_nonrouted: int = REF_NONROUTED, ref_layers: int = REF_LAYERS,
              prefill_n: Sequence[int] = (512, 2048, 8192), chr_segment: int = 256) -> dict:
@@ -626,29 +824,22 @@ def simulate(trace: dict, grid: Sequence[int] = (4, 8, 16, 32), les_k: Sequence[
                     peak_resident_gb_bf16=gb(p['nonrouted'] + peak_exp * unit),
                 )
             if 'pred' in trace and trace['pred'] is not None:
-                les = {}
-                for K in les_k:
-                    if K > trace['pred'].shape[-1] or K > s:
-                        continue
-                    c = s - K
-                    r = run_les(sel, trace['pred'], resets, c, K, E, steady_from)
-                    peak_exp = int(r['peak'].max())
-                    les[f'K{K}'] = dict(
-                        c=c, K=K,
-                        total_loads=_summ(r['crit'] + r['pf_loads'], ntok),
-                        critical_misses=_summ(r['crit'], ntok),
-                        prefetch_loads=_summ(r['pf_loads'], ntok),
-                        prefetch_useful=_summ(r['pf_useful'], ntok),
-                        prefetch_wasted=_summ(r['pf_wasted'], ntok),
-                        steady_loads=_summ(r['steady'], nsteady),
-                        peak_resident_experts=peak_exp,
-                        peak_resident_params=int(p['nonrouted'] + peak_exp * unit),
-                        peak_resident_gb_bf16=gb(p['nonrouted'] + peak_exp * unit),
-                    )
-                res['les'] = les
+                res['les'] = _les_grid_point(sel, trace['pred'], resets, s, k, E, steady_from, les_k,
+                                             les_variants, les_no_first, ntok, nsteady, p)
             cache[s] = res
         results.append(dict(pt, **cache[s]))
     out['grid'] = results
+    pred = trace.get('pred')
+    out['les_window_off'] = les_window_off(sel, pred if 'om' in les_variants else None, resets, k, E,
+                                           les_off_k, ntok, p)
+    out['les_semantics'] = dict(
+        variants=list(les_variants),
+        fk='tc-mb/llama.cpp-omni@410b7f1: prefetch eviction protects the prediction; first MoE layer '
+           'predicted from the dense block; K <= top-k',
+        om='OpenBMB/llama.cpp-omni@a64932e: prefetch eviction = oldest slot not claimed by this batch; '
+           'no first-MoE-layer prediction; K <= 16',
+        window='c = slots - K; c <= 0 -> decode window off (les_window_off); 1 <= c < top-k clamped to top-k',
+        overlap='ideal: every prefetch lands before its layer (timing: les_latency.py)')
     return out
 
 
@@ -687,6 +878,11 @@ def main(argv=None):
     ap.add_argument('--expected-params', default=None)
     ap.add_argument('--param-key', default=None)
     ap.add_argument('--windows', type=int, default=0, help='use only the first N windows (0 = all)')
+    ap.add_argument('--les-variant', default='both', choices=['fk', 'om', 'both'],
+                    help='LES semantics: fk (tc-mb fork), om (OpenBMB release) or both (default)')
+    ap.add_argument('--les-no-first', type=int, default=1, choices=[0, 1],
+                    help='1: add the FK "no first-layer prediction" sensitivity row (default 1)')
+    ap.add_argument('--les-off-k', default='4,8', help='OM window-off depths ("" = none)')
     a = ap.parse_args(argv)
     tr = load_trace(a.trace)
     if a.windows:
@@ -700,7 +896,10 @@ def main(argv=None):
     res = simulate(tr, grid=[int(x) for x in a.grid.split(',') if x],
                    les_k=[int(x) for x in a.les_k.split(',') if x], reset=a.reset,
                    steady_from=a.steady_from, policies=tuple(a.policies.split(',')),
-                   expected=expected, param_key=a.param_key)
+                   expected=expected, param_key=a.param_key,
+                   les_variants=LES_VARIANTS if a.les_variant == 'both' else (a.les_variant,),
+                   les_no_first=bool(a.les_no_first),
+                   les_off_k=[int(x) for x in a.les_off_k.split(',') if x])
     out = a.out or os.path.splitext(a.trace)[0] + f'.sim_{a.reset}.json'
     with open(out + '.tmp', 'w') as f:
         json.dump(res, f, indent=1)
@@ -709,8 +908,18 @@ def main(argv=None):
     for r in res.get('grid', []):
         if 'lru' in r:
             print(f"  {r['rule']:<13s} c_ref={r['c_ref']:<3d} slots={r['slots']:<3d} "
-                  f"LRU {r['lru']['loads']['per_token']:.3f} u/tok  Belady {r['belady']['loads']['per_token']:.3f}  "
+                  f"LRU {r['lru']['loads']['per_token']:.3f} u/tok  Belady "
+                  f"{r['belady']['loads']['per_token'] if 'belady' in r else float('nan'):.3f}  "
                   f"peak {r['lru']['peak_resident_gb_bf16']:.3f} GB", file=sys.stderr)
+            for name, d in r.get('les', {}).items():
+                if 'critical_misses' in d:
+                    print(f"    LES {name:<16s} c+K={d['c']}+{d['K']}{' (clamped)' if d['clamped'] else ''}  "
+                          f"total {d['total_loads']['per_token']:.3f}  critical "
+                          f"{d['critical_misses']['per_token']:.3f} u/tok", file=sys.stderr)
+    for name, d in res.get('les_window_off', {}).items():
+        v = d['loads'] if name == 'no_cache' else d['critical_misses']
+        print(f"  {name:<20s} {'loads' if name == 'no_cache' else 'critical'} {v['per_token']:.3f} u/tok",
+              file=sys.stderr)
     return res
 
 
