@@ -115,6 +115,12 @@ def test_zero_compute_is_bytes_over_bandwidth():
             assert acc[ll.A_TIME] == pytest.approx(acc[ll.A_DEMAND] * s)
         else:  # LES: between the critical bytes and all bytes read
             assert acc[ll.A_DEMAND] * s - 1e-6 <= acc[ll.A_TIME] <= (acc[ll.A_DEMAND] + acc[ll.A_PF]) * s + 1e-6
+            # one device: every read is served before the window ends except at most the last prefetch
+            # job (<= K experts, the worker takes a new job only when idle), so per window
+            # time >= (all reads - K) * S_e / BW
+            W = tr['sel'].shape[0]
+            tail = W * sp['K'] * s
+            assert acc[ll.A_TIME] >= (acc[ll.A_DEMAND] + acc[ll.A_PF]) * s - tail - 1e-6, sp['method']
     # no compute to hide behind: prefetch is mostly dropped (worker busy) or arrives late
     om = [sp for sp in specs() if sp['method'] == 'om_C16_K8'][0]
     acc = run(ll._lat_window, tr, om, s_read=s)
