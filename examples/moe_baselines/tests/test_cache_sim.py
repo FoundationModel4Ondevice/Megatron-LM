@@ -677,6 +677,14 @@ def test_simulate_end_to_end(tmp_path):
     assert out['grid'][0]['lru']['loads']['per_token'] > win['grid'][0]['lru']['loads']['per_token']
 
 
+def test_simulate_without_pred_has_no_les_blocks():
+    tr = _synthetic_npz_trace(W=2, T=400, with_pred=False)
+    res = cs.simulate(tr, grid=(8,), les_k=(4,), steady_from=64, policies=('lru',))
+    assert 'les_semantics' not in res and 'les' not in res['grid'][0]
+    assert set(res['les_window_off']) == {'no_cache'}
+    assert res['les_window_off']['no_cache']['loads']['per_token'] == pytest.approx(4 * 4)
+
+
 def test_dense_trace():
     res = cs.simulate(dict(meta=dict(num_moe_layers=0, total_params=683_281_664)))
     assert res['dense']['loads_per_token'] == 0.0

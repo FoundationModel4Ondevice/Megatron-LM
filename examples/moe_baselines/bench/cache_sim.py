@@ -841,14 +841,15 @@ def simulate(trace: dict, grid: Sequence[int] = (4, 8, 16, 32), les_k: Sequence[
     pred = trace.get('pred')
     out['les_window_off'] = les_window_off(sel, pred if 'om' in les_variants else None, resets, k, E,
                                            les_off_k, ntok, p)
-    out['les_semantics'] = dict(
-        variants=list(les_variants),
-        fk='tc-mb/llama.cpp-omni@410b7f1: prefetch eviction protects the prediction; first MoE layer '
-           'predicted from the dense block; K <= top-k',
-        om='OpenBMB/llama.cpp-omni@a64932e: prefetch eviction = oldest slot not claimed by this batch; '
-           'no first-MoE-layer prediction; K <= 16',
-        window='c = slots - K; c <= 0 -> decode window off (les_window_off); 1 <= c < top-k clamped to top-k',
-        overlap='ideal: every prefetch lands before its layer (timing: les_latency.py)')
+    if pred is not None:  # no LES rows without a prediction: no semantics block either
+        out['les_semantics'] = dict(
+            variants=list(les_variants),
+            fk='tc-mb/llama.cpp-omni@410b7f1: prefetch eviction protects the prediction; first MoE layer '
+               'predicted from the dense block; K <= top-k',
+            om='OpenBMB/llama.cpp-omni@a64932e: prefetch eviction = oldest slot not claimed by this batch; '
+               'no first-MoE-layer prediction; K <= 16',
+            window='c = slots - K; c <= 0 -> decode window off (les_window_off); 1 <= c < top-k clamped to top-k',
+            overlap='ideal: every prefetch lands before its layer (timing: les_latency.py)')
     return out
 
 
