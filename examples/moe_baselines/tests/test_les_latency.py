@@ -193,4 +193,4 @@ def test_sweep_and_cli(tmp_path):
              '--threads', '1'])
     d = json.load(open(out))
     assert {r['method'] for r in d['rows']} == {'no_cache', 'lru_C8', 'fk_C8_K4', 'om_C8_K4', 'om_off_K4',
-                                                 'om_off_K8'}
+                                                 'om_off_K8', 'om_off_nofilter_K4', 'om_off_nofilter_K8'}

@@ -16,6 +16,7 @@ Methods (rows):
   om_off_K{K}      OM with the decode window off (no cross-token cache): the worker reads the top-K
                    prediction into the ping-pong tail; source-faithful stale residency filter
                    (cache_sim._les_off_layers)
+  om_off_nofilter_K{K}  the same with that filter disabled (decomposition)
 
 Event model, per token t (batch 1, decode):
   1. dense block + embedding: t_dense compute. FK only: the dense block's prediction for the first MoE
@@ -328,6 +329,8 @@ def method_specs(k: int, grid: Sequence[int], les_k: Sequence[int] = (4,), om_k:
         if K <= pred_width:
             rows.append(dict(method=f'om_off_K{K}', mode=MODE_OFF, c=0, K=K, pf_protect=0, no_first=True,
                              stale=1, C=0))
+            rows.append(dict(method=f'om_off_nofilter_K{K}', mode=MODE_OFF, c=0, K=K, pf_protect=0,
+                             no_first=True, stale=0, C=0))
     return rows
 
 
