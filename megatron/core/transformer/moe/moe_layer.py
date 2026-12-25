@@ -341,6 +341,16 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                     f"{getattr(router_cls, '__name__', router_cls)}"
                 )
             router_cls = SteppedRouter
+        elif getattr(self.config, 'moe_cape', False):
+            # CAPE-MoE: logits and pools come from the block's stage routers (no gate weights).
+            from megatron.core.transformer.moe.cape import CapeRouter
+
+            if router_cls is not TopKRouter and router_cls is not CapeRouter:
+                raise ValueError(
+                    "moe_cape needs the TopKRouter spec, got "
+                    f"{getattr(router_cls, '__name__', router_cls)}"
+                )
+            router_cls = CapeRouter
         elif self.config.moe_chunk_size is not None:
             from megatron.core.transformer.moe.chunk_router import ChunkTopKRouter
 

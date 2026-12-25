@@ -4069,6 +4069,11 @@ def training_log(
         from megatron.core.transformer.moe.stepped import get_stepped_stats_tracker
 
         moe_log_string += get_stepped_stats_tracker().report(iteration, writer, wandb_writer)
+    # CAPE-MoE pool statistics (cape/pool_reuse, cape/out_of_pool_mass); collective.
+    if getattr(cfg.model.transformer, 'moe_cape', False):
+        from megatron.core.transformer.moe.cape import get_cape_stats_tracker
+
+        moe_log_string += get_cape_stats_tracker().report(iteration, writer, wandb_writer)
 
     # Log MTP metrics.
     if cfg.model.transformer.mtp_num_layers is not None:
@@ -5274,6 +5279,9 @@ def train(
         from megatron.core.transformer.moe.stepped import get_stepped_stats_tracker
 
         get_stepped_stats_tracker().clear()
+        from megatron.core.transformer.moe.cape import get_cape_stats_tracker
+
+        get_cape_stats_tracker().clear()
 
     if paloma_interval and iteration == 0 and args.paloma_at_start:
         _paloma_eval_point(iteration)
@@ -5729,6 +5737,9 @@ def train(
             from megatron.core.transformer.moe.stepped import get_stepped_stats_tracker
 
             get_stepped_stats_tracker().clear()
+            from megatron.core.transformer.moe.cape import get_cape_stats_tracker
+
+            get_cape_stats_tracker().clear()
 
         # Every --paloma-interval, and at the run's last iteration (train_iters / exit-interval),
         # before checkpoint_and_decide_exit saves and exits, so the final model has a number too.

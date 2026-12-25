@@ -41,6 +41,12 @@
     "logged_per_rank": 897092864,
     "ep": 8
   },
+  "cape": {
+    "total": 3869996800,
+    "active": 684947200,
+    "logged_per_rank": 897283840,
+    "ep": 8
+  },
   "lory_warmup": {
     "total": 683311104,
     "active": 683311104,
@@ -159,6 +165,24 @@
     "total": 3869805824,
     "active": 684756224,
     "logged_per_rank": 3869805824,
+    "ep": 1
+  },
+  "cape_ep4": {
+    "total": 3869996800,
+    "active": 684947200,
+    "logged_per_rank": 1321957120,
+    "ep": 4
+  },
+  "cape_ep2": {
+    "total": 3869996800,
+    "active": 684947200,
+    "logged_per_rank": 2171303680,
+    "ep": 2
+  },
+  "cape_ep1": {
+    "total": 3869996800,
+    "active": 684947200,
+    "logged_per_rank": 3869996800,
     "ep": 1
   }
 }

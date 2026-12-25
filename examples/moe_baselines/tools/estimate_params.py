@@ -33,7 +33,7 @@ def layer_pattern(freq, num_layers):
 
 
 def estimate(hidden=1280, layers=24, ffn=4096, heads=16, kv=2, num_experts=0, topk=0,
-             moe_ffn=0, shared_ffn=0, ep=1, moe_layer_freq=None, vocab=V):
+             moe_ffn=0, shared_ffn=0, ep=1, moe_layer_freq=None, vocab=V, router_params=None):
     H, L = hidden, layers
     attn = L * (H * heads * D + 2 * H * kv * D + heads * D * H)
     emb = vocab * H  # tied: 출력층이 임베딩을 공유
@@ -49,7 +49,8 @@ def estimate(hidden=1280, layers=24, ffn=4096, heads=16, kv=2, num_experts=0, to
     Ld = L - Lm
     dense_ffn = Ld * 3 * H * ffn
     shared = Lm * 3 * H * shared_ffn
-    gates = Lm * num_experts * H
+    # router_params: 층별 gate(E x H) 대신 다른 라우터를 쓰는 프리셋의 라우터 파라미터 수(예: CAPE stage router).
+    gates = Lm * num_experts * H if router_params is None else router_params
     expert = 3 * H * moe_ffn
     routed = Lm * num_experts * expert
     non_expert = attn + emb + small + dense_ffn + shared + gates
@@ -74,6 +75,11 @@ PRESETS = {
     # Stepped(D2): 층별 gate(18 x 64 x 1280)가 없고 마스크 생성기 Linear(1280 -> 18 x 64)가 있다. 수가 같아서
     #   gates 항이 그대로 생성기 크기다(18 x 64 x 1280 = 1,474,560): ours_6x18 과 같은 값.
     'stepped': dict(num_experts=64, topk=4, moe_ffn=768, shared_ffn=1024, ep=8, moe_layer_freq='[0]*6+[1]*18'),
+    # CAPE-MoE: 층별 gate 가 없고 stage router 2개가 있다 — stage 마다 RMSNorm(1280) + Linear(1280 -> 448),
+    #   head 는 MoE 층마다 Linear(448 -> 64): 2 x (1280 + 448 x 1280) + 18 x 64 x 448 = 1,665,536
+    #   (stepped 의 생성기 1,474,560 보다 190,976 많다: 전체의 0.005%).
+    'cape': dict(num_experts=64, topk=4, moe_ffn=768, shared_ffn=1024, ep=8, moe_layer_freq='[0]*6+[1]*18',
+                 router_params=2 * (1280 + 448 * 1280) + 18 * 64 * 448),
     # Lory(E1/E2): expert 16 x 3072 를 segment 마다 merge -> 토큰당 merge FFN 1개(topk=1 로 active 계산) + shared 1024.
     #   라우터 Linear(1280 -> E) 가 gates 항. EP 1 이라 로그 값 = total.
     #   warmup(E2): 같은 구조에 expert 1개 = dense FFN 폭(3072 + 1024) + 라우터 1행(23 x 1280).

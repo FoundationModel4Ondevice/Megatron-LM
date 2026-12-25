@@ -333,6 +333,75 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
         self._build_layers()
         self.num_layers_per_pipeline_rank = len(self.layers)
         self._build_stepped_generator()
+        self._build_cape_routers()
+
+    def _build_cape_routers(self):
+        """CAPE-MoE (``moe_cape``): one stage router per stage, run after the layer before it."""
+        self.cape_routers = None
+        self.cape_stages = {}
+        if not getattr(self.config, 'moe_cape', False):
+            return
+        from megatron.core.transformer.moe.cape import CapeStageRouter, cape_stage_layout
+
+        assert len(self.layers) == self.config.num_layers, "moe_cape needs PP = 1"
+        _, stages = cape_stage_layout(self.config.moe_layer_freq, self.config.moe_cape_num_stages)
+        self.cape_routers = torch.nn.ModuleList(
+            CapeStageRouter(
+                hidden=self.config.hidden_size,
+                router_hidden=self.config.moe_cape_router_hidden,
+                num_layers=len(layer_numbers),
+                num_experts=self.config.num_moe_experts,
+                eps=self.config.layernorm_epsilon,
+                init_method=self.config.init_method if self.config.perform_initialization else None,
+                params_dtype=self.config.params_dtype,
+                skip_muon=self.config.moe_router_skip_muon,
+            )
+            for _, layer_numbers in stages
+        )
+        # 1-based number of the layer whose output a stage reads -> (stage index, its layers).
+        self.cape_stages = {
+            after: (i, layer_numbers) for i, (after, layer_numbers) in enumerate(stages)
+        }
+
+    def _run_cape_stage(self, after_layer: int, hidden_states: Tensor) -> None:
+        """Logits and pools of the stage that starts after ``after_layer`` (stashed for its layers)."""
+        from megatron.core.transformer.moe.cape import (
+            cape_out_of_pool_mass,
+            cape_pool_reuse,
+            get_cape_stats_tracker,
+            run_cape_stage,
+        )
+
+        stage, layer_numbers = self.cape_stages[after_layer]
+        cfg = self.config
+        anchor_topk = (
+            cfg.moe_router_topk if cfg.moe_cape_anchor_topk is None else cfg.moe_cape_anchor_topk
+        )
+        expert_bias = None
+        lb_types = cfg.moe_router_load_balancing_type
+        if (lb_types if isinstance(lb_types, str) else list(lb_types)) in (
+            'quantile_balancing',
+            ['quantile_balancing'],
+        ):
+            # Quantile Balancing: the K3 bias of each layer of the stage also picks its pools.
+            expert_bias = torch.stack(
+                [self.layers[n - 1].mlp.router.expert_bias.float() for n in layer_numbers]
+            )
+        logits, pool = run_cape_stage(
+            self.cape_routers[stage],
+            hidden_states,
+            layer_numbers,
+            cfg.moe_cape_segment_size,
+            cfg.moe_cape_pool_size,
+            anchor_topk,
+            cfg.moe_cape_history_weight,
+            expert_bias=expert_bias,
+        )
+        if self.training and torch.is_grad_enabled():
+            get_cape_stats_tracker().record(
+                cape_pool_reuse(pool),
+                cape_out_of_pool_mass(logits, pool, cfg.moe_cape_segment_size),
+            )
 
     def _build_stepped_generator(self):
         """Stepped MoE (``moe_stepped``): the mask generator, run after the last dense layer."""
@@ -738,6 +807,10 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
             from megatron.core.transformer.moe.stepped import set_stepped_routing
 
             set_stepped_routing(None)  # set again after the last dense layer of this forward
+        if getattr(self, 'cape_routers', None) is not None:
+            from megatron.core.transformer.moe.cape import clear_cape_routing
+
+            clear_cape_routing()  # set again at each stage boundary of this forward
 
         with rng_context, outer_quantization_context:
             # Forward pass.
@@ -812,6 +885,11 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                         and layer.layer_number == self.stepped_after_layer
                     ):
                         self._run_stepped_generator(hidden_states)
+                    if (
+                        getattr(self, 'cape_routers', None) is not None
+                        and layer.layer_number in self.cape_stages
+                    ):
+                        self._run_cape_stage(layer.layer_number, hidden_states)
                     if mhc_context is not None:
                         mhc_context.finalize(hidden_states)
 

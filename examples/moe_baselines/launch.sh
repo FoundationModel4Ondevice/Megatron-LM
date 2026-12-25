@@ -84,7 +84,7 @@ source "$PRESET_FILE"
 _speed_req=${MOE_SPEED:-$PRESET_SPEED}
 if [ "$_speed_req" != off ]; then
   for a in "${MOE_ARGS[@]}"; do
-    case "$a" in --moe-stepped|--moe-lory)
+    case "$a" in --moe-stepped|--moe-lory|--moe-cape)
       echo "[ERROR] MOE_SPEED/PRESET_SPEED=$_speed_req: $a 프리셋($PRESET)은 off 만 허용(launch.sh 2b절)" >&2; exit 1 ;;
     esac
   done

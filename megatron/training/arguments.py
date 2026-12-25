@@ -1669,6 +1669,26 @@ def validate_args(args, defaults={}):
             "--moe-stepped does not support packed sequences: segments must not cross samples"
         )
 
+    # CAPE-MoE (segment pools from stage routers): the rest is checked in TransformerConfig.
+    if getattr(args, 'moe_cape', False):
+        seg = args.moe_cape_segment_size
+        assert args.num_experts is not None, "--moe-cape needs --num-experts"
+        assert seg >= 1 and args.seq_length % seg == 0, (
+            f"--moe-cape-segment-size {seg} must divide --seq-length {args.seq_length}"
+        )
+        assert args.moe_shared_expert_intermediate_size is not None, (
+            "--moe-cape needs shared experts (--moe-shared-expert-intermediate-size)"
+        )
+        assert getattr(args, 'moe_chunk_size', None) is None and not getattr(
+            args, 'chunk_marker_interval', 0
+        ), "--moe-cape does not combine with chunk routing or <chunk> markers"
+        assert args.pipeline_model_parallel_size == 1, "--moe-cape needs PP = 1"
+        assert args.moe_expert_capacity_factor is None, "--moe-cape is dropless only"
+        assert args.sequence_packing_scheduler is None and not args.use_varlen_dataset \
+            and not args.sft, (
+            "--moe-cape does not support packed sequences: segments must not cross samples"
+        )
+
     # Lory (segment-merged experts): the rest is checked in TransformerConfig._validate_moe_lory.
     if getattr(args, 'moe_lory', False):
         seg = args.moe_lory_segment_size

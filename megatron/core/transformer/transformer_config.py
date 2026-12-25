@@ -1366,6 +1366,38 @@ class TransformerConfig(ModelParallelConfig):
     over all segments / layers / experts of the call, floored at 1e-4). Replaces the paper's fixed
     ε = 0.03, which with the exact SoftTopK solve freezes the router as the logit scale grows."""
 
+    moe_cape: bool = False
+    """CAPE-MoE (arXiv 2612.24005 §3.1-3.2, megatron/core/transformer/moe/cape.py): the MoE layers
+    are split into moe_cape_num_stages stages; a stage router (RMSNorm -> Linear -> SiLU -> one head
+    per layer, in TransformerBlock) reads the hidden state at the stage boundary at every token.
+    Per layer and per segment of moe_cape_segment_size tokens a pool of moe_cape_pool_size experts
+    is fixed from the segment's first token and the previous segment's mean routing
+    probabilities; every token then takes its top-k inside the pool (softmax over the selected
+    logits) + shared experts. The MoE layers use CapeRouter (no gate weights). Needs
+    moe_layer_freq = dense layers first, then only MoE layers; PP = TP = CP = 1; dropless; no
+    recompute of the MoE layers; no CUDA graphs."""
+
+    moe_cape_segment_size: int = 32
+    """CAPE segment length S (paper 32): the pool of segment c is fixed from token S*c (causal)."""
+
+    moe_cape_pool_size: int = 8
+    """CAPE pool size P per layer and segment (paper 32 for top-16, i.e. 2 x top-k)."""
+
+    moe_cape_anchor_topk: Optional[int] = None
+    """CAPE: pool slots K taken from the anchor token's own top-K (paper 16 = top-k). None =
+    moe_router_topk. The other P - K slots come from Eq. (1)."""
+
+    moe_cape_history_weight: float = 0.75
+    """CAPE λ of Eq. (1): weight of the previous segment's mean routing probabilities against the
+    anchor's (paper 3/4)."""
+
+    moe_cape_num_stages: int = 2
+    """CAPE: number of equal stages the MoE layers are split into (paper 2); stage i is routed
+    from the output of the layer just before it."""
+
+    moe_cape_router_hidden: int = 448
+    """CAPE: width of the stage router's front end (paper 512 for hidden 1536, i.e. hidden / 3)."""
+
     moe_lory: bool = False
     """Lory (arXiv 2405.03133 §3.1, Algorithm 1): the MoE layers of moe_layer_freq become LoryMLP
     (megatron/core/transformer/moe/lory.py): num_moe_experts SwiGLU experts of width
@@ -2633,6 +2665,8 @@ class TransformerConfig(ModelParallelConfig):
             problems.append("Stepped MoE (moe_stepped) is not supported")
         if self.moe_lory:
             problems.append("Lory (moe_lory) is not supported")
+        if self.moe_cape:
+            problems.append("CAPE-MoE (moe_cape) is not supported")
         if self.moe_num_hash_layers > 0:
             problems.append("hash routing layers are not supported")
         if self.mtp_num_layers:
@@ -2663,6 +2697,8 @@ class TransformerConfig(ModelParallelConfig):
             problems.append("Stepped MoE (moe_stepped) is not supported")
         if self.moe_lory:
             problems.append("Lory (moe_lory) is not supported")
+        if self.moe_cape:
+            problems.append("CAPE-MoE (moe_cape) is not supported")
         if self.moe_num_hash_layers > 0:
             problems.append("hash routing layers are not supported")
         if self.mtp_num_layers:
@@ -2672,6 +2708,129 @@ class TransformerConfig(ModelParallelConfig):
                 "StickyMoE consistency loss (moe_router_consistency_loss_coeff) config error: "
                 + "; ".join(problems)
             )
+    def _validate_moe_cape(self) -> None:
+        """Raise ValueError if moe_cape is set with a feature CAPE-MoE does not support."""
+        if not self.moe_cape:
+            return
+        problems = []
+        if self.num_moe_experts is None:
+            problems.append("needs num_moe_experts")
+        freq = self.moe_layer_freq
+        if not isinstance(freq, list) or len(freq) != self.num_layers:
+            problems.append("needs a list moe_layer_freq (dense layers first, e.g. [0]*6+[1]*18)")
+        else:
+            n_dense = next((i for i, f in enumerate(freq) if f), len(freq))
+            if n_dense < 1 or not all(freq[n_dense:]) or n_dense == len(freq):
+                problems.append(
+                    "moe_layer_freq must be >= 1 dense layers followed by only MoE layers"
+                )
+            elif self.moe_cape_num_stages < 1 or (len(freq) - n_dense) % self.moe_cape_num_stages:
+                problems.append(
+                    f"{len(freq) - n_dense} MoE layers do not split into "
+                    f"moe_cape_num_stages={self.moe_cape_num_stages} equal stages"
+                )
+        if self.moe_cape_segment_size < 1:
+            problems.append("moe_cape_segment_size must be >= 1")
+        anchor_topk = (
+            self.moe_router_topk
+            if self.moe_cape_anchor_topk is None
+            else self.moe_cape_anchor_topk
+        )
+        if self.num_moe_experts is not None and not (
+            self.moe_router_topk <= self.moe_cape_pool_size <= self.num_moe_experts
+        ):
+            problems.append("need moe_router_topk <= moe_cape_pool_size <= num_moe_experts")
+        if not 0 <= anchor_topk <= self.moe_cape_pool_size:
+            problems.append("need 0 <= moe_cape_anchor_topk <= moe_cape_pool_size")
+        if not 0.0 <= self.moe_cape_history_weight <= 1.0:
+            problems.append("moe_cape_history_weight must be in [0, 1]")
+        if self.moe_cape_router_hidden < 1:
+            problems.append("moe_cape_router_hidden must be >= 1")
+        if self.moe_stepped or self.moe_lory or self.moe_chunk_size is not None:
+            problems.append("cannot be combined with moe_stepped / moe_lory / chunk routing")
+        cape_lb = self.moe_router_load_balancing_type
+        cape_lb = [cape_lb] if isinstance(cape_lb, str) else list(cape_lb)
+        # Global-batch QB (K3): sigmoid scores, the bias picks the pools and the token top-k
+        # (moe/cape.py: cape_pools / cape_qb_select).
+        cape_qb = cape_lb == ['quantile_balancing']
+        if cape_qb:
+            if self.moe_router_quantile_balancing_estimation_scope != 'global_batch':
+                problems.append(
+                    "quantile_balancing needs moe_router_quantile_balancing_estimation_scope="
+                    "'global_batch'"
+                )
+            if self.moe_router_qb_bias_space != 'score':
+                problems.append("quantile_balancing needs moe_router_qb_bias_space='score'")
+            if self.moe_router_score_function != 'sigmoid':
+                problems.append("quantile_balancing needs moe_router_score_function='sigmoid'")
+            if self.num_moe_experts is not None and not (
+                self.moe_cape_pool_size < self.num_moe_experts
+            ):
+                problems.append("quantile_balancing needs moe_cape_pool_size < num_moe_experts")
+        elif self.moe_router_score_function != "softmax":
+            problems.append(
+                "needs the softmax score function (sigmoid with quantile_balancing)"
+            )
+        if self.moe_router_pre_softmax:
+            problems.append("moe_router_pre_softmax is not supported")
+        if self.moe_router_num_groups is not None or self.moe_router_group_topk is not None:
+            problems.append("group-limited routing is not supported")
+        if self.moe_router_fusion:
+            problems.append("moe_router_fusion is not supported (the pool mask is applied in Python)")
+        if self.tensor_model_parallel_size > 1 or self.sequence_parallel:
+            problems.append("tensor / sequence parallelism is not supported")
+        if self.context_parallel_size > 1:
+            problems.append("context parallelism is not supported")
+        if (
+            self.pipeline_model_parallel_size > 1
+            or self.virtual_pipeline_model_parallel_size is not None
+        ):
+            problems.append("needs pipeline_model_parallel_size=1 (a stage router feeds its layers)")
+        lb_types = self.moe_router_load_balancing_type
+        lb_types = [lb_types] if isinstance(lb_types, str) else list(lb_types)
+        bad_lb = [
+            t
+            for t in lb_types
+            if t not in ('global_aux_loss', 'aux_loss', 'none', 'quantile_balancing')
+        ]
+        if bad_lb:
+            problems.append(f"moe_router_load_balancing_type {bad_lb} is not supported")
+        if 'quantile_balancing' in lb_types and len(lb_types) > 1:
+            problems.append("quantile_balancing cannot be combined with another balancing type")
+        if self.moe_router_enable_expert_bias:
+            problems.append("expert bias is not supported")
+        if self.moe_expert_capacity_factor is not None or self.moe_pad_expert_input_to_capacity:
+            problems.append("token dropping / capacity padding is not supported (dropless only)")
+        if self.moe_token_dispatcher_type == 'flex':
+            problems.append("the flex dispatcher is not supported")
+        if self.moe_input_jitter_eps is not None:
+            problems.append("moe_input_jitter_eps is not supported")
+        if self.moe_num_hash_layers > 0:
+            problems.append("hash routing layers are not supported")
+        if self.moe_enable_routing_replay:
+            problems.append("routing replay is not supported")
+        if self.moe_router_force_load_balancing or self.moe_router_force_biased is not None:
+            problems.append("forced router load balancing / bias is not supported")
+        if self.mlp_chunks_for_training != 1:
+            problems.append("mlp_chunks_for_training > 1 is not supported")
+        if self.mtp_num_layers:
+            problems.append("multi-token prediction is not supported")
+        if self.calculate_per_token_loss:
+            problems.append("calculate_per_token_loss is not supported")
+        if self.recompute_granularity == 'full' or (
+            self.recompute_granularity == 'selective'
+            and 'moe' in (self.recompute_modules or [])
+        ):
+            # A recompute would re-read the module-level routing outside the checkpoint inputs.
+            problems.append("activation recompute of the block / MoE layers is not supported")
+        if self.cuda_graph_impl != 'none':
+            problems.append("CUDA graphs are not supported")
+        if self.overlap_moe_expert_parallel_comm:
+            # The overlapped schedule runs the layers without TransformerBlock.forward, where the
+            # stage routers run (same reason as moe_stepped).
+            problems.append("overlap_moe_expert_parallel_comm is not supported")
+        if problems:
+            raise ValueError("CAPE-MoE (moe_cape) config error: " + "; ".join(problems))
 
     def _validate_moe_lory(self) -> None:
         """Raise ValueError if moe_lory is set with a feature Lory does not support."""
@@ -4027,6 +4186,7 @@ class TransformerConfig(ModelParallelConfig):
 
         self._validate_moe_chunk_routing()
         self._validate_moe_stepped()
+        self._validate_moe_cape()
         self._validate_moe_lory()
         self._validate_moe_router_consistency()
         self._validate_moe_remoe()
