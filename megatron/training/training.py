@@ -3720,6 +3720,10 @@ def _moe_loss_metric_names(*moe_configs) -> list[str]:
         track_names.append("consistency_loss")
     if any(getattr(config, "moe_remoe_enabled", False) for config in moe_configs):
         track_names.extend(REMOE_METRIC_NAMES)
+    if any(getattr(config, "moe_oracle_routing", None) for config in moe_configs):
+        track_names.extend(["oracle_switch_top1", "oracle_switch_top4"])
+    if any(getattr(config, "moe_oracle_routing", None) == "centroid" for config in moe_configs):
+        track_names.extend(["oracle_assign_cos", "oracle_margin"])
     return track_names
 
 

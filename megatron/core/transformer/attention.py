@@ -2000,6 +2000,11 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
 
     def forward_post_core_attn(self, core_attn_out: Tensor) -> tuple[Tensor, Tensor | None]:
         """Apply the attention output projection to a core-attention result."""
+        # Oracle-MoE: hand a_t (after XSA and the output gate, before linear_proj) to the same
+        # layer's router or the a_t collector (TransformerLayer wires oracle_sink).
+        oracle_sink = getattr(self, "oracle_sink", None)
+        if oracle_sink is not None:
+            oracle_sink(core_attn_out.detach())
         nvtx_range_push(suffix="linear_proj")
         attn_proj_manager = off_interface(self.offload_attn_proj, core_attn_out, "attn_proj")
         with attn_proj_manager as core_attn_out:

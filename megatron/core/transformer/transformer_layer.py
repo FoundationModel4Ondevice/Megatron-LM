@@ -546,6 +546,20 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
 
         self.is_moe_layer = isinstance(self.mlp, MoELayer)
 
+        # Oracle-MoE: attention hands its pre-linear_proj output to this layer's router (or to the
+        # a_t collector). A bound method / closure, not a module: nothing is registered twice.
+        if self.is_moe_layer and (
+            getattr(self.config, "moe_oracle_routing", None) is not None
+            or getattr(self.config, "moe_oracle_collect", None)
+        ):
+            from megatron.core.transformer.moe.oracle_router import oracle_sink_for_layer
+
+            if not hasattr(self.self_attention, "forward_post_core_attn"):
+                raise ValueError("Oracle-MoE needs a self-attention module with linear_proj")
+            self.self_attention.oracle_sink = oracle_sink_for_layer(
+                self.config, self, self.layer_number - 1
+            )
+
         # Split Hybrid mHC runs these base-layer norms through the wrapper's recompute manager.
         self.mhc_checkpoint_input_layernorm = not isinstance(self.input_layernorm, IdentityOp)
         self.mhc_checkpoint_pre_mlp_layernorm = not isinstance(self.pre_mlp_layernorm, IdentityOp)

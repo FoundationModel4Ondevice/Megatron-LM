@@ -33,7 +33,7 @@ def layer_pattern(freq, num_layers):
 
 
 def estimate(hidden=1280, layers=24, ffn=4096, heads=16, kv=2, num_experts=0, topk=0,
-             moe_ffn=0, shared_ffn=0, ep=1, moe_layer_freq=None, vocab=V):
+             moe_ffn=0, shared_ffn=0, ep=1, moe_layer_freq=None, vocab=V, gate_in=None):
     H, L = hidden, layers
     attn = L * (H * heads * D + 2 * H * kv * D + heads * D * H)
     emb = vocab * H  # tied: 출력층이 임베딩을 공유
@@ -49,7 +49,8 @@ def estimate(hidden=1280, layers=24, ffn=4096, heads=16, kv=2, num_experts=0, to
     Ld = L - Lm
     dense_ffn = Ld * 3 * H * ffn
     shared = Lm * 3 * H * shared_ffn
-    gates = Lm * num_experts * H
+    # gate_in: router 입력 폭(기본 H). Oracle A 는 attention 출력 a_t(heads x D = 2048), Oracle B 는 gate 없음(0).
+    gates = Lm * num_experts * (H if gate_in is None else gate_in)
     expert = 3 * H * moe_ffn
     routed = Lm * num_experts * expert
     non_expert = attn + emb + small + dense_ffn + shared + gates
@@ -79,6 +80,14 @@ PRESETS = {
     #   warmup(E2): 같은 구조에 expert 1개 = dense FFN 폭(3072 + 1024) + 라우터 1행(23 x 1280).
     'lory_warmup': dict(num_experts=1, topk=1, moe_ffn=3072, shared_ffn=1024, ep=1, moe_layer_freq='[0]*1+[1]*23'),
     'lory': dict(num_experts=16, topk=1, moe_ffn=3072, shared_ffn=1024, ep=1, moe_layer_freq='[0]*1+[1]*23'),
+    # Oracle-MoE(설계 docs/plans/2026-12-25-oracle-moe-design.md): token 과 같은 구조에 라우터만 다르다.
+    #   oracle_a(StickyMoE 단순화판): 학습 gate Linear(2048 -> 64) on a_t -> token + 23 x 64 x (2048 - 1280) = +1,130,496.
+    #   oracle_b(고정 중심): gate 없음 -> token - 23 x 64 x 1280 = -1,884,160. oracle 버퍼(23 x (2048 + 2048x64 + 64x64))는
+    #   파라미터가 아니다(로그 값에 안 들어감).
+    'oracle_a': dict(num_experts=64, topk=4, moe_ffn=768, shared_ffn=1024, ep=8, moe_layer_freq='[0]*1+[1]*23',
+                     gate_in=16 * D),
+    'oracle_b': dict(num_experts=64, topk=4, moe_ffn=768, shared_ffn=1024, ep=8, moe_layer_freq='[0]*1+[1]*23',
+                     gate_in=0),
 }
 
 

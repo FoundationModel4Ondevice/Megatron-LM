@@ -8,6 +8,8 @@
 #               PARAM_KEY(expected_params.json 키)를 채우고, 이 파일이 Global Constraints(구조·데이터·배치·스케줄)를 공통으로 붙인다.
 #   --smoke N : 같은 스케줄 그대로 N step 후 종료(--exit-interval N). 런 이름 <run>_smoke, 체크포인트 저장/로드 없음.
 #             SMOKE_CKPT=1 이면 smoke 도 체크포인트 저장·로드(재개 시험용, SAVE_INTERVAL 로 주기 지정).
+#             SMOKE_LOAD=<체크포인트 폴더> 이면 그 체크포인트에서 전체 재개(iteration·옵티마이저·스케줄)해 정확히 N step 돌고
+#             저장 없이 끝난다(--exit-interval = 시작 iteration + N). Oracle B 처럼 체크포인트에서만 시작하는 프리셋의 GPU smoke 용.
 #   --local   : srun 없이 지금 셸(컨테이너 안)에서 torchrun 1노드로 띄운다. GPU 개발 잡 smoke 용:
 #                 GPUS=8 research/runs/tools/gtest.sh env SIM_DATA_LIST=<리허설 sim.tsv> bash examples/moe_baselines/launch.sh token --smoke 50 --local
 #   --submit  : 로그인 노드에서 본 런 제출. 자기 자신을 sbatch 로 PARTITION 에 NNODES 노드로 올린다(아래 srun 경로로 실행됨).
@@ -75,6 +77,10 @@ EXIT_INTERVAL=""; REQUIRE_CKPT=0
 #   PRESET_NO_RESUME=1(CKPT_DIR 에 체크포인트가 있으면 시작하지 않음), PRESET_TRAIN_DATA_SKIP_SAMPLES(--train-data-skip-samples).
 PRESET_TRAIN_ITERS=""; PRESET_WARMUP_ITERS=""; PRESET_LR_DECAY_STYLE=""; PRESET_WEIGHT_DECAY=""; PRESET_ADAM_BETA2=""
 PRESET_DIST_OPT=1; PRESET_PRETRAINED_CKPT=""; PRESET_NO_RESUME=0; PRESET_TRAIN_DATA_SKIP_SAMPLES=""
+#   PRESET_LOAD_DIR: 런 체크포인트 폴더(CKPT_DIR)에 트래커가 없을 때만 --load 를 이 폴더로 — 전체 재개(iteration·옵티마이저·
+#     스케줄·데이터 위치; finetune 이 아님). 저장은 언제나 CKPT_DIR. 첫 저장 뒤에는 CKPT_DIR 에서 이어 간다(oracle_warmup:
+#     token_qb iter 2000 -> 2384). REQUIRE_CKPT 는 이 폴더의 트래커로도 만족한다.
+PRESET_LOAD_DIR=""
 #   PRESET_SPEED(off | graph | a2a | a2a_nocg | full): 속도 전용 설정 묶음(2b절). 기본 off(dense 등). env MOE_SPEED 가 있으면 그것을 쓴다(A/B smoke).
 PRESET_SPEED=off
 # shellcheck source=presets/dense.sh
@@ -168,6 +174,19 @@ if [ -n "$PRESET_PRETRAINED_CKPT" ]; then
   fi
   if [ "$DRY_RUN" = 0 ] && [ ! -s "$_pre_ck/latest_checkpointed_iteration.txt" ]; then
     echo "[ERROR] 사전학습 체크포인트 없음: $_pre_ck" >&2; exit 1
+  fi
+fi
+# PRESET_LOAD_DIR 가드: 이 런의 CKPT_DIR 과 같은 폴더면 의미가 없고(트래커가 생기면 어차피 CKPT_DIR), 겹치면 원본을 덮어쓸 수 있다.
+LOAD_DIR=$CKPT_DIR; LOAD_FROM_PRESET=0
+if [ -n "$PRESET_LOAD_DIR" ]; then
+  _ld=$(realpath -m "$PRESET_LOAD_DIR"); _ck=$(realpath -m "$CKPT_DIR")
+  case "$_ck/" in "$_ld/"*) echo "[ERROR] PRESET_LOAD_DIR($_ld) 가 CKPT_DIR($_ck) 와 같거나 그 위 — 원본을 덮어쓸 수 있어 시작하지 않는다" >&2; exit 1 ;; esac
+  case "$_ld/" in "$_ck/"*) echo "[ERROR] PRESET_LOAD_DIR($_ld) 가 CKPT_DIR($_ck) 안 — 시작하지 않는다" >&2; exit 1 ;; esac
+  if [ "$SMOKE" = 0 ] && [ ! -s "$CKPT_DIR/latest_checkpointed_iteration.txt" ]; then
+    LOAD_DIR=$PRESET_LOAD_DIR; LOAD_FROM_PRESET=1
+    if [ "$DRY_RUN" = 0 ] && [ ! -s "$PRESET_LOAD_DIR/latest_checkpointed_iteration.txt" ]; then
+      echo "[ERROR] PRESET_LOAD_DIR 에 체크포인트 없음: $PRESET_LOAD_DIR" >&2; exit 1
+    fi
   fi
 fi
 if [ "$PRESET_NO_RESUME" = 1 ] && [ -s "$CKPT_DIR/latest_checkpointed_iteration.txt" ]; then
@@ -320,12 +339,22 @@ COMMON_TRAIN_ARGS=(
   --manual-gc --manual-gc-interval 100
 )
 if [ "$SMOKE" != 0 ]; then
-  RUN_ARGS=(--exit-interval "$SMOKE")   # 체크포인트 저장·로드 없음
+  SMOKE_EXIT=$SMOKE
+  if [ -n "${SMOKE_LOAD:-}" ] && [ "${SMOKE_CKPT:-0}" != 1 ]; then
+    # 시작 iteration + N 에서 끝낸다(그 사이의 어떤 iteration 도 그 수의 배수가 아니다): 정확히 N step.
+    _st=$(cat "$SMOKE_LOAD/latest_checkpointed_iteration.txt" 2>/dev/null || true)
+    if [[ "$_st" =~ ^[0-9]+$ ]]; then SMOKE_EXIT=$(( _st + SMOKE ))
+    elif [ "$DRY_RUN" = 1 ]; then echo "[WARN] SMOKE_LOAD 트래커 없음(dry-run 이라 계속): $SMOKE_LOAD" >&2
+    else echo "[ERROR] SMOKE_LOAD 에 체크포인트 없음: $SMOKE_LOAD" >&2; exit 1; fi
+  fi
+  RUN_ARGS=(--exit-interval "$SMOKE_EXIT")   # 체크포인트 저장·로드 없음(SMOKE_LOAD 면 로드만)
+  [ -n "${SMOKE_LOAD:-}" ] && [ "${SMOKE_CKPT:-0}" != 1 ] && RUN_ARGS+=(--load "$SMOKE_LOAD" --ckpt-format torch_dist
+                                                                         --use-checkpoint-opt_param-scheduler)
   # SMOKE_CKPT=1: 재개 시험용. 본 런과 같은 저장 인자로 <run>_smoke/checkpoints 에 저장·로드한다.
   [ "${SMOKE_CKPT:-0}" = 1 ] && RUN_ARGS+=(--save "$CKPT_DIR" --load "$CKPT_DIR" --save-interval "$SAVE_INTERVAL"
                                           --ckpt-format torch_dist --use-checkpoint-opt_param-scheduler)
 else
-  RUN_ARGS=(--save "$CKPT_DIR" --load "$CKPT_DIR" --save-interval "$SAVE_INTERVAL" --ckpt-format torch_dist
+  RUN_ARGS=(--save "$CKPT_DIR" --load "$LOAD_DIR" --save-interval "$SAVE_INTERVAL" --ckpt-format torch_dist
             --use-checkpoint-opt_param-scheduler)
   if [ -n "$EXIT_INTERVAL" ]; then RUN_ARGS+=(--exit-interval "$EXIT_INTERVAL"); fi
 fi
@@ -337,7 +366,8 @@ if [ -n "$PRESET_PRETRAINED_CKPT" ]; then
 fi
 [ -n "$PRESET_TRAIN_DATA_SKIP_SAMPLES" ] && RUN_ARGS+=(--train-data-skip-samples "$PRESET_TRAIN_DATA_SKIP_SAMPLES")
 if [ "$REQUIRE_CKPT" = 1 ] && { [ "$SMOKE" = 0 ] || [ "${SMOKE_CKPT:-0}" = 1 ]; } \
-   && [ ! -s "$CKPT_DIR/latest_checkpointed_iteration.txt" ]; then
+   && [ ! -s "$CKPT_DIR/latest_checkpointed_iteration.txt" ] \
+   && { [ "$LOAD_FROM_PRESET" = 0 ] || [ ! -s "$LOAD_DIR/latest_checkpointed_iteration.txt" ]; }; then
   if [ "$DRY_RUN" = 1 ]; then echo "[WARN] 체크포인트 없음(dry-run 이라 계속): $CKPT_DIR" >&2
   else echo "[ERROR] 프리셋 $PRESET 은 체크포인트에서만 시작한다(REQUIRE_CKPT): $CKPT_DIR 에 없음" >&2; exit 1; fi
 fi
@@ -378,6 +408,8 @@ export CUDA_DEVICE_MAX_CONNECTIONS=$CDMC
 SUMMARY_EXTRA=""
 [ -n "$PRESET_PRETRAINED_CKPT" ] && SUMMARY_EXTRA+=$'\n'" init     : finetune from ${PRESET_PRETRAINED_CKPT} (weights only, iteration 0 when ${CKPT_DIR} is empty)"
 [ -n "$PRESET_TRAIN_DATA_SKIP_SAMPLES" ] && SUMMARY_EXTRA+=$'\n'" data skip: first ${PRESET_TRAIN_DATA_SKIP_SAMPLES} samples of the blended train set"
+[ "$LOAD_FROM_PRESET" = 1 ] && SUMMARY_EXTRA+=$'\n'" resume   : from ${LOAD_DIR} (full resume; saves go to ${CKPT_DIR})"
+[ "$SMOKE" != 0 ] && [ -n "${SMOKE_LOAD:-}" ] && [ "${SMOKE_CKPT:-0}" != 1 ] && SUMMARY_EXTRA+=$'\n'" smoke    : resume from ${SMOKE_LOAD}, exit at iteration ${SMOKE_EXIT}, no save"
 cat <<EOF
 ================================================================================
  run      : $RUN_NAME (preset $PRESET$([ "$SMOKE" != 0 ] && echo ", smoke $SMOKE step" || true))  mode $([ "$LOCAL" = 1 ] && echo local || echo srun)

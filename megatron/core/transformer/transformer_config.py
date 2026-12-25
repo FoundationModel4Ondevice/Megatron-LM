@@ -1376,6 +1376,31 @@ class TransformerConfig(ModelParallelConfig):
     moe_lory_segment_size: int = 256
     """Lory segment length T (paper 256). Must divide the sequence length."""
 
+    moe_oracle_routing: Optional[Literal["centroid", "learned"]] = None
+    """Oracle-MoE (simplified; megatron/core/transformer/moe/oracle_router.py). The router of every
+    MoE layer routes on the same layer's attention output a_t (before linear_proj, after XSA and the
+    output gate; num_attention_heads * kv_channels wide, detached) instead of the MoE input.
+    'centroid' (variant B): no gate weight; logits = moe_oracle_scale * cos(normalize((a_t - mean)
+    @ proj), centroids) from fixed buffers written by examples/moe_baselines/tools/oracle_init.py,
+    no router gradient. 'learned' (variant A, StickyMoE's simplified Oracle-MoE): a learned
+    Linear(D -> num_moe_experts) gate on a_t. Selection / weights are the stock TopKRouter."""
+
+    moe_oracle_rank: int = 64
+    """Oracle space dimension r (SVD rank) of the 'centroid' router buffers."""
+
+    moe_oracle_scale: float = 4.0
+    """Constant s of the 'centroid' router: logits = s * cos in [-s, s]."""
+
+    moe_oracle_collect: Optional[str] = None
+    """Collect a_t rows of every MoE layer for the oracle-space fit: each rank writes
+    <prefix>.rank<r>.pt once it has moe_oracle_collect_seqs / world sequences per layer."""
+
+    moe_oracle_collect_rows: int = 65536
+    """Total a_t rows per layer to collect (over all ranks)."""
+
+    moe_oracle_collect_seqs: int = 64
+    """Total sequences to sample a_t rows from (over all ranks; the first ones each rank sees)."""
+
     moe_expert_capacity_factor: Optional[float] = None
     """moe_expert_capacity_factor (float): The capacity factor for each expert, None means no token
     will be dropped. The default is None."""
@@ -2574,6 +2599,80 @@ class TransformerConfig(ModelParallelConfig):
                 )
             )
         )
+
+    def _validate_moe_oracle(self) -> None:
+        """Raise ValueError if Oracle-MoE routing or a_t collection is set with an unsupported
+        feature (the a_t hand-off needs whole local sequences and a Python-visible attention)."""
+        mode = getattr(self, "moe_oracle_routing", None)
+        collect = getattr(self, "moe_oracle_collect", None)
+        if mode is None and not collect:
+            return
+        problems = []
+        if mode is not None and mode not in ("centroid", "learned"):
+            problems.append(f"moe_oracle_routing must be 'centroid' or 'learned', got {mode!r}")
+        if mode is not None and collect:
+            problems.append("moe_oracle_collect runs on a plain token model (no moe_oracle_routing)")
+        if self.num_moe_experts is None:
+            problems.append("needs num_moe_experts")
+        if self.tensor_model_parallel_size > 1:
+            problems.append("tensor parallelism is not supported (a_t would be a TP shard)")
+        if self.context_parallel_size > 1:
+            problems.append("context parallelism is not supported")
+        if self.sequence_parallel:
+            problems.append("sequence parallelism is not supported")
+        if self.cuda_graph_impl != "none":
+            problems.append(
+                "CUDA graphs are not supported (cuda_graph_impl must be 'none': a captured attention "
+                "would not hand a_t to the router at replay)"
+            )
+        if self.recompute_granularity is not None:
+            problems.append("activation recompute is not supported (recompute re-runs attention)")
+        if self.fine_grained_activation_offloading:
+            problems.append("fine-grained activation offloading is not supported")
+        if self.moe_chunk_size is not None:
+            problems.append("chunk routing (moe_chunk_size) is not supported")
+        if self.moe_stepped:
+            problems.append("Stepped MoE (moe_stepped) is not supported")
+        if self.moe_lory:
+            problems.append("Lory (moe_lory) is not supported")
+        if self.moe_num_hash_layers > 0:
+            problems.append("hash routing layers are not supported")
+        if self.mtp_num_layers:
+            problems.append("MTP is not supported")
+        if self.moe_megakernel_backend is not None:
+            problems.append("MoE megakernel backends are not supported")
+        if mode is not None:
+            if getattr(self, "moe_router_consistency_loss_coeff", 0):
+                problems.append("the StickyMoE consistency loss is not supported")
+            if getattr(self, "moe_remoe_enabled", False):
+                problems.append("ReMoE is not supported")
+            if self.add_bias_linear:
+                problems.append("the oracle routers have no gate bias (add_bias_linear must be False)")
+        if mode == "centroid":
+            if self.moe_oracle_rank is None or self.moe_oracle_rank < 1:
+                problems.append("moe_oracle_rank must be >= 1")
+            if self.moe_oracle_scale is None or self.moe_oracle_scale <= 0:
+                problems.append("moe_oracle_scale must be > 0")
+            # The centroid logits carry no gradient: a loss on them would train nothing.
+            if self.moe_z_loss_coeff:
+                problems.append("z-loss has no effect on fixed-centroid logits (set no z-loss)")
+            types = self.moe_router_load_balancing_type
+            types = [types] if isinstance(types, str) else list(types)
+            for t in types:
+                if t in ("aux_loss", "seq_aux_loss", "global_aux_loss", "sinkhorn"):
+                    problems.append(
+                        f"load balancing {t!r} has no gradient path through fixed-centroid logits "
+                        "(use 'none' or 'quantile_balancing')"
+                    )
+            if self.moe_input_jitter_eps:
+                problems.append("input jitter is not supported (the router does not read the MoE input)")
+        if collect:
+            if self.moe_oracle_collect_rows is None or self.moe_oracle_collect_rows < 1:
+                problems.append("moe_oracle_collect_rows must be >= 1")
+            if self.moe_oracle_collect_seqs is None or self.moe_oracle_collect_seqs < 1:
+                problems.append("moe_oracle_collect_seqs must be >= 1")
+        if problems:
+            raise ValueError("Oracle-MoE config error: " + "; ".join(problems))
 
     def _validate_moe_remoe(self) -> None:
         """Raise ValueError if the ReMoE loss or router-only freeze is set with an unsupported
@@ -4030,6 +4129,7 @@ class TransformerConfig(ModelParallelConfig):
         self._validate_moe_lory()
         self._validate_moe_router_consistency()
         self._validate_moe_remoe()
+        self._validate_moe_oracle()
 
         if self.moe_expert_capacity_factor is not None:
             if self.moe_expert_capacity_factor < 0:

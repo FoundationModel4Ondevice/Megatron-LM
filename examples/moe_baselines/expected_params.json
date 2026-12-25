@@ -53,6 +53,18 @@
     "logged_per_rank": 4753538304,
     "ep": 1
   },
+  "oracle_a": {
+    "total": 4756081920,
+    "active": 686296320,
+    "logged_per_rank": 957615360,
+    "ep": 8
+  },
+  "oracle_b": {
+    "total": 4753067264,
+    "active": 683281664,
+    "logged_per_rank": 954600704,
+    "ep": 8
+  },
   "token_ep4": {
     "total": 4754951424,
     "active": 685165824,
@@ -159,6 +171,42 @@
     "total": 3869805824,
     "active": 684756224,
     "logged_per_rank": 3869805824,
+    "ep": 1
+  },
+  "oracle_a_ep4": {
+    "total": 4756081920,
+    "active": 686296320,
+    "logged_per_rank": 1500253440,
+    "ep": 4
+  },
+  "oracle_a_ep2": {
+    "total": 4756081920,
+    "active": 686296320,
+    "logged_per_rank": 2585529600,
+    "ep": 2
+  },
+  "oracle_a_ep1": {
+    "total": 4756081920,
+    "active": 686296320,
+    "logged_per_rank": 4756081920,
+    "ep": 1
+  },
+  "oracle_b_ep4": {
+    "total": 4753067264,
+    "active": 683281664,
+    "logged_per_rank": 1497238784,
+    "ep": 4
+  },
+  "oracle_b_ep2": {
+    "total": 4753067264,
+    "active": 683281664,
+    "logged_per_rank": 2582514944,
+    "ep": 2
+  },
+  "oracle_b_ep1": {
+    "total": 4753067264,
+    "active": 683281664,
+    "logged_per_rank": 4753067264,
     "ep": 1
   }
 }

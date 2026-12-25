@@ -349,6 +349,23 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                     f"moe_chunk_size needs the TopKRouter spec, got {getattr(router_cls, '__name__', router_cls)}"
                 )
             router_cls = ChunkTopKRouter
+        elif getattr(self.config, "moe_oracle_routing", None) is not None:
+            # Oracle-MoE (simplified): route on the same layer's attention output a_t.
+            from megatron.core.transformer.moe.oracle_router import (
+                OracleCentroidRouter,
+                OracleLearnedRouter,
+            )
+
+            if router_cls is not TopKRouter:
+                raise ValueError(
+                    "moe_oracle_routing needs the TopKRouter spec, got "
+                    f"{getattr(router_cls, '__name__', router_cls)}"
+                )
+            router_cls = (
+                OracleCentroidRouter
+                if self.config.moe_oracle_routing == "centroid"
+                else OracleLearnedRouter
+            )
         self.router = router_cls(
             config=self.config,
             pg_collection=pg_collection,
