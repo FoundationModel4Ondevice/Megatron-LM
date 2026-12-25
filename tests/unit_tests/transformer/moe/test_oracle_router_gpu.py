@@ -94,11 +94,13 @@ def test_router_fusion_same_routing(model_parallel, mode, qb):
     torch.testing.assert_close(outs[0][0], outs[1][0], atol=1e-5, rtol=1e-4)
 
 
-def _te_layer(cfg, layer_number=2):
+def _te_layer(cfg, layer_number=2, mask=None):
     from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
     from megatron.core.transformer.transformer_layer import TransformerLayer
 
     spec = get_gpt_layer_with_transformer_engine_spec(num_experts=E, moe_grouped_gemm=True)
+    if mask is not None:  # negative control: a non-causal attention must be caught
+        spec.submodules.self_attention.params = dict(spec.submodules.self_attention.params, attn_mask_type=mask)
     return TransformerLayer(cfg, spec.submodules, layer_number=layer_number).cuda()
 
 
@@ -121,28 +123,106 @@ def test_te_layer_trains_with_centroid_router(model_parallel):
     assert layer.mlp.router.weight is None
 
 
-def test_causal_routing(model_parallel):
-    """Routing of positions <= t depends only on tokens <= t (a_t is causal)."""
-    for mode in ("centroid", "learned"):
-        layer = _te_layer(_layer_cfg(mode, qb=(mode == "learned")))
-        if mode == "centroid":
-            _set_space(layer.mlp.router)
-        layer.eval()  # no QB histogram update between the two forwards
-        maps = []
-        orig = layer.mlp.router.routing
+def _spy(layer, mode):
+    """Record routing maps (and a_t for the oracle modes) of every forward."""
+    rec = {"maps": [], "a": []}
+    router = layer.mlp.router
+    orig = router.routing
 
-        def spy(logits, *a, _o=orig, **k):
-            p, m = _o(logits, *a, **k)
-            maps.append(m.view(S, B, E).clone())
-            return p, m
+    def routing(logits, *a, **k):
+        p, m = orig(logits, *a, **k)
+        rec["maps"].append(m.view(S, B, E).clone())
+        return p, m
 
-        layer.mlp.router.routing = spy
-        x = torch.randn(S, B, H, device="cuda", dtype=torch.bfloat16)
-        t = S // 2
-        x2 = x.clone()
-        x2[t + 1:] = torch.randn_like(x2[t + 1:])
-        with torch.no_grad():
-            layer(x, attention_mask=None)
-            layer(x2, attention_mask=None)
-        assert torch.equal(maps[0][: t + 1], maps[1][: t + 1]), mode
-        assert not torch.equal(maps[0][t + 1:], maps[1][t + 1:]), mode  # the check discriminates
+    router.routing = routing
+    if mode != "token_qb":
+        sink = layer.self_attention.oracle_sink
+
+        def tap(a, _s=sink):
+            rec["a"].append(a.detach().float().clone())
+            return _s(a)
+
+        layer.self_attention.oracle_sink = tap
+    return rec
+
+
+def _fit_space_from(layer, x):
+    """Centroid space fitted to this layer's own a_t (like oracle_fit), so routing varies per token.
+    A random mean of norm ~sqrt(D) dwarfs a_t of a fresh layer and routes every token the same way."""
+    got = []
+    sink = layer.self_attention.oracle_sink
+    layer.self_attention.oracle_sink = lambda a: got.append(a.detach().float().reshape(-1, D))
+    with torch.no_grad():  # attention only (the router is not run)
+        layer.self_attention(layer.input_layernorm(x), attention_mask=None)
+    layer.self_attention.oracle_sink = sink
+    a = got[0]
+    mu = a.mean(0)
+    _, _, v = torch.linalg.svd(a - mu, full_matrices=False)
+    proj = v[:R].T.contiguous()
+    g = torch.Generator(device="cuda").manual_seed(3)
+    z = torch.nn.functional.normalize((a - mu) @ proj, dim=-1)
+    cent = z[torch.randperm(z.shape[0], generator=g, device="cuda")[:E]]
+    r = layer.mlp.router
+    with torch.no_grad():
+        r.oracle_mean.copy_(mu), r.oracle_proj.copy_(proj), r.oracle_centroids.copy_(cent)
+
+
+def _causal_probe(mode, mask=None, space="fit"):
+    kw = dict(qb=(mode != "centroid"))
+    cfg = _layer_cfg(None if mode == "token_qb" else mode, **kw)
+    torch.manual_seed(7)
+    layer = _te_layer(cfg, mask=mask)
+    layer.eval()  # no QB histogram update between the two forwards
+    g = torch.Generator(device="cuda").manual_seed(11)
+    x = torch.randn(S, B, H, device="cuda", dtype=torch.bfloat16, generator=g)
+    if mode == "centroid":
+        _fit_space_from(layer, x) if space == "fit" else _set_space(layer.mlp.router)
+    rec = _spy(layer, mode)
+    t = S // 2
+    x2 = x.clone()
+    x2[t + 1:] = torch.randn(S - t - 1, B, H, device="cuda", dtype=torch.bfloat16, generator=g)
+    with torch.no_grad():
+        layer(x, attention_mask=None)
+        layer(x2, attention_mask=None)
+    m0, m1 = rec["maps"]
+    out = dict(
+        prefix_equal=bool(torch.equal(m0[: t + 1], m1[: t + 1])),
+        prefix_rows_diff=int((m0[: t + 1] != m1[: t + 1]).any(-1).sum()),
+        suffix_rows_diff=int((m0[t + 1:] != m1[t + 1:]).any(-1).sum()),
+        distinct_rows=int(torch.unique(m0.reshape(-1, E), dim=0).shape[0]),
+    )
+    if rec["a"]:
+        a0, a1 = rec["a"]
+        out["a_prefix_maxdiff"] = float((a0[: t + 1] - a1[: t + 1]).abs().max())
+        out["a_suffix_maxdiff"] = float((a0[t + 1:] - a1[t + 1:]).abs().max())
+    print(f"[causal] mode={mode} mask={mask} space={space} {out}")
+    return out
+
+
+@pytest.mark.parametrize("mode", ["token_qb", "centroid", "learned"])
+def test_causal_routing(model_parallel, mode):
+    """Routing of positions <= t depends only on tokens <= t. token_qb (plain TopKRouter on the
+    residual stream) is the reference; the oracle modes route on a_t from the same causal attention."""
+    o = _causal_probe(mode)
+    # the probe discriminates: routing varies across tokens and the changed suffix re-routes
+    assert o["distinct_rows"] > 8, o
+    assert o["suffix_rows_diff"] > 0, o
+    assert o["prefix_equal"], o
+    if "a_prefix_maxdiff" in o:
+        assert o["a_suffix_maxdiff"] > 0 and o["a_prefix_maxdiff"] <= 1e-3 * o["a_suffix_maxdiff"], o
+
+
+def test_random_space_routes_all_tokens_alike(model_parallel):
+    """Why the first smoke's causal check could not discriminate: a random oracle_mean (norm ~sqrt(D))
+    dwarfs a_t of a fresh layer, so (a - mu) P is ~constant and every token gets the same experts."""
+    o = _causal_probe("centroid", space="random")
+    assert o["distinct_rows"] == 1 and o["suffix_rows_diff"] == 0, o
+    assert o["a_suffix_maxdiff"] > 0, o  # a_t itself does change
+
+
+def test_causal_probe_catches_noncausal_attention(model_parallel):
+    """Negative control: with a no_mask attention the same probe must see the prefix change."""
+    from megatron.core.transformer.enums import AttnMaskType
+
+    o = _causal_probe("centroid", mask=AttnMaskType.no_mask)
+    assert o["a_prefix_maxdiff"] > 0 and not o["prefix_equal"], o
