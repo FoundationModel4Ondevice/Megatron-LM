@@ -1366,6 +1366,17 @@ class TransformerConfig(ModelParallelConfig):
     over all segments / layers / experts of the call, floored at 1e-4). Replaces the paper's fixed
     ε = 0.03, which with the exact SoftTopK solve freezes the router as the logit scale grows."""
 
+    moe_bles_loss_coeff: Optional[float] = None
+    """Block-wise Expert Selection loss (CoSMoEs, arXiv 2503.00245 §2.3,
+    megatron/core/transformer/moe/bles.py): every MoE layer adds coeff * H_norm * L_norm, where
+    H_norm is the fraction of top-k expert slots replaced between consecutive tokens (no gradient)
+    and L_norm the mean L1 change of the router softmax between consecutive tokens. Per-token
+    routing and the architecture are unchanged. None = off. The paper gives no coefficient."""
+
+    moe_bles_temperature: float = 1.0
+    """Temperature tau of the BlES loss: W = softmax(tau * router logits) (paper Eq. 2; value not
+    given in the paper)."""
+
     moe_cape: bool = False
     """CAPE-MoE (arXiv 2612.24005 §3.1-3.2, megatron/core/transformer/moe/cape.py): the MoE layers
     are split into moe_cape_num_stages stages; a stage router (RMSNorm -> Linear -> SiLU -> one head
@@ -2708,6 +2719,33 @@ class TransformerConfig(ModelParallelConfig):
                 "StickyMoE consistency loss (moe_router_consistency_loss_coeff) config error: "
                 + "; ".join(problems)
             )
+    def _validate_moe_bles(self) -> None:
+        """Raise ValueError if the BlES loss is set with a router that does not apply it."""
+        if self.moe_bles_loss_coeff is None:
+            return
+        problems = []
+        if self.moe_bles_loss_coeff <= 0:
+            problems.append("moe_bles_loss_coeff must be positive (leave unset to turn it off)")
+        if self.moe_bles_temperature <= 0:
+            problems.append("moe_bles_temperature must be positive")
+        for name in ("moe_cape", "moe_stepped", "moe_lory"):
+            if getattr(self, name, False):
+                problems.append(f"per-token routing only: not with {name}")
+        if getattr(self, "moe_chunk_size", None) is not None:
+            problems.append("per-token routing only: not with moe_chunk_size")
+        if self.moe_router_score_function != "softmax":
+            problems.append("moe_router_score_function must be softmax")
+        if self.moe_router_num_groups is not None:
+            problems.append("no group-limited routing")
+        if self.context_parallel_size > 1 or (
+            self.sequence_parallel and self.tensor_model_parallel_size > 1
+        ):
+            problems.append(
+                "needs complete local sequences: no context parallelism / sequence parallelism"
+            )
+        if problems:
+            raise ValueError("BlES loss (moe_bles_loss_coeff) config error: " + "; ".join(problems))
+
     def _validate_moe_cape(self) -> None:
         """Raise ValueError if moe_cape is set with a feature CAPE-MoE does not support."""
         if not self.moe_cape:
@@ -4187,6 +4225,7 @@ class TransformerConfig(ModelParallelConfig):
         self._validate_moe_chunk_routing()
         self._validate_moe_stepped()
         self._validate_moe_cape()
+        self._validate_moe_bles()
         self._validate_moe_lory()
         self._validate_moe_router_consistency()
         self._validate_moe_remoe()

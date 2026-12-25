@@ -1331,6 +1331,55 @@ class TopKRouter(Router):
             )
         return probs
 
+    def apply_bles_loss(
+        self,
+        logits: torch.Tensor,
+        seq_length: int,
+        bsz: int,
+        padding_mask: Optional[torch.Tensor] = None,
+    ):
+        """Block-wise Expert Selection loss (CoSMoEs, arXiv 2503.00245; moe/bles.py): penalizes
+        expert replacements between consecutive tokens. Logs ``bles_loss`` and
+        ``expert_replacement`` (the paper's ExRep, a fraction) per layer.
+
+        Args:
+            logits (torch.Tensor): Router logits ``[seq_length * bsz, num_experts]`` (sequence
+                first: row = s * bsz + b).
+
+        Returns:
+            torch.Tensor: The logits with the loss attached.
+        """
+        coeff = getattr(self.config, "moe_bles_loss_coeff", None)
+        if coeff is None or not self.training or not torch.is_grad_enabled():
+            return logits
+        if padding_mask is not None:
+            raise NotImplementedError("The BlES loss does not support padding masks.")
+        from megatron.core.transformer.moe.bles import bles_loss
+
+        loss, h_norm, _ = bles_loss(
+            logits.view(seq_length, bsz, -1), self.topk, self.config.moe_bles_temperature
+        )
+        loss = loss * coeff
+        if self.calculate_per_token_loss:
+            # Same scaling as apply_z_loss: cancel finalize_model_grads' division by the token count.
+            logits = MoEAuxLossAutoScaler.apply(
+                logits, loss * logits.shape[0] * self.tp_cp_group.size()
+            )
+        else:
+            logits = MoEAuxLossAutoScaler.apply(logits, loss)
+        num_layers = self.config.num_layers
+        if self.config.mtp_num_layers is not None:
+            num_layers += self.config.mtp_num_layers
+        layer_number = self._get_metric_layer_number()
+        tracker = get_moe_metrics_tracker()
+        tracker.record(
+            "bles_loss", loss / coeff, layer_number, num_layers, avg_group=self.tp_dp_cp_group
+        )
+        tracker.record(
+            "expert_replacement", h_norm, layer_number, num_layers, avg_group=self.tp_dp_cp_group
+        )
+        return logits
+
     def apply_input_jitter(self, input: torch.Tensor):
         """Add noise to the input tensor.
         Refer to https://arxiv.org/abs/2101.03961.
@@ -1602,6 +1651,9 @@ class TopKRouter(Router):
         logits = self.apply_consistency_loss(
             logits, seq_length, bsz, padding_mask=padding_mask, packed_seq_params=packed_seq_params
         )
+        # Block-wise Expert Selection loss (moe/bles.py): attached to the logits like the z-loss,
+        # so it is independent of the routing implementation below.
+        logits = self.apply_bles_loss(logits, seq_length, bsz, padding_mask=padding_mask)
 
         # Calculate probs and routing_map for token dispatching
         topk_indices_dtype = self._dense_route_indices_dtype()

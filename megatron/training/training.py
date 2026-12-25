@@ -3720,6 +3720,8 @@ def _moe_loss_metric_names(*moe_configs) -> list[str]:
         track_names.append("consistency_loss")
     if any(getattr(config, "moe_remoe_enabled", False) for config in moe_configs):
         track_names.extend(REMOE_METRIC_NAMES)
+    if any(getattr(config, "moe_bles_loss_coeff", None) is not None for config in moe_configs):
+        track_names.extend(["bles_loss", "expert_replacement"])
     return track_names
 
 
