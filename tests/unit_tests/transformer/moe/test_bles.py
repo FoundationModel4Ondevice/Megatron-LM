@@ -191,5 +191,6 @@ def test_router_bles_off_in_eval_and_same_routing(model_parallel):
     router.eval()
     with torch.no_grad():
         probs_eval, map_eval = router(x)
-    assert "bles_loss" not in get_moe_metrics_tracker().metrics
+    m = get_moe_metrics_tracker().metrics  # clear() keeps entries zeroed: eval must add nothing
+    assert "bles_loss" not in m or bool(m["bles_loss"].values.abs().sum() == 0)
     assert torch.equal(map_train, map_eval) and torch.allclose(probs_train, probs_eval)

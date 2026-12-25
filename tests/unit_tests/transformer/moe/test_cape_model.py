@@ -345,7 +345,8 @@ def test_qb_train_step_and_bias_update(model_parallel):
     loss = model(tokens.cuda(), pos.cuda(), None, labels=torch.roll(tokens, -1, 1).cuda())
     loss.float().mean().backward()
     metrics = get_moe_metrics_tracker().metrics
-    assert not any("z_loss" in k or "load_balancing" in k for k in metrics), list(metrics)
+    # tracker.clear() keeps entries (zeroed), so earlier tests can leave the names: check the values.
+    assert not any(("z_loss" in k or "load_balancing" in k) and bool(e.values.abs().sum() > 0) for k, e in metrics.items()), list(metrics)
     for r in routers:
         assert int(r.qb_histogram.sum()) == s * b * E
         assert (r.qb_histogram.sum(1) == s * b).all()
