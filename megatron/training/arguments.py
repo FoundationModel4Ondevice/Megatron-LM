@@ -3445,6 +3445,16 @@ def _validate_paloma_args(args):
         raise AssertionError(
             "--paloma-manifest needs --paloma-interval N (N > 0); without it no Paloma eval runs"
         )
+    if getattr(args, 'les_probe', False) or getattr(args, 'paloma_only', False):
+        assert getattr(args, 'paloma_interval', 0), (
+            "--les-probe / --paloma-only need the Paloma evaluation (--paloma-interval, "
+            "--paloma-manifest)"
+        )
+    if getattr(args, 'les_probe', False):
+        for name in ('les_probe_depths', 'les_probe_slots'):
+            vals = [int(v) for v in getattr(args, name).split(',')]
+            assert vals and min(vals) >= 1, f"--{name.replace('_', '-')} needs positive integers"
+        assert args.les_probe_micro_batches >= 1, "--les-probe-micro-batches must be >= 1"
     if getattr(args, 'paloma_micro_batch_size', None) is not None:
         assert args.paloma_micro_batch_size > 0, (
             f"--paloma-micro-batch-size must be positive, got {args.paloma_micro_batch_size}"
@@ -3482,6 +3492,20 @@ def _add_validation_args(parser):
                        help='Rows per Paloma forward (default: --micro-batch-size).')
     group.add_argument('--paloma-subsets', type=str, default=None,
                        help='Comma-separated subset names to evaluate (default: all; for tests).')
+    group.add_argument('--paloma-only', action='store_true',
+                       help='Run one Paloma evaluation at the loaded iteration and exit without '
+                       'training or saving (evaluate an existing checkpoint).')
+    # LES probe (megatron/training/les_probe.py): on-device expert-loading statistics, measured
+    # on the first micro-batches of every Paloma subset.
+    group.add_argument('--les-probe', action='store_true',
+                       help='During the Paloma evaluation, measure expert loads per token with an '
+                       'LRU window and the plain-LES (lookahead) prefetch recall.')
+    group.add_argument('--les-probe-micro-batches', type=int, default=1,
+                       help='Micro-batches per rank and Paloma subset that the LES probe measures.')
+    group.add_argument('--les-probe-depths', type=str, default='4,8,16',
+                       help='Comma-separated prefetch depths (experts predicted per layer).')
+    group.add_argument('--les-probe-slots', type=str, default='4,8,16',
+                       help='Comma-separated LRU window sizes (resident experts per layer).')
 
     return parser
 

@@ -17,6 +17,10 @@ case "$PALOMA_VAL" in
     [ "$PALOMA_AT_START" = 1 ] || PALOMA_ARGS+=(--no-paloma-at-start)
     [ -z "${PALOMA_SUBSETS:-}" ] || PALOMA_ARGS+=(--paloma-subsets "$PALOMA_SUBSETS")
     [ -z "${PALOMA_MICRO_BATCH:-}" ] || PALOMA_ARGS+=(--paloma-micro-batch-size "$PALOMA_MICRO_BATCH")
+    # LES probe(megatron/training/les_probe.py): Paloma 평가 중에 expert 로딩 통계를 잰다(les/*).
+    #   LES_PROBE=1 이면 켬(기본 0). PALOMA_ONLY=1 이면 불러온 체크포인트를 한 번 평가하고 학습·저장 없이 끝낸다.
+    [ "${LES_PROBE:-0}" != 1 ] || PALOMA_ARGS+=(--les-probe)
+    [ "${PALOMA_ONLY:-0}" != 1 ] || PALOMA_ARGS+=(--paloma-only)
     ;;
   *) echo "[ERROR] PALOMA_VAL=$PALOMA_VAL 지원 안 함(0|1)" >&2; exit 1 ;;
 esac

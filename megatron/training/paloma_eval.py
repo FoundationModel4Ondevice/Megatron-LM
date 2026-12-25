@@ -198,11 +198,22 @@ def evaluate_paloma(
     config.timers = None
     totals = torch.zeros(len(_SUBSETS), 2, dtype=torch.float64, device="cuda")
     subset_seconds, rows_per_rank = [], []
+    probe = None
+    if getattr(args, "les_probe", False):
+        from megatron.training.les_probe import LesProbe
+
+        probe = LesProbe(
+            model[0],
+            depths=[int(v) for v in args.les_probe_depths.split(",")],
+            slots=[int(v) for v in args.les_probe_slots.split(",")],
+        ).attach()
     try:
         with torch.no_grad(), _suspend_seqlen_stats_recording():
             for i, e in enumerate(_SUBSETS):
                 ts = time.time()
                 it, n_micro = _iterate(e, dp_rank, dp_size, mbs, seq_length)
+                if probe is not None:
+                    probe.arm(min(args.les_probe_micro_batches, n_micro))
                 loss_dicts = forward_backward_func(
                     forward_step_func=step_func,
                     data_iterator=it,
@@ -220,6 +231,8 @@ def evaluate_paloma(
                 rows_per_rank.append(n_micro * mbs)
         torch.distributed.all_reduce(totals, group=dp_group)
     finally:
+        if probe is not None:
+            probe.detach()
         config.timers = timers
         rerun.set_mode(rerun_mode)
         for m in model:
@@ -258,6 +271,9 @@ def evaluate_paloma(
         f"{seconds:.1f}s (micro batch {mbs} x DP {dp_size})\n" + "\n".join(lines)
     )
     writer = get_tensorboard_writer()
+    if probe is not None:
+        # Collective (all-reduce over the DP group): every rank calls it.
+        out.update(probe.report(iteration, None, dp_group, printer=print_rank_0))
     if writer:
         for k, v in out.items():
             writer.add_scalar(k, v, iteration)

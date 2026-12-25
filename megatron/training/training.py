@@ -2012,6 +2012,7 @@ def pretrain(
         if (
             # No updates, nothing new to save.
             not run_train_loop_without_updates
+            and not getattr(get_args(), 'paloma_only', False)
             and cfg_container.checkpoint.save
             and iteration != 0
             and has_iterations_remaining
@@ -5285,13 +5286,15 @@ def train(
 
         get_cape_stats_tracker().clear()
 
-    if paloma_interval and iteration == 0 and args.paloma_at_start:
+    # --paloma-only: evaluate the loaded checkpoint once and leave without training or saving.
+    paloma_only = bool(paloma_interval and getattr(args, 'paloma_only', False))
+    if paloma_interval and ((iteration == 0 and args.paloma_at_start) or paloma_only):
         _paloma_eval_point(iteration)
 
     callback_manager.trigger("on_train_start")
 
     # Run training iterations till done.
-    while not _finished_training(iteration):
+    while not (paloma_only or _finished_training(iteration)):
         # At each checkpoint-interval boundary, re-root into a new trace so this
         # pass's iteration + (this interval's) checkpoint/eval/sniff form one compact
         # trace instead of accreting into a run-long one. Must be the first thing in
