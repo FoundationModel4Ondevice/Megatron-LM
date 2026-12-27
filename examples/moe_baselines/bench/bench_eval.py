@@ -305,9 +305,10 @@ def run_routetrace(args, model, scorer, iteration):
     summ['nll_check'] = check
     if rec.L:
         summ['layout_checked_routers_per_window'] = sorted({w['layout_checked'] for w in wins})
-        n_chunk = sum(1 for t in rec.token_router if not t)
+        n_chunk = sum(1 for t in getattr(rec, 'needs_layout', [not t for t in rec.token_router]) if t)
         if any(w['layout_checked'] < n_chunk for w in wins):
-            failures.append(f'chunk-constancy checked on fewer than the {n_chunk} chunk/stepped routers')
+            failures.append(f'layout rule (chunk constancy / CAPE pool) checked on fewer than the {n_chunk} '
+                            'chunk/stepped/CAPE routers')
         if wins and 'selfcheck' in wins[0]:
             sc = np.array([w['selfcheck'] for w in wins])  # [W, L]
             summ['selection_selfcheck_min_per_layer'] = sc.min(0).tolist()
