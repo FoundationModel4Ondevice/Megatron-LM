@@ -74,6 +74,8 @@ def add_bench_args(parser):
     g.add_argument('--bench-les-norm-tol', type=float, default=0.02,
                    help='max relative error of linear(manual RMSNorm(h)) vs the dense layer\'s fused TE '
                         'LayerNormLinear output (first MoE layer\'s LES predictor input; calibrate on GPU)')
+    g.add_argument('--bench-pad-multiple', type=int, default=0,
+                   help='>0: right-pad scorer rows to this multiple instead of 128 (padded-length sensitivity check)')
     return parser
 
 
@@ -463,6 +465,9 @@ def main():
         vocab = get_attr_wrapped_model(model[0], 'vocab_size')
         scorer = Scorer(model, forward_step, fb, pgc, args, vocab_size=min(vocab, 128256),
                         max_tokens=args.bench_max_tokens, max_len=args.seq_length)
+        if args.bench_pad_multiple:
+            scorer.multiple = args.bench_pad_multiple
+            print_rank_0(f'[bench] scorer rows padded to a multiple of {scorer.multiple}')
     if {'selftest', 'lmeval', 'probe', 'oraclediag'} & set(modes):
         from megatron_lm import MegatronLM
 
