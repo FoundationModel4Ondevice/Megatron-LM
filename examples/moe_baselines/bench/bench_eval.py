@@ -457,13 +457,13 @@ def main():
     write_json(os.path.join(args.bench_out, 'load_info.json'), info)
     modes = args.bench_modes.split(',')
     scorer = lm = None
-    if {'selftest', 'lmeval', 'probe', 'routetrace'} & set(modes):
+    if {'selftest', 'lmeval', 'probe', 'routetrace', 'oraclediag'} & set(modes):
         from scorer import Scorer
 
         vocab = get_attr_wrapped_model(model[0], 'vocab_size')
         scorer = Scorer(model, forward_step, fb, pgc, args, vocab_size=min(vocab, 128256),
                         max_tokens=args.bench_max_tokens, max_len=args.seq_length)
-    if {'selftest', 'lmeval', 'probe'} & set(modes):
+    if {'selftest', 'lmeval', 'probe', 'oraclediag'} & set(modes):
         from megatron_lm import MegatronLM
 
         lm = MegatronLM(scorer, args.tokenizer_model, gen_rows=args.bench_gen_rows)
@@ -478,6 +478,10 @@ def main():
             selftest(args, scorer, lm)
         elif mode == 'lmeval':
             run_lmeval(args, scorer, lm)
+        elif mode == 'oraclediag':
+            from oracle_diag import run_oracle_diag
+
+            run_oracle_diag(args, model, scorer, lm, write_json)
         elif mode == 'routetrace':
             run_routetrace(args, model, scorer, iteration)
         else:
