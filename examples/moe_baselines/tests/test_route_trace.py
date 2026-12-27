@@ -540,3 +540,166 @@ def test_recorder_les_first_layer_checks(cpu_gating):
     with pytest.raises(ValueError, match='adjacent'):
         rt.RouteRecorder(gap, les_k=2).attach()
     rt.RouteRecorder(gap, les_k=0).attach().detach()  # without LES the layout is fine
+
+
+# ---------------------------------------------------------------------------------------------
+# CAPE (segment pool, token top-k inside it) and Oracle-MoE (per-token routing on a_t)
+# ---------------------------------------------------------------------------------------------
+def test_cape_pool_rows_and_subset_check():
+    seg, P = 4, 3
+    pool = torch.zeros(3, 1, E, dtype=torch.bool)
+    pool[0, 0, [0, 1, 2]] = True
+    pool[1, 0, [2, 3, 4]] = True
+    pool[2, 0, [5, 6, 7]] = True
+    rows = rt.cape_pool_rows(pool, seg)
+    assert rows.shape == (12, E)
+    assert torch.equal(rows[:4], pool[0, 0].expand(4, E)) and torch.equal(rows[8:], pool[2, 0].expand(4, E))
+    assert torch.equal(rt.cape_pool_rows(pool[:, 0], seg), rows)
+    with pytest.raises(RuntimeError, match='micro-batch 1'):
+        rt.cape_pool_rows(pool.expand(3, 2, E), seg)
+    sel = torch.tensor([[0, 1], [2, 1], [0, 2], [1, 0], [3, 4], [2, 4], [4, 3], [3, 2],
+                        [5, 6], [7, 5], [6, 7], [5, 7]], dtype=torch.uint8)
+    rt.pool_subset_check(sel, rows, P, 'ok')
+    bad = sel.clone()
+    bad[5, 1] = 0  # segment 1 pool is {2, 3, 4}
+    with pytest.raises(AssertionError, match='row 5 uses expert'):
+        rt.pool_subset_check(bad, rows, P)
+    none = sel.clone()
+    none[9] = NONE
+    with pytest.raises(AssertionError, match='row 9 uses no routed expert'):
+        rt.pool_subset_check(none, rows, P)
+    with pytest.raises(AssertionError, match='expected 4'):
+        rt.pool_subset_check(sel, rows, 4)
+
+
+CAPE_SEG, CAPE_POOL = 8, 4
+
+
+def make_cape_router(TopKRouter, layer_number):
+    """A real TopKRouter subclass named CapeRouter: logits from the CPU gating, pool from the real
+    ``get_cape_routing(layer_number)``, top-k of the sigmoid inside the pool (the stock routing on the
+    pool-masked logits; real moe_utils function)."""
+    from megatron.core.transformer.moe.cape import get_cape_routing
+    from megatron.core.transformer.moe.moe_utils import topk_routing_with_score_function
+
+    r = make_router(TopKRouter, 'CapeRouter')
+    r.layer_number = layer_number
+    r.config.moe_cape_pool_size = CAPE_POOL
+    r.expert_bias = None
+
+    def forward(self, input, padding_mask=None, input_ids=None, packed_seq_params=None):
+        logits = torch.nn.functional.linear(input.float(), self.weight.float()).reshape(-1, E)
+        routing = get_cape_routing(self.layer_number)
+        rows = rt.cape_pool_rows(routing.pool, routing.segment_size)
+        return topk_routing_with_score_function(logits.masked_fill(~rows, -1e4), K, score_function='sigmoid',
+                                                fused=False)
+
+    r.forward = types.MethodType(forward, r)
+    return r
+
+
+def _set_cape_pools(routers, n_rows, seed):
+    """Real cape_pools on random stage logits; set_cape_routing for every CAPE layer."""
+    cape = pytest.importorskip('megatron.core.transformer.moe.cape')
+    g = torch.Generator().manual_seed(seed)
+    stage_logits = torch.randn(n_rows, 1, len(routers), E, generator=g)
+    pool = cape.cape_pools(stage_logits, CAPE_SEG, CAPE_POOL, 2, 0.75)
+    cape.clear_cape_routing()
+    for j, r in enumerate(routers):
+        cape.set_cape_routing(r.layer_number, cape.CapeLayerRouting(stage_logits[:, :, j], pool[:, :, j], CAPE_SEG))
+    return pool
+
+
+def test_recorder_cape_router_pool_check(cpu_gating):
+    TopKRouter = cpu_gating
+    cape = pytest.importorskip('megatron.core.transformer.moe.cape')
+    torch.manual_seed(4)
+    routers = [make_cape_router(TopKRouter, n) for n in (2, 3)]
+    model = Toy([Layer(DenseMLP(), IdentityOp())] + [Layer(MoEMLP(r), FakeRMSNorm()) for r in routers])
+    rec = rt.RouteRecorder(model, les_k=4).attach()
+    assert rec.kinds == ['CapeRouter', 'CapeRouter'] and rec.needs_layout == [True, True]
+    assert rec.les_k == 0 and 'disabled' in rec.les_note
+    pool = _set_cape_pools(routers, S, 0)
+    rec.arm()
+    model(torch.randn(S, 1, H))
+    out = rec.finish(None)
+    assert out['layout_checked'] == 2 and (out['sel'] != NONE).all()
+    assert 'lcons_sum' not in out and 'selfcheck' not in out and 'pred' not in out
+    for j in range(2):
+        rows = rt.cape_pool_rows(pool[:, :, j], CAPE_SEG).numpy()
+        assert rows[np.arange(S)[:, None], out['sel'][j].astype(np.int64)].all()
+    # token choice varies inside a segment (no same-set rule): at least one segment has two sets
+    keys = np.sort(out['sel'], -1)
+    assert any(len({tuple(x) for x in keys[j, s0:s0 + CAPE_SEG]}) > 1 for j in range(2) for s0 in range(0, S, CAPE_SEG))
+    # a router that picks an expert outside its segment pool is caught
+    orig = routers[1].forward
+
+    def broken(self, input, *a, **kw):
+        probs, rmap = orig(input, *a, **kw)
+        rmap, probs = rmap.clone(), probs.clone()
+        row = 9
+        out_pool = ~rt.cape_pool_rows(pool[:, :, 1], CAPE_SEG)[row]
+        e_old = int(rmap[row].nonzero()[0])
+        e_new = int((out_pool & ~rmap[row]).nonzero()[0])
+        rmap[row, e_old], rmap[row, e_new] = False, True
+        probs[row, e_new], probs[row, e_old] = probs[row, e_old], 0.0
+        return probs, rmap
+
+    routers[1].forward = types.MethodType(broken, routers[1])
+    rec.arm()
+    with pytest.raises(AssertionError, match='outside its segment pool'):
+        model(torch.randn(S, 1, H))
+    rec.detach()
+    cape.clear_cape_routing()
+
+
+def make_oracle_router(TopKRouter, cls_name='OracleCentroidRouter'):
+    """A real TopKRouter subclass named like the Oracle routers whose forward calls ``self.gating`` (as
+    TopKRouter.forward does) on a different input than the MoE input (stands in for a_t), then the stock
+    sigmoid top-k without bias (Oracle B: no load balancing)."""
+    from megatron.core.transformer.moe.moe_utils import topk_routing_with_score_function
+
+    r = make_router(TopKRouter, cls_name)
+    r.expert_bias = None
+    r.a_t = None
+
+    def forward(self, input, padding_mask=None, input_ids=None, packed_seq_params=None):
+        a = torch.tanh(input) * 2.0 + 0.3  # not the MoE input: the logits cannot be recomputed from it
+        logits = self.gating(a).reshape(-1, E)
+        return topk_routing_with_score_function(logits, K, score_function='sigmoid', fused=False)
+
+    r.forward = types.MethodType(forward, r)
+    return r
+
+
+@pytest.mark.parametrize('cls_name', ['OracleCentroidRouter', 'OracleLearnedRouter'])
+def test_recorder_oracle_router(cpu_gating, cls_name):
+    TopKRouter = cpu_gating
+    torch.manual_seed(5)
+    routers = [make_oracle_router(TopKRouter, cls_name) for _ in range(3)]
+    model = Toy([Layer(DenseMLP(), IdentityOp())] + [Layer(MoEMLP(r), FakeRMSNorm()) for r in routers])
+    rec = rt.RouteRecorder(model, les_k=4).attach()
+    assert rec.needs_layout == [False] * 3 and rec.per_token == [True] * 3 and rec.token_router == [False] * 3
+    assert rec.les_k == 0 and 'disabled' in rec.les_note
+    assert all('gating' in vars(r) for r in routers)
+    h = torch.randn(S, 1, H)
+    rec.arm()
+    model(h)
+    out = rec.finish(None)
+    assert out['layout_checked'] == 0 and (out['sel'] != NONE).all()
+    _, acts = _inputs_per_layer(model, h)
+    for i, r in enumerate(routers):
+        a = torch.tanh(acts[i + 1]) * 2.0 + 0.3
+        lg = torch.nn.functional.linear(a.float(), r.weight).reshape(-1, E)
+        ref = rt.topk_select(lg, 'sigmoid', None, K)
+        assert (np.sort(out['sel'][i], 1) == np.sort(ref.numpy(), 1)).all()
+        assert (out['top1_b'][i] == ref[:, 0].numpy()).all()
+        s, pairs, sw, top1 = rt.consistency_stats(rt.normalized_scores(lg, 'sigmoid'))
+        assert out['lcons_sum'][i] == pytest.approx(s, rel=1e-6) and out['switch_g'][i] == sw
+        assert (out['top1_g'][i] == top1.numpy()).all()
+    assert min(out['selfcheck']) == 1.0 and out['normcheck'] == [None] * 3 and 'pred' not in out
+    # unarmed forwards capture nothing; detach restores the class gating
+    model(h)
+    assert rec.buf is None
+    rec.detach()
+    assert not any('gating' in vars(r) for r in routers) and not any(r._forward_hooks for r in routers)

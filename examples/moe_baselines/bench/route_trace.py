@@ -1,7 +1,7 @@
 """Routing-trace recorder for the offline swap / DRAM-residency measurement (research/eval/MEASUREMENT.md).
 
 Used by bench_eval.py ``--bench-modes routetrace``: forward hooks on every ``TopKRouter`` subclass
-(TopKRouter, ChunkTopKRouter, SteppedRouter) record, for one window forward (micro-batch 1), the routed
+(TopKRouter, ChunkTopKRouter, SteppedRouter, CapeRouter, OracleCentroidRouter / OracleLearnedRouter) record, for one window forward (micro-batch 1), the routed
 experts each row actually uses:
 
 * ``sel = routing_map & (probs != 0)`` (bool map) or the compact indices with ``probs != 0``: chunk routing's
@@ -11,8 +11,15 @@ experts each row actually uses:
   dropped, exactly like scorer.py maps the NLL);
 * chunk models: rows routed from the same anchor (fixed grid, marker route-prev anchors, Stepped segments)
   must use the same expert set, anchor -1 rows none (asserted per forward).
+* CAPE (``CapeRouter``): every row uses k experts and they are a subset of its segment's pool (the stage
+  router's ``get_cape_routing(layer).pool``), and every pool has ``moe_cape_pool_size`` experts (asserted per
+  forward, counted as the layout check). Token choice varies inside a segment, so there is no same-set rule.
+* Oracle-MoE (``OracleCentroidRouter`` / ``OracleLearnedRouter``): per-token routers on the attention output
+  a_t, no constancy rule (like a token router). Their logits are captured from their own ``gating`` call
+  (an instance wrapper while attached), so the self-check and the calibration statistics below use the
+  router's real logits; the LES predictor (MoE-input weights) does not apply to them.
 
-Extra per-layer statistics (token routers only, real rows, adjacent pairs inside the window):
+Extra per-layer statistics (token and Oracle routers, real rows, adjacent pairs inside the window):
 * StickyMoE calibration: sum_t ||g_t - g_{t-1}||^2 with g = normalised sigmoid (``compute_normalized_router_
   scores``, the same g the sticky loss uses), and top-1 switches of argmax g (Eq. 18);
 * ``top1_g`` argmax g, ``top1_b`` argmax of the biased selection score, per token;
@@ -43,6 +50,8 @@ import torch
 
 NONE = 255
 _ROUTER_RE = re.compile(r'(?:^|\.)decoder\.layers\.(\d+)\.mlp\.router$')
+# Per-token routers whose logits do not come from TopKRouter.gating on the MoE input (captured instead).
+ORACLE_KINDS = ('OracleCentroidRouter', 'OracleLearnedRouter')
 
 
 # ------------------------------------------------------------------------------------------------
@@ -140,6 +149,38 @@ def same_set_check(sel: torch.Tensor, anchor: torch.Tensor, what: str = '') -> N
         raise AssertionError(f'{what}: row {bad} differs from the other rows of its anchor {int(anchor[bad])}')
 
 
+def cape_pool_rows(pool: torch.Tensor, segment_size: int) -> torch.Tensor:
+    """CAPE pool of one sample ``[Ns, E]`` (or ``[Ns, 1, E]``) -> bool ``[Ns * segment_size, E]`` per token row
+    (the same expansion as ``CapeRouter.gating`` at micro-batch 1)."""
+    if pool.dim() == 3:
+        if pool.shape[1] != 1:
+            raise RuntimeError(f'CAPE pool {tuple(pool.shape)}: micro-batch 1 only')
+        pool = pool[:, 0]
+    ns, E = pool.shape
+    return pool.bool().unsqueeze(1).expand(ns, segment_size, E).reshape(ns * segment_size, E)
+
+
+def pool_subset_check(sel: torch.Tensor, pool_rows: torch.Tensor, pool_size: Optional[int] = None,
+                      what: str = '') -> None:
+    """CAPE layout rule: every row uses its k experts (no 'none' row) and they lie inside the row's pool;
+    with ``pool_size`` every row's pool has exactly that many experts. sel uint8 ``[N, k]``, pool_rows bool
+    ``[N, E]``."""
+    if sel.shape[0] != pool_rows.shape[0]:
+        raise AssertionError(f'{what}: {sel.shape[0]} rows vs pool rows {pool_rows.shape[0]}')
+    none = (sel == NONE).any(1)
+    if bool(none.any()):
+        raise AssertionError(f'{what}: row {int(none.nonzero()[0, 0])} uses no routed expert (CAPE routes every token)')
+    if pool_size is not None:
+        n = pool_rows.sum(1)
+        if bool((n != pool_size).any()):
+            r = int((n != pool_size).nonzero()[0, 0])
+            raise AssertionError(f'{what}: row {r} pool has {int(n[r])} experts, expected {pool_size}')
+    inside = pool_rows.gather(1, sel.long())
+    if not bool(inside.all()):
+        r = int((~inside.all(1)).nonzero()[0, 0])
+        raise AssertionError(f'{what}: row {r} uses expert(s) outside its segment pool')
+
+
 def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float, zero_centered: bool = False) -> torch.Tensor:
     """TE RMSNorm in fp32, output in the input dtype."""
     xf = x.float()
@@ -221,7 +262,7 @@ class RouteRecorder:
 
         self.les_k, self.stats, self.check = les_k, stats, check
         self.les_note = None
-        self.kinds, self.token_router = [], []
+        self.kinds, self.token_router, self.oracle_router, self.needs_layout = [], [], [], []
         self.routers: List = []
         numbers: List[int] = []
         layers = {}
@@ -241,6 +282,7 @@ class RouteRecorder:
         self.L = len(self.routers)
         self.layers = layers
         self.handles = []
+        self.wrapped = []
         self.armed = False
         if self.L == 0:  # dense model: nothing to hook (the caller still scores the NLL)
             self.k = self.E = self.les_k = 0
@@ -251,6 +293,11 @@ class RouteRecorder:
         assert self.E <= NONE, self.E
         self.kinds = [type(r).__name__ for r in self.routers]
         self.token_router = [type(r) is TopKRouter for r in self.routers]
+        self.oracle_router = [k in ORACLE_KINDS for k in self.kinds]
+        # per-token routers (with real logits for the self-check / statistics)
+        self.per_token = [t or o for t, o in zip(self.token_router, self.oracle_router)]
+        # routers whose forward must pass a layout rule (chunk / Stepped constancy, CAPE pool subset)
+        self.needs_layout = [not p for p in self.per_token]
         if les_k and not all(self.token_router):
             # the LES predictor is defined for per-token routers only (token_qb, sticky, remoe)
             self.les_k = 0
@@ -269,6 +316,8 @@ class RouteRecorder:
                 raise ValueError(f'LES: MoE layers must be adjacent, got {self.layer_numbers}')
         for i, r in enumerate(self.routers):
             self.handles.append(r.register_forward_hook(self._make_hook(i), with_kwargs=True))
+            if self.oracle_router[i]:
+                self._wrap_gating(i, r)
             if self.token_router[i] and self.check:
                 layer = self.layers[self.layer_numbers[i]]
                 norm = layer.pre_mlp_layernorm
@@ -281,14 +330,32 @@ class RouteRecorder:
                 self.handles.append(prev.mlp.linear_fc1.register_forward_hook(self._fc1_hook))
         return self
 
+    def _wrap_gating(self, i, r):
+        """Capture the Oracle router's own logits (``gating`` output, rows ``s * B + b``) while armed."""
+        if 'gating' in vars(r):
+            raise RuntimeError(f'router {i}: gating already wrapped on the instance')
+        orig = r.gating
+
+        def gating(*a, _orig=orig, **kw):
+            out = _orig(*a, **kw)
+            if getattr(self, 'armed', False):
+                self.buf['logits'][i] = out.detach().reshape(-1, self.E)
+            return out
+
+        r.gating = gating
+        self.wrapped.append(r)
+
     def detach(self):
         for h in self.handles:
             h.remove()
         self.handles = []
+        for r in getattr(self, 'wrapped', []):
+            vars(r).pop('gating', None)
+        self.wrapped = []
 
     def arm(self):
         self.armed = True
-        self.buf: Dict = dict(sel={}, pred={}, top1_g={}, top1_b={}, lcons={}, selfcheck={}, normcheck={},
+        self.buf: Dict = dict(sel={}, pred={}, top1_g={}, top1_b={}, lcons={}, selfcheck={}, normcheck={}, logits={},
                               prenorm={}, n_rows=None, layout_checked=0, densecheck=None)
 
     def disarm(self):
@@ -353,11 +420,21 @@ class RouteRecorder:
                     if anchor is not None:
                         same_set_check(sel, anchor, f'router {i} ({type(module).__name__})')
                         self.buf['layout_checked'] += 1
-                    elif not self.token_router[i]:
+                    elif type(module).__name__ == 'CapeRouter':
+                        self._cape_check(module, sel, S, f'router {i} (CapeRouter)')
+                        self.buf['layout_checked'] += 1
+                    elif self.needs_layout[i]:
                         raise RuntimeError(f'router {i}: no chunk-constancy rule for {type(module).__name__} '
                                            '(add it to RouteRecorder._anchors)')
-                if self.token_router[i]:
-                    lg = self._router_logits(module, x)
+                if self.per_token[i]:
+                    if self.token_router[i]:
+                        lg = self._router_logits(module, x)
+                    else:
+                        lg = self.buf['logits'].pop(i, None)
+                        if lg is None:
+                            raise RuntimeError(f'router {i} ({type(module).__name__}): gating output not captured')
+                        if lg.shape[0] != S * B:
+                            raise RuntimeError(f'router {i}: captured logits {tuple(lg.shape)} for {S}x{B} rows')
                     bias_space = getattr(module, 'qb_bias_space', 'score')
                     sc = selection_scores(lg, module.score_function, module.expert_bias, bias_space)
                     top = sc.topk(self.k, dim=-1).indices
@@ -380,6 +457,17 @@ class RouteRecorder:
                     if self.les_k and i + 1 < self.L:
                         self.buf['pred'][i + 1] = self._predict(self.routers[i + 1], x)
         return hook
+
+    def _cape_check(self, module, sel, S, what):
+        from megatron.core.transformer.moe.cape import get_cape_routing
+
+        routing = get_cape_routing(module.layer_number)
+        if routing is None:
+            raise RuntimeError(f'{what}: no CAPE routing for layer {module.layer_number} in this forward')
+        rows = cape_pool_rows(routing.pool, int(routing.segment_size))
+        if rows.shape[0] != S:
+            raise RuntimeError(f'{what}: pool covers {rows.shape[0]} rows, input has {S}')
+        pool_subset_check(sel, rows.to(sel.device), getattr(self.config, 'moe_cape_pool_size', None), what)
 
     def _anchors(self, module, S, device):
         name = type(module).__name__
@@ -419,7 +507,7 @@ class RouteRecorder:
                 raise RuntimeError(f'no LES prediction for MoE layers {missing} (dense pre-hook not hit?)')
             out['pred'] = torch.stack([pick(b['pred'][i]) for i in range(self.L)]).cpu().numpy()
             out['densecheck'] = b['densecheck']  # None = the fused-norm check did not run (bench_eval fails)
-        if all(self.token_router):
+        if all(self.per_token):
             out['top1_b'] = torch.stack([pick(b['top1_b'][i]) for i in range(self.L)]).cpu().numpy()
             out['selfcheck'] = [b['selfcheck'][i] for i in range(self.L)]
             out['normcheck'] = [b['normcheck'].get(i) for i in range(self.L)]
