@@ -19,6 +19,7 @@ in ``--bench-modes`` (comma list):
 Results go to --bench-out (rank 0 writes).
 """
 import json
+import math
 import os
 import sys
 import time
@@ -173,6 +174,11 @@ def selftest(args, scorer, lm):
     entries = pe.load_manifest(args.paloma_manifest, 'ptb')
     stream = entries[0]['stream']
     S = args.seq_length
+    if scorer.lory:
+        res.update(_selftest_lory_c(args, scorer, pe, stream, S, entries[0]['eod']))
+        print_rank_0(f'[bench selftest] {json.dumps(res)}')
+        write_json(os.path.join(args.bench_out, 'selftest.json'), res)
+        return res
     batch = pe.make_batch(stream, [(0, 0)], S, entries[0]['eod'])
     nll, am = scorer.forward(batch['tokens'], batch['labels'], torch.ones_like(batch['loss_mask']))
     nll, am = nll[0].double().cpu(), am[0].cpu()
@@ -194,6 +200,70 @@ def selftest(args, scorer, lm):
     print_rank_0(f'[bench selftest] {json.dumps(res)}')
     write_json(os.path.join(args.bench_out, 'selftest.json'), res)
     return res
+
+
+def _selftest_lory_c(args, scorer, pe, stream, S, eod):
+    """(c) for Lory (prompt routing, scorer.py). The row-anchor of the other models does not apply
+    (a training-layout row uses segment routing, a scored request prompt routing), so:
+    (c1) training-layout anchor with prompt routing switched off: loglikelihood(ctx=ids[1:1025],
+         cont=ids[1025:2049]) under segment routing (length 2048 = 8 segments, no padding) == the full
+         8192 row's NLL at targets 1025..2048 -- checks the scorer's BOS/target/mask plumbing for Lory;
+    (c2) no leak: with prompt routing, the NLL at the prompt positions of BOS+ids[1:1025] is the same
+         whether the row ends there (padded) or continues with either of two different continuations
+         in one batch -- the merge depends on the prompt only, not on continuation or padding;
+    (c3) generation = route once: the greedy continuation computed step by step (generate) equals the
+         argmax of one forward over prompt+continuation with the prompt routing fixed.
+    Also reports prompt- vs segment-routed scores of the same request (informational)."""
+    import numpy as np
+
+    out = {}
+    batch = pe.make_batch(stream, [(0, 0)], S, eod)
+    nll, _ = scorer.forward(batch['tokens'], batch['labels'], torch.ones_like(batch['loss_mask']))
+    nll = nll[0].double().cpu()
+    ids = [int(x) for x in np.asarray(stream[: S + 1])]
+    assert ids[0] == 128000
+    row_sum = -float(nll[1024:2048].sum())
+    # segment routing needs multiples of the segment size, also for the other ranks' dummy rows
+    old_mult, scorer.multiple = scorer.multiple, math.lcm(scorer.multiple, args.moe_lory_segment_size)
+    scorer.lory_prompt = False
+    try:
+        ll_seg = scorer.loglikelihood([(ids[1:1025], ids[1025:2049])])[0]
+    finally:
+        scorer.lory_prompt, scorer.multiple = True, old_mult
+    ll_prompt = scorer.loglikelihood([(ids[1:1025], ids[1025:2049])])[0]
+    out.update(anchor_row_sum=row_sum, anchor_ll_segment=ll_seg[0], anchor_abs_diff=abs(row_sum - ll_seg[0]),
+               anchor_ll_prompt_routing=ll_prompt[0], prompt_minus_segment=ll_prompt[0] - ll_seg[0])
+    out['pass_c1_anchor_segment'] = out['anchor_abs_diff'] < 0.05
+
+    P = 1025  # BOS + ids[1:1025]
+    rows = [ids[:P], ids[:P] + ids[1025:2049], ids[:P] + ids[3000:4024]]
+    L = 2048
+    tok = torch.full((3, L), 128001, dtype=torch.long)
+    lab = torch.full((3, L), 128001, dtype=torch.long)
+    for r, row in enumerate(rows):
+        n = min(len(row), L)
+        tok[r, :n] = torch.tensor(row[:n])
+        lab[r, : n - 1] = torch.tensor(row[1:n])
+    nll3, _ = scorer.forward(tok, lab, torch.ones((3, L)), prompt_lens=[P, P, P])
+    p3 = nll3[:, : P - 1].double().cpu()  # targets inside the prompt
+    alone, _ = scorer.forward(tok[:1, :1152].clone(), lab[:1, :1152].clone(), torch.ones((1, 1152)), prompt_lens=[P])
+    pa = alone[0, : P - 1].double().cpu()
+    d = max(float((p3[1] - p3[0]).abs().max()), float((p3[2] - p3[0]).abs().max()),
+            float((pa - p3[0]).abs().max()))
+    out.update(noleak_max_abs_diff=d, noleak_prompt_nll_mean=float(p3[0].mean()))
+    out['pass_c2_no_leak'] = d < 1e-2
+
+    ctx = ids[1:200]
+    _, gen = scorer.generate([(ctx, ['\x00never'], 8)], lambda t: '', return_ids=True)[0]
+    seq = [128000] + ctx + gen
+    t = torch.full((1, 256), 128001, dtype=torch.long)
+    t[0, : len(seq)] = torch.tensor(seq)
+    _, am = scorer.forward(t, t.clone(), torch.zeros((1, 256)), prompt_lens=[len(ctx) + 1])
+    once = am[0, len(ctx): len(seq) - 1].cpu().tolist()
+    out.update(gen_stepwise=gen, gen_route_once=once)
+    out['pass_c3_generate_route_once'] = once == gen
+    out['pass_c_anchor'] = out['pass_c1_anchor_segment'] and out['pass_c2_no_leak'] and out['pass_c3_generate_route_once']
+    return out
 
 
 def _git_commit():

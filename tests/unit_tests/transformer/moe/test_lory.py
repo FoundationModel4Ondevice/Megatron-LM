@@ -14,6 +14,9 @@ import torch.nn.functional as F
 from megatron.core.transformer.moe.lory import (
     LoryMLP,
     lory_merged_swiglu,
+    lory_prompt_routing,
+    lory_prompt_routing_active,
+    lory_prompt_routing_weights,
     lory_merged_swiglu_reference,
     lory_segment_routing,
     segments_unview,
@@ -192,6 +195,87 @@ def test_segments_view_roundtrip():
     assert xs.shape == (2 * 3, T, H)
     assert torch.equal(xs[1 * 3 + 2], x[2 * T : 3 * T, 1])  # sample 1, segment 2
     assert torch.equal(segments_unview(xs, 3 * T, 2), x)
+
+
+# ---------------------------------------------------------------------------------------------
+# Inference prompt routing (App. G.2)
+# ---------------------------------------------------------------------------------------------
+def test_prompt_routing_matches_manual():
+    """Inside lory_prompt_routing: per sample, merge with softmax(R(mean of the first P_b rows)) and
+    apply that one merged SwiGLU to every position (any S, not a multiple of T)."""
+    m = _lory()
+    S, B = 2 * T + 3, 3
+    lens = [1, T + 2, S]
+    torch.manual_seed(7)
+    x = torch.randn(S, B, H, dtype=torch.float64)
+    with lory_prompt_routing(lens):
+        assert lory_prompt_routing_active()
+        y = m.routed(x)
+    assert not lory_prompt_routing_active()
+    w1 = m.experts.linear_fc1.weight.detach().view(E, 2 * FFN, H)
+    w2 = m.experts.linear_fc2.weight.detach().view(E, H, FFN)
+    R = m.router.weight.detach()
+    for b, P in enumerate(lens):
+        e = torch.softmax(R @ x[:P, b].mean(0), -1)
+        W1 = torch.einsum('e,eoi->oi', e, w1)
+        W2 = torch.einsum('e,eoi->oi', e, w2)
+        g, u = (x[:, b] @ W1.t()).chunk(2, -1)
+        torch.testing.assert_close(y[:, b], (F.silu(g) * u) @ W2.t())
+
+
+def test_prompt_routing_ignores_continuation_and_padding():
+    """Positions >= P never change the routing: perturbing them, or appending padding rows, leaves
+    every output at positions < P unchanged (and the first P outputs equal the prompt-only row);
+    a change inside the prompt does change all outputs. Full layer incl. the shared expert."""
+    cfg = _cfg()
+    m = _lory(cfg)
+    S, B, P = 3 * T, 2, T + 3
+    torch.manual_seed(8)
+    x = torch.randn(S, B, H, dtype=torch.float64)
+    with lory_prompt_routing([P, P]):
+        y = m(x)[0]
+        x2 = x.clone()
+        x2[P:] += torch.randn_like(x2[P:]) * 5
+        y2 = m(x2)[0]
+        assert torch.equal(y2[:P], y[:P])
+        xp = torch.cat([x, torch.randn(T + 5, B, H, dtype=torch.float64)])  # extra padding rows
+        torch.testing.assert_close(m(xp)[0][:S], y, rtol=0, atol=1e-12)
+    with lory_prompt_routing([P]):
+        torch.testing.assert_close(m(x[:P, :1])[0], y[:P, :1], rtol=0, atol=1e-12)
+    with lory_prompt_routing([P, P]):
+        x3 = x.clone()
+        x3[P - 1] += 5.0
+        y3 = m(x3)[0]
+        assert not torch.allclose(y3[0], y[0]) and not torch.allclose(y3[-1], y[-1])
+
+
+def test_prompt_routing_restores_state_and_validates():
+    m = _lory()
+    x = torch.randn(2 * T, 2, H, dtype=torch.float64)
+    ref = m(x)[0]
+    with pytest.raises(RuntimeError):
+        with lory_prompt_routing([3, 3]):
+            raise RuntimeError("boom")
+    assert not lory_prompt_routing_active()
+    assert torch.equal(m(x)[0], ref)  # back to segment routing
+    R = m.router.weight.detach()
+    with pytest.raises(ValueError, match="prompt lengths"):
+        lory_prompt_routing_weights(x, R, torch.tensor([3]))
+    with pytest.raises(ValueError, match="outside"):
+        lory_prompt_routing_weights(x, R, torch.tensor([0, 3]))
+    with pytest.raises(ValueError, match="outside"):
+        lory_prompt_routing_weights(x, R, torch.tensor([2 * T + 1, 3]))
+    assert lory_prompt_routing_weights(x.float(), R.float(), torch.tensor([1, 2])).dtype == torch.float32
+
+
+def test_prompt_routing_full_prompt_equals_whole_mean_bf16():
+    """bf16 activations: routing math stays fp32."""
+    m = _lory(dtype=torch.bfloat16)
+    x = torch.randn(T, 1, H, dtype=torch.bfloat16)
+    e = lory_prompt_routing_weights(x, m.router.weight, torch.tensor([T]))
+    assert e.dtype == torch.float32
+    ref = torch.softmax(m.router.weight.float() @ x[:, 0].float().mean(0), -1)
+    torch.testing.assert_close(e[0], ref)
 
 
 # ---------------------------------------------------------------------------------------------

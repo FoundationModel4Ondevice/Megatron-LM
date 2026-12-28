@@ -17,9 +17,16 @@ Conventions
   NOTE (2026-12-22): only EP 1 is validated for lm-eval scoring. At EP 4 (token_qb) short-request
   scores drifted (selftest (a) |diff| 0.03; ARC-C per-choice up to 0.5 nats vs EP 1), cause not found.
   Paloma-style 8192 rows agree at EP 4.
+* Lory (``LoryMLP`` layers): its first segment routes on its own mean, so right padding would enter
+  the routing. loglikelihood / generate therefore use the paper's inference routing (Lory App. G.2,
+  ``lory.lory_prompt_routing``): each row's merge is decided once from the mean over its prompt
+  (BOS + context; padding and continuation excluded) and used for every position. ``forward``
+  without ``prompt_lens`` (Paloma-style rows) keeps the training (segment) routing. Every other model
+  ignores ``prompt_lens``.
 """
 from __future__ import annotations
 
+import contextlib
 import math
 import time
 from functools import partial
@@ -29,6 +36,14 @@ import torch
 import torch.distributed as dist
 
 BOS, EOD = 128000, 128001
+
+
+def _has_lory(model) -> bool:
+    try:
+        from megatron.core.transformer.moe.lory import LoryMLP
+    except ImportError:
+        return False
+    return any(isinstance(m, LoryMLP) for chunk in model for m in chunk.modules())
 
 
 def _pad_len(n: int, multiple: int) -> int:
@@ -53,6 +68,8 @@ class Scorer:
         # differently (dense: 0.03 nats over 6 tokens, and not the same value in two processes; cause
         # not identified), while lengths 128/256/2048/8192 agree bitwise across runs.
         self.multiple = 128 if not interval else math.lcm(128, interval)
+        self.lory = _has_lory(model)
+        self.lory_prompt = self.lory  # selftest switches it off for the training-layout anchor
         self.step = partial(forward_step, loss_func=self._loss)
         self._nll: Optional[torch.Tensor] = None
         self._argmax: Optional[torch.Tensor] = None
@@ -73,16 +90,25 @@ class Scorer:
         z = output_tensor.sum() * 0.0
         return z, loss_mask.sum().to(torch.int).detach(), {"n": loss_mask.sum().detach()}
 
-    def forward(self, tokens: torch.Tensor, labels: torch.Tensor, loss_mask: torch.Tensor):
+    def _route_ctx(self, prompt_lens):
+        """Lory prompt routing for this forward (no-op for every other model / without lengths)."""
+        if not (self.lory and self.lory_prompt and prompt_lens is not None):
+            return contextlib.nullcontext()
+        from megatron.core.transformer.moe.lory import lory_prompt_routing
+
+        return lory_prompt_routing(list(prompt_lens))
+
+    def forward(self, tokens: torch.Tensor, labels: torch.Tensor, loss_mask: torch.Tensor,
+                prompt_lens: Optional[Sequence[int]] = None):
         """tokens/labels/loss_mask: CPU [B, L]. Returns per-token NLL and argmax, [B, L] (real-token
-        order), on GPU."""
+        order), on GPU. ``prompt_lens`` [B]: leading prompt positions per row (used by Lory only)."""
         b, l = tokens.shape
         batch = {
             "tokens": tokens, "labels": labels, "loss_mask": loss_mask.float(),
             "position_ids": torch.arange(l, dtype=torch.long).unsqueeze(0).expand(b, l).contiguous(),
         }
         self._nll = self._argmax = None
-        with torch.no_grad():
+        with torch.no_grad(), self._route_ctx(prompt_lens):
             self.fb(
                 forward_step_func=self.step, data_iterator=iter([batch]), model=self.model,
                 num_microbatches=1, seq_length=l, micro_batch_size=b, forward_only=True,
@@ -104,7 +130,7 @@ class Scorer:
     def _dummy(self):
         t = torch.full((1, self.multiple), EOD, dtype=torch.long)
         t[0, 0] = BOS
-        self.forward(t, t.clone(), torch.zeros_like(t, dtype=torch.float))
+        self.forward(t, t.clone(), torch.zeros_like(t, dtype=torch.float), prompt_lens=[1])
         self.dummy_forwards += 1
 
     def lockstep(self, work: Iterator[Callable[[], None]]):
@@ -161,13 +187,15 @@ class Scorer:
             tok = torch.full((len(idx), L), EOD, dtype=torch.long)
             lab = torch.full((len(idx), L), EOD, dtype=torch.long)
             msk = torch.zeros((len(idx), L))
+            plen = []
             for r, i in enumerate(idx):
                 full, nc = seqs[i]
                 n = len(full) - 1
                 tok[r, :n] = torch.tensor(full[:-1])
                 lab[r, :n] = torch.tensor(full[1:])
                 msk[r, n - nc : n] = 1
-            nll, am = self.forward(tok, lab, msk)
+                plen.append(max(1, n - nc + 1))  # BOS + context (input positions before the first target)
+            nll, am = self.forward(tok, lab, msk, prompt_lens=plen)
             m = msk.cuda().bool()
             labc = lab.cuda()
             ll = (-(nll * m).sum(1)).double().cpu().tolist()
@@ -198,6 +226,7 @@ class Scorer:
         def work():
             for g in groups:
                 rows = {i: [BOS] + list(items[i][0]) for i in g}
+                plen0 = {i: len(rows[i]) for i in g}  # prompt fixed for the whole generation (Lory)
                 gen = {i: [] for i in g}
                 active = list(g)
                 while active:
@@ -207,7 +236,8 @@ class Scorer:
                         tok = torch.full((len(active), L), EOD, dtype=torch.long)
                         for r, i in enumerate(active):
                             tok[r, : lens[r]] = torch.tensor(rows[i])
-                        _, am = self.forward(tok, tok.clone(), torch.zeros((len(active), L)))
+                        _, am = self.forward(tok, tok.clone(), torch.zeros((len(active), L)),
+                                             prompt_lens=[min(plen0[i], lens[r]) for r, i in enumerate(active)])
                         nxt = am[torch.arange(len(active), device=am.device),
                                  torch.tensor(lens, device=am.device) - 1].cpu().tolist()
                         for r, i in enumerate(active):

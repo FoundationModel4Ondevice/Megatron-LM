@@ -45,6 +45,7 @@ Parameter layout (2D so that MuonH -- which only takes 2D matrices -- sees them)
   stored in ``params_dtype``, fp32 compute, ``use_muon = False`` under ``moe_router_skip_muon``).
 """
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Optional
 
@@ -87,6 +88,61 @@ def lory_segment_routing(
     # Segment k uses segment k-1 (shift by one); segment 0 uses its own, without gradient.
     shifted = torch.cat([probs[:1].detach(), probs[:-1]], dim=0)  # [N, B, E]
     return shifted.transpose(0, 1)  # [B, N, E]
+
+
+# ---------------------------------------------------------------------------------------------
+# Inference: prompt routing (Appendix G.2, the paper's default for downstream tasks)
+# ---------------------------------------------------------------------------------------------
+# "During inference of downstream tasks, by default, we take the task input prompt as the input of
+# the routers in each layer and make the routing decision once ... the rest generation can be run in
+# a (merged) dense model." Per sample b: e_b = Softmax(R(mean of h over positions [0, P_b))), and the
+# FFN merged with e_b processes EVERY position of the row (prompt, continuation and padding alike).
+# Positions >= P_b never enter the mean, so neither the continuation nor right padding can change the
+# routing. Only active inside ``lory_prompt_routing(...)`` (set by the offline bench scorer); training
+# and every other caller keep the causal segment routing above.
+_PROMPT_LENGTHS: Optional[torch.Tensor] = None
+
+
+@contextmanager
+def lory_prompt_routing(prompt_lengths):
+    """Within the block every :class:`LoryMLP` uses prompt routing with per-row prompt lengths
+    ``prompt_lengths`` (``[B]`` ints, the number of leading positions of each row that form the
+    prompt). Restores the previous state on exit (also on an exception)."""
+    global _PROMPT_LENGTHS
+    prev = _PROMPT_LENGTHS
+    _PROMPT_LENGTHS = torch.as_tensor(prompt_lengths, dtype=torch.long).reshape(-1)
+    try:
+        yield
+    finally:
+        _PROMPT_LENGTHS = prev
+
+
+def lory_prompt_routing_active() -> bool:
+    """True inside :func:`lory_prompt_routing`."""
+    return _PROMPT_LENGTHS is not None
+
+
+def lory_prompt_routing_weights(
+    hidden_states: torch.Tensor, router_weight: torch.Tensor, prompt_lengths: torch.Tensor
+) -> torch.Tensor:
+    """``[B, E]`` merge weights from the mean of the first ``prompt_lengths[b]`` rows of sample b.
+
+    Args:
+        hidden_states: ``[S, B, H]`` MoE FFN input (any ``S``).
+        router_weight: ``[E, H]``.
+        prompt_lengths: ``[B]``; each in ``[1, S]``.
+    """
+    S, B, H = hidden_states.shape
+    lens = prompt_lengths.to(device=hidden_states.device, dtype=torch.long)
+    if lens.shape != (B,):
+        raise ValueError(f"Lory prompt routing: {tuple(lens.shape)} prompt lengths for batch {B}")
+    if bool((lens < 1).any()) or bool((lens > S).any()):
+        raise ValueError(f"Lory prompt routing: prompt lengths {lens.tolist()} outside [1, {S}]")
+    acc = torch.float64 if hidden_states.dtype == torch.float64 else torch.float32
+    mask = (torch.arange(S, device=hidden_states.device)[:, None] < lens[None, :]).to(acc)  # [S, B]
+    total = torch.einsum('sb,sbh->bh', mask, hidden_states.to(acc))
+    mean = total / lens.to(acc)[:, None]
+    return torch.softmax(F.linear(mean, router_weight.to(acc)), dim=-1)  # [B, E]
 
 
 def segments_view(hidden_states: torch.Tensor, segment_size: int) -> torch.Tensor:
@@ -404,6 +460,17 @@ class LoryMLP(MegatronModule):
     def routed(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """The merged-expert branch only: ``[S, B, H] -> [S, B, H]``."""
         S, B, _ = hidden_states.shape
+        if _PROMPT_LENGTHS is not None:  # inference prompt routing: one merge per row
+            probs = lory_prompt_routing_weights(hidden_states, self.router.weight, _PROMPT_LENGTHS)
+            ys = lory_merged_swiglu(
+                hidden_states.transpose(0, 1).contiguous(),  # [B, S, H]: the row is one "segment"
+                probs,
+                self.experts.linear_fc1.weight,
+                self.experts.linear_fc2.weight,
+                self.num_experts,
+                self.merge_chunk,
+            )
+            return ys.transpose(0, 1).contiguous()
         probs = self.routing_weights(hidden_states)  # [B, N, E]
         xs = segments_view(hidden_states, self.segment_size)  # [B*N, T, H]
         ys = lory_merged_swiglu(
