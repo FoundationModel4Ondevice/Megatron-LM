@@ -139,10 +139,17 @@ def lory_prompt_routing_weights(
     if bool((lens < 1).any()) or bool((lens > S).any()):
         raise ValueError(f"Lory prompt routing: prompt lengths {lens.tolist()} outside [1, {S}]")
     acc = torch.float64 if hidden_states.dtype == torch.float64 else torch.float32
-    mask = (torch.arange(S, device=hidden_states.device)[:, None] < lens[None, :]).to(acc)  # [S, B]
-    total = torch.einsum('sb,sbh->bh', mask, hidden_states.to(acc))
-    mean = total / lens.to(acc)[:, None]
-    return torch.softmax(F.linear(mean, router_weight.to(acc)), dim=-1)  # [B, E]
+    # Row by row, over exactly the prompt rows (contiguous copy): the reduction length and layout
+    # depend only on the row's own prompt, not on the padded length S or the other rows of the batch,
+    # so a request gets bitwise the same merge however it is padded or batched (a masked reduction
+    # over S changed its fp32 summation order with S, and the bf16 cast of the merge weights
+    # amplified that into ~0.03-nat score differences).
+    w = router_weight.to(acc)
+    out = []
+    for b, n in enumerate(prompt_lengths.tolist()):
+        mean = hidden_states[:n, b].contiguous().to(acc).sum(dim=0, keepdim=True) / n  # [1, H]
+        out.append(torch.softmax(F.linear(mean, w), dim=-1))
+    return torch.cat(out, dim=0)  # [B, E]
 
 
 def segments_view(hidden_states: torch.Tensor, segment_size: int) -> torch.Tensor:
@@ -462,15 +469,20 @@ class LoryMLP(MegatronModule):
         S, B, _ = hidden_states.shape
         if _PROMPT_LENGTHS is not None:  # inference prompt routing: one merge per row
             probs = lory_prompt_routing_weights(hidden_states, self.router.weight, _PROMPT_LENGTHS)
-            ys = lory_merged_swiglu(
-                hidden_states.transpose(0, 1).contiguous(),  # [B, S, H]: the row is one "segment"
-                probs,
-                self.experts.linear_fc1.weight,
-                self.experts.linear_fc2.weight,
-                self.num_experts,
-                self.merge_chunk,
-            )
-            return ys.transpose(0, 1).contiguous()
+            # One row at a time (the whole row is one "segment"), so the merge GEMM and the FFN
+            # GEMMs of a row do not depend on how many other rows share the batch.
+            ys = [
+                lory_merged_swiglu(
+                    hidden_states[:, b].unsqueeze(0).contiguous(),  # [1, S, H]
+                    probs[b : b + 1],
+                    self.experts.linear_fc1.weight,
+                    self.experts.linear_fc2.weight,
+                    self.num_experts,
+                    self.merge_chunk,
+                )[0]
+                for b in range(B)
+            ]
+            return torch.stack(ys, dim=1)  # [S, B, H]
         probs = self.routing_weights(hidden_states)  # [B, N, E]
         xs = segments_view(hidden_states, self.segment_size)  # [B*N, T, H]
         ys = lory_merged_swiglu(

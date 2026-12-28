@@ -248,9 +248,11 @@ def _selftest_lory_c(args, scorer, pe, stream, S, eod):
     p3 = nll3[:, : P - 1].double().cpu()  # targets inside the prompt
     alone, _ = scorer.forward(tok[:1, :1152].clone(), lab[:1, :1152].clone(), torch.ones((1, 1152)), prompt_lens=[P])
     pa = alone[0, : P - 1].double().cpu()
-    d = max(float((p3[1] - p3[0]).abs().max()), float((p3[2] - p3[0]).abs().max()),
-            float((pa - p3[0]).abs().max()))
-    out.update(noleak_max_abs_diff=d, noleak_prompt_nll_mean=float(p3[0].mean()))
+    parts = dict(cont1_vs_prompt_only_in_batch=float((p3[1] - p3[0]).abs().max()),
+                 cont2_vs_prompt_only_in_batch=float((p3[2] - p3[0]).abs().max()),
+                 alone_len1152_vs_batch_len2048=float((pa - p3[0]).abs().max()))
+    d = max(parts.values())
+    out.update(noleak_max_abs_diff=d, noleak_parts=parts, noleak_prompt_nll_mean=float(p3[0].mean()))
     out['pass_c2_no_leak'] = d < 1e-2
 
     ctx = ids[1:200]
