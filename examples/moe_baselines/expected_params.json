@@ -40,5 +40,11 @@
     "active": 684756224,
     "logged_per_rank": 897092864,
     "ep": 8
+  },
+  "token_ep4": {
+    "total": 4754951424,
+    "active": 685165824,
+    "logged_per_rank": 1499122944,
+    "ep": 4
   }
 }

@@ -220,13 +220,14 @@ else
   CMD=(srun --nodes "$NNODES" --ntasks-per-node 1 ${SRUN_EXTRA:-}
        --container-image "$CONTAINER_IMAGE" --container-mounts /groups:/groups,/users:/users --no-container-mount-home
        --container-workdir "$REPO_ROOT"
-       env PYTHONPATH="$PYTHONPATH" CUDA_DEVICE_MAX_CONNECTIONS=1
+       env PYTHONPATH="$PYTHONPATH" CUDA_DEVICE_MAX_CONNECTIONS=${CUDA_DEVICE_MAX_CONNECTIONS:-1}
        ${PYTORCH_CUDA_ALLOC_CONF:+PYTORCH_CUDA_ALLOC_CONF=$PYTORCH_CUDA_ALLOC_CONF}
+       ${NCCL_GRAPH_REGISTER:+NCCL_GRAPH_REGISTER=$NCCL_GRAPH_REGISTER}
        torchrun --nnodes "$NNODES" --nproc-per-node "$GPUS_PER_NODE"
        --rdzv-backend c10d --rdzv-endpoint "$MASTER_ADDR:$MASTER_PORT" --rdzv-id "${SLURM_JOB_ID}_${STAMP}"
        "$REPO_ROOT/pretrain_gpt.py" "${TRAIN_ARGS[@]}")
 fi
-export CUDA_DEVICE_MAX_CONNECTIONS=1
+export CUDA_DEVICE_MAX_CONNECTIONS=${CUDA_DEVICE_MAX_CONNECTIONS:-1}
 
 cat <<EOF
 ================================================================================
@@ -287,9 +288,11 @@ stop_training() {
 trap 'stop_prune; stop_training; exit 130' INT TERM
 
 set +e
+if [ "${SKIP_PARAM_CHECK:-0}" = 1 ]; then CHECK_RC=0; echo "[param-check] skipped (SKIP_PARAM_CHECK=1)" | tee -a "$LOG"; else
 python3 "$HERE/tools/check_params.py" --preset "$PARAM_KEY" --log "$LOG" --wait "$PARAM_WAIT" --pid "$TRAIN_PID" \
   2>&1 | tee -a "$LOG"
 CHECK_RC=${PIPESTATUS[0]}
+fi
 if [ "$CHECK_RC" = 1 ] || { [ "$CHECK_RC" = 2 ] && kill -0 "$TRAIN_PID" 2>/dev/null; }; then
   echo "[param-check] 파라미터 수 검사 실패(rc $CHECK_RC) — 학습을 중단한다" | tee -a "$LOG"
   stop_prune
