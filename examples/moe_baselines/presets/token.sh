@@ -18,10 +18,13 @@ MOE_ARGS=(
   --moe-aux-loss-coeff 1e-2
   --moe-z-loss-coeff 1e-3
   --moe-router-dtype fp32
-  --moe-token-dispatcher-type alltoall
+  --moe-token-dispatcher-type flex   # 12-20 속도: ncclep(TE ep). 수식 같음, runs/speed/REPORT.md
+  --moe-router-fusion
+  --overlap-moe-expert-parallel-comm
   --moe-grouped-gemm
   --moe-permute-fusion   # route_prev_01 SPEED_ARGS(261024_route_prev/common.sh)
   --expert-model-parallel-size 8
   --moe-per-layer-logging
 )
-EXTRA_ARGS=()
+EXTRA_ARGS=(--cuda-graph-impl transformer_engine --cuda-graph-modules attn)
+export CUDA_DEVICE_MAX_CONNECTIONS=32 NCCL_GRAPH_REGISTER=0

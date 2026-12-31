@@ -1,7 +1,12 @@
 #!/bin/bash
 # MoE baseline 8런 공통 설정 — 런처/프리셋이 source 한다.
-# 데이터: fwe-simbatch sim. 리허설 때는 SIM_DATA_LIST 로 리허설 목록을 지정한다.
-SIM_DATA_LIST=${SIM_DATA_LIST:-/groups/AI-LMM/users/taehwak.kwon/exp/fwe-simbatch/full/out/sim.tsv}
+# 데이터: fwe-simbatch sim. 원본은 팀 S3(SIM_S3_LIST)에만 있고(Lustre 사본 없음, 12-20),
+#   srun 본 런은 잡 시작 때 노드마다 NVMe(SIM_NVME_DIR)로 복사한 뒤(tools/stage_sim.sh) 그 사본을 읽는다(STAGE_DATA=1).
+#   리허설 등 다른 목록은 SIM_DATA_LIST 로 지정한다 — 이때는 복사하지 않는다(STAGE_DATA 기본 0).
+SIM_S3_LIST=${SIM_S3_LIST:-/s3/AI-LMM/fineweb-edu/llama32-simbatch350/sim.s3.tsv}
+SIM_NVME_DIR=${SIM_NVME_DIR:-/opt/dlami/nvme/$(id -un)/data/llama32-simbatch350}
+if [ -z "${SIM_DATA_LIST:-}" ]; then STAGE_DATA=${STAGE_DATA:-1}; SIM_DATA_LIST=$SIM_NVME_DIR/sim.tsv
+else STAGE_DATA=${STAGE_DATA:-0}; fi
 # 토크나이저는 로컬 사본(Llama-3.2-1B, vocab 128,256)을 쓴다.
 TOKENIZER_DIR=${TOKENIZER_DIR:-/groups/AI-LMM/users/taehwak.kwon/data/tokenizers/Llama-3.2-1B}
 
@@ -29,4 +34,4 @@ PYTHONPATH=${REPO_ROOT}:${PYLIBS}${PYTHONPATH:+:${PYTHONPATH}}
 SEQ=8192
 GBS=256   # 256 x 8192 = 2M 토큰/step. MBS 는 프리셋에서 정한다.
 
-export PYTHONPATH REPO_ROOT PYLIBS DATA_CACHE DATA_ARGS TOKENIZER_ARGS SEQ GBS SIM_DATA_LIST TOKENIZER_DIR
+export PYTHONPATH REPO_ROOT PYLIBS DATA_CACHE DATA_ARGS TOKENIZER_ARGS SEQ GBS SIM_DATA_LIST TOKENIZER_DIR SIM_S3_LIST SIM_NVME_DIR STAGE_DATA

@@ -62,11 +62,16 @@ source "$PRESET_FILE"
 [ -n "$PARAM_KEY" ] || { echo "[ERROR] $PRESET_FILE 가 PARAM_KEY 를 정하지 않았다" >&2; exit 1; }
 
 # 데이터 사전 점검: 목록 파일과 모든 prefix 의 .bin/.idx 가 있어야 한다(없으면 노드를 잡기 전에 끝낸다).
-#   본 sim.tsv 는 후처리 잡이 끝나야 생긴다. --dry-run 은 경고만 한다.
-if ! python3 "$HERE/tools/check_data_list.py" "$SIM_DATA_LIST"; then
-  if [ "$DRY_RUN" = 1 ]; then echo "[WARN] 데이터 점검 실패(dry-run 이라 계속): $SIM_DATA_LIST" >&2
-  else echo "[ERROR] 데이터 점검 실패: SIM_DATA_LIST=$SIM_DATA_LIST" >&2; exit 1; fi
+#   STAGE_DATA=1(본 런 기본)이면 NVMe 사본은 잡 안에서 만들므로 여기서는 S3 원본 목록을 본다. --dry-run 은 경고만 한다.
+#   --local 은 컨테이너 안이라 복사하지 않는다: NVMe 사본이 이미 있거나 SIM_DATA_LIST 를 따로 줘야 한다.
+[ "$STAGE_DATA" = 1 ] && [ "$LOCAL" = 0 ] && PRECHECK_LIST=$SIM_S3_LIST || PRECHECK_LIST=$SIM_DATA_LIST
+if ! python3 "$HERE/tools/check_data_list.py" "$PRECHECK_LIST"; then
+  if [ "$DRY_RUN" = 1 ]; then echo "[WARN] 데이터 점검 실패(dry-run 이라 계속): $PRECHECK_LIST" >&2
+  else echo "[ERROR] 데이터 점검 실패: $PRECHECK_LIST" >&2; exit 1; fi
 fi
+# NVMe 위 데이터는 컨테이너에 따로 마운트한다(/groups·/users 만 기본 마운트).
+DATA_MOUNT=""
+case "$SIM_DATA_LIST" in /opt/dlami/nvme/*) d=$(dirname "$SIM_DATA_LIST"); DATA_MOUNT=",$d:$d" ;; esac
 
 # ---------------------------------------------------------------------------------------------
 # 1. 규모·길이 (Global Constraints)
@@ -218,15 +223,16 @@ else
   MASTER_ADDR=${MASTER_ADDR:-$(scontrol show hostnames "${SLURM_JOB_NODELIST}" | head -1)}
   # shellcheck disable=SC2206
   CMD=(srun --nodes "$NNODES" --ntasks-per-node 1 ${SRUN_EXTRA:-}
-       --container-image "$CONTAINER_IMAGE" --container-mounts /groups:/groups,/users:/users --no-container-mount-home
+       --container-image "$CONTAINER_IMAGE" --container-mounts "/groups:/groups,/users:/users${DATA_MOUNT}" --no-container-mount-home
        --container-workdir "$REPO_ROOT"
-       env PYTHONPATH="$PYTHONPATH" CUDA_DEVICE_MAX_CONNECTIONS=1
+       env PYTHONPATH="$PYTHONPATH" CUDA_DEVICE_MAX_CONNECTIONS=${CUDA_DEVICE_MAX_CONNECTIONS:-1}
        ${PYTORCH_CUDA_ALLOC_CONF:+PYTORCH_CUDA_ALLOC_CONF=$PYTORCH_CUDA_ALLOC_CONF}
+       ${NCCL_GRAPH_REGISTER:+NCCL_GRAPH_REGISTER=$NCCL_GRAPH_REGISTER}
        torchrun --nnodes "$NNODES" --nproc-per-node "$GPUS_PER_NODE"
        --rdzv-backend c10d --rdzv-endpoint "$MASTER_ADDR:$MASTER_PORT" --rdzv-id "${SLURM_JOB_ID}_${STAMP}"
        "$REPO_ROOT/pretrain_gpt.py" "${TRAIN_ARGS[@]}")
 fi
-export CUDA_DEVICE_MAX_CONNECTIONS=1
+export CUDA_DEVICE_MAX_CONNECTIONS=${CUDA_DEVICE_MAX_CONNECTIONS:-1}
 
 cat <<EOF
 ================================================================================
@@ -255,6 +261,15 @@ if [ "$LOCAL" = 0 ] && [ "${SKIP_ENSURE_SQSH:-0}" != 1 ]; then
   srun --nodes "$NNODES" --ntasks-per-node 1 ${SRUN_EXTRA:-} \
     /groups/AI-LMM/users/taehwak.kwon/exp/engram-host-speed/ensure_sqsh.sh 2>&1 | tee -a "$LOG"
   [ "${PIPESTATUS[0]}" = 0 ] || { echo "[ERROR] ensure_sqsh 실패" | tee -a "$LOG"; exit 1; }
+fi
+if [ "$LOCAL" = 0 ] && [ "$STAGE_DATA" = 1 ]; then
+  # 노드마다 한 번, 컨테이너 밖에서: S3 원본을 NVMe 로 복사(이어받기·크기 대조)하고 NVMe 목록 SIM_DATA_LIST 를 만든다.
+  # shellcheck disable=SC2086
+  srun --nodes "$NNODES" --ntasks-per-node 1 ${SRUN_EXTRA:-} \
+    bash "$HERE/tools/stage_sim.sh" "$SIM_S3_LIST" "$SIM_NVME_DIR" 2>&1 | tee -a "$LOG"
+  [ "${PIPESTATUS[0]}" = 0 ] || { echo "[ERROR] 데이터 NVMe 복사 실패" | tee -a "$LOG"; exit 1; }
+  python3 "$HERE/tools/check_data_list.py" "$SIM_DATA_LIST" 2>&1 | tee -a "$LOG"
+  [ "${PIPESTATUS[0]}" = 0 ] || { echo "[ERROR] NVMe 데이터 점검 실패: $SIM_DATA_LIST" | tee -a "$LOG"; exit 1; }
 fi
 { [ "$SMOKE" = 0 ] || [ "${SMOKE_CKPT:-0}" = 1 ]; } && mkdir -p "$CKPT_DIR"
 printf '%s\n' "${CMD[@]}" > "$RUN_DIR/logs/${STAMP}.args.txt"
