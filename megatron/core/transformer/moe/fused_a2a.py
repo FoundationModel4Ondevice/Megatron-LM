@@ -4,6 +4,7 @@
 # Licensed under the MIT License - https://github.com/deepseek-ai/DeepEP/blob/main/LICENSE
 
 import inspect
+import os
 from typing import Callable, Optional
 
 from megatron.core.parallel_state import TeardownStage, register_model_parallel_teardown
@@ -30,7 +31,12 @@ try:
 
     HAVE_DEEP_EP_V2 = True
 except ImportError:
-    HAVE_DEEP_EP_V2 = False
+    try:  # scratch shim (Megatron-LM-deepep only): DeepEP >= V2.5 renamed ElasticBuffer -> EPBuffer
+        from deep_ep import EPBuffer as ElasticBuffer
+
+        HAVE_DEEP_EP_V2 = True
+    except ImportError:
+        HAVE_DEEP_EP_V2 = False
 
 import torch
 
@@ -113,7 +119,7 @@ def get_elastic_buffer(
             num_max_tokens_per_rank=num_max_tokens_per_rank,
             hidden=hidden,
             num_topk=num_topk,
-            deterministic=True,
+            deterministic=os.environ.get('DEP_V2_DET', '1') == '1',  # scratch toggle (Megatron-LM-deepep only)
         )
     return _elastic_buffer
 
