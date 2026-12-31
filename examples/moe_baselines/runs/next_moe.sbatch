@@ -24,7 +24,9 @@
 #   옵티마이저·구조는 route_prev_01 레시피(MuonH lr 5e-3, XSA, fan-in init) — launch.sh 2절.
 # =============================================================================================
 set -euo pipefail
-REPO=/groups/AI-LMM/users/taehwak.kwon/research/Megatron-LM
+REPO=/groups/AI-LMM/users/taehwak.kwon/research/Megatron-LM-run6
+export REPO_ROOT=$REPO
+unset MOE_BASELINES_DIR
 DRY=()
 if [ "${DRY_RUN:-0}" = 1 ]; then DRY=(--dry-run); else
   # 노드 목록 안전장치: node-2 가 섞였으면 바로 끝낸다(파티션을 바꿔 제출해도 같음).
